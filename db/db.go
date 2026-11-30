@@ -8,8 +8,10 @@ import (
 	_ "embed"
 	"errors"
 	"fmt"
+	"net"
 	"net/url"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/Autumn-27/artex/config"
@@ -62,15 +64,15 @@ func applySchemaWithRetry(ctx context.Context, execer schemaExecer, sleep func(t
 func withSchemaMigrationLock(ctx context.Context, sqlDB *sql.DB, action func(*sql.Conn) error) (err error) {
 	conn, err := sqlDB.Conn(ctx)
 	if err != nil {
-		return err
+		return postgresStartupError{"open PostgreSQL migration connection", err}
 	}
 	defer conn.Close()
 	if _, err := conn.ExecContext(ctx, `SELECT pg_advisory_lock($1)`, schemaMigrationLockKey); err != nil {
-		return fmt.Errorf("advisory lock: %w", err)
+		return postgresStartupQueryError("advisory lock", err)
 	}
 	defer func() {
 		if _, unlockErr := conn.ExecContext(context.Background(), `SELECT pg_advisory_unlock($1)`, schemaMigrationLockKey); unlockErr != nil && err == nil {
-			err = fmt.Errorf("advisory unlock: %w", unlockErr)
+			err = postgresStartupQueryError("advisory unlock", unlockErr)
 		}
 	}()
 	return action(conn)
@@ -97,12 +99,52 @@ func DSN() (dsn, source string, err error) {
 // (MVCC), so unlike the old SQLite store there is no process-wide write mutex.
 type DB struct{ *sql.DB }
 
+// Driver errors can include the original connection string or server-provided
+// text. Startup diagnostics use error types and codes without formatting the cause.
+type postgresStartupError struct {
+	operation string
+	cause     error
+}
+
+func (e postgresStartupError) Error() string {
+	var parseErr *pgconn.ParseConfigError
+	var pgErr *pgconn.PgError
+	var dnsErr *net.DNSError
+	var socketErr syscall.Errno
+	switch {
+	case errors.As(e.cause, &parseErr):
+		return e.operation + ": invalid PostgreSQL connection configuration"
+	case errors.As(e.cause, &pgErr) && len(pgErr.Code) == 5 && strings.Trim(pgErr.Code, "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ") == "":
+		return e.operation + ": PostgreSQL returned SQLSTATE " + pgErr.Code
+	case pgconn.Timeout(e.cause) || errors.Is(e.cause, context.DeadlineExceeded):
+		return e.operation + ": timed out"
+	case errors.As(e.cause, &dnsErr):
+		return e.operation + ": could not resolve the PostgreSQL host"
+	case errors.As(e.cause, &socketErr):
+		return e.operation + ": " + socketErr.Error()
+	default:
+		return e.operation + " failed"
+	}
+}
+
+func (e postgresStartupError) Unwrap() error { return e.cause }
+
+// A query on the pool may need a new connection during initialization.
+func postgresStartupQueryError(operation string, cause error) error {
+	var parseErr *pgconn.ParseConfigError
+	var connectErr *pgconn.ConnectError
+	if errors.As(cause, &parseErr) || errors.As(cause, &connectErr) {
+		return postgresStartupError{operation, cause}
+	}
+	return fmt.Errorf("%s: %w", operation, cause)
+}
+
 // ensureDatabase connects to the postgres system database and creates the target
-// database if it does not exist. dsn must be a postgres:// URL.
+// database if it does not exist. It only handles PostgreSQL URLs.
 func ensureDatabase(dsn string) error {
 	u, err := url.Parse(dsn)
-	if err != nil {
-		return nil // unparseable DSN — let the normal Open fail with a clear error
+	if err != nil || (u.Scheme != "postgres" && u.Scheme != "postgresql") {
+		return nil // The driver validates the connection configuration in Open.
 	}
 	dbName := strings.TrimPrefix(u.Path, "/")
 	if dbName == "" || dbName == "postgres" {
@@ -123,7 +165,7 @@ func ensureDatabase(dsn string) error {
 	_ = admin.QueryRow(`SELECT true FROM pg_database WHERE datname=$1`, dbName).Scan(&exists)
 	if !exists {
 		if _, err := admin.Exec(`CREATE DATABASE "` + dbName + `"`); err != nil {
-			return fmt.Errorf("create database %q: %w", dbName, err)
+			return postgresStartupError{"create PostgreSQL database", err}
 		}
 	}
 	return nil
@@ -136,7 +178,7 @@ func Open(dsn string) (*DB, error) {
 	}
 	sqlDB, err := sql.Open("pgx", dsn)
 	if err != nil {
-		return nil, err
+		return nil, postgresStartupError{"open PostgreSQL", err}
 	}
 	// database/sql 默认不限制连接数：池里没有空闲连接时会无条件新建，一路顶到
 	// PostgreSQL 的 max_connections（默认 100）才被拒，于是高峰期的查询拿到的是
@@ -150,7 +192,7 @@ func Open(dsn string) (*DB, error) {
 	sqlDB.SetConnMaxIdleTime(5 * time.Minute)
 	if err := sqlDB.Ping(); err != nil {
 		sqlDB.Close()
-		return nil, fmt.Errorf("ping postgres (%s): %w", config.Redact(dsn), err)
+		return nil, postgresStartupError{"connect to PostgreSQL", err}
 	}
 	d := &DB{sqlDB}
 	// pgx runs multi-statement Exec via the simple protocol when there are no args.
@@ -158,10 +200,10 @@ func Open(dsn string) (*DB, error) {
 	// finish so concurrent application instances cannot initialize out of order.
 	err = withSchemaMigrationLock(context.Background(), sqlDB, func(conn *sql.Conn) error {
 		if err := applySchemaWithRetry(context.Background(), conn, time.Sleep); err != nil {
-			return fmt.Errorf("apply schema: %w", err)
+			return postgresStartupQueryError("apply schema", err)
 		}
 		if err := d.seedBuiltins(); err != nil {
-			return fmt.Errorf("seed builtins: %w", err)
+			return postgresStartupQueryError("seed builtins", err)
 		}
 		return nil
 	})

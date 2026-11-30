@@ -114,18 +114,19 @@ export default function WorkspacePage() {
   };
 
   const saveFile = () => {
-    if (!edit) return;
+    if (!edit?.dirty || edit.saving) return;
+    const { file, content } = edit;
     setEdit({ ...edit, saving: true });
     api
-      .workspaceWrite(edit.file.path, edit.content)
+      .workspaceWrite(file.path, content)
       .then(() => {
         toast.success("已保存");
-        setEdit((cur) => (cur ? { ...cur, dirty: false, saving: false } : cur));
+        setEdit((cur) => (cur?.file === file ? { ...cur, dirty: cur.content !== content, saving: false } : cur));
         load(path);
       })
       .catch((err) => {
         toast.error(`保存失败：${(err as Error).message}`);
-        setEdit((cur) => (cur ? { ...cur, saving: false } : cur));
+        setEdit((cur) => (cur?.file === file ? { ...cur, saving: false } : cur));
       });
   };
 
@@ -310,7 +311,10 @@ export default function WorkspacePage() {
                   <div className="min-h-0 flex-1 p-3">
                     <Textarea
                       value={edit.content}
-                      onChange={(ev) => setEdit({ ...edit, content: ev.target.value, dirty: true })}
+                      onChange={(ev) => {
+                        const content = ev.target.value;
+                        setEdit((cur) => (cur?.file === edit.file ? { ...cur, content, dirty: true } : cur));
+                      }}
                       spellCheck={false}
                       className="h-full min-h-[50vh] resize-none font-mono text-xs leading-relaxed"
                     />

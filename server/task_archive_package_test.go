@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	pgdb "github.com/Autumn-27/artex/db"
 	"github.com/klauspost/compress/zstd"
@@ -154,14 +155,59 @@ func TestTaskArchiveStageJournalRollsBackInterruptedMoves(t *testing.T) {
 	if len(journal.Moves) != 2 {
 		t.Fatalf("journal moves=%d, want 2", len(journal.Moves))
 	}
-	recovered := &taskArchiveFileStage{root: stage.root, payload: stage.payload, journal: journal}
-	if err := recovered.rollback(); err != nil {
+	getArchive := func(id int64) (*pgdb.TaskArchive, error) {
+		if id != 9 {
+			t.Fatalf("archive id=%d, want 9", id)
+		}
+		return &pgdb.TaskArchive{ID: id, State: pgdb.ArchiveFailed}, nil
+	}
+	if err := recoverTaskArchiveStages(dataDir, getArchive); err != nil {
 		t.Fatal(err)
 	}
 	for _, path := range []string{taskFile, transcriptFile} {
 		if _, err := os.Stat(path); err != nil {
 			t.Fatalf("interrupted archive did not restore %s: %v", path, err)
 		}
+	}
+}
+
+func TestRecoverTaskArchiveStagesPreservesQueuedRestorePackage(t *testing.T) {
+	dataDir := t.TempDir()
+	taskFile := filepath.Join(dataDir, "tasks", "42", "evidence.txt")
+	if err := os.MkdirAll(filepath.Dir(taskFile), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(taskFile, []byte("archived evidence"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stage, err := stageTaskArchiveFiles(dataDir, 9, "42", 73)
+	if err != nil {
+		t.Fatal(err)
+	}
+	archivePath := taskArchivePath(dataDir, 9, "42")
+	snapshot := &pgdb.TaskArchiveSnapshot{FormatVersion: pgdb.TaskArchiveFormatVersion, TaskID: 42}
+	_, _, checksum, err := writeTaskArchivePackage(archivePath, stage.payload, snapshot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	archivedAt := time.Now()
+	getArchive := func(id int64) (*pgdb.TaskArchive, error) {
+		if id != 9 {
+			t.Fatalf("archive id=%d, want 9", id)
+		}
+		return &pgdb.TaskArchive{ID: id, State: pgdb.RestoreQueued, ArchivedAt: &archivedAt, ArchivePath: archivePath}, nil
+	}
+	if err := recoverTaskArchiveStages(dataDir, getArchive); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(stage.root); !os.IsNotExist(err) {
+		t.Fatalf("committed staging directory remains: %v", err)
+	}
+	if _, err := os.Stat(taskFile); !os.IsNotExist(err) {
+		t.Fatalf("archived evidence was rolled back: %v", err)
+	}
+	if err := extractTaskArchivePackage(archivePath, checksum, t.TempDir()); err != nil {
+		t.Fatalf("queued restore package is unavailable: %v", err)
 	}
 }
 

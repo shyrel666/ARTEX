@@ -1,6 +1,9 @@
 package traffic
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -69,6 +72,48 @@ VALUES(?,?,?,?,?)`, id, requestHead, []byte("payload"), responseHead, []byte(`{"
 	_, resp, err = tr.Get(id)
 	if err != nil || !strings.Contains(resp, `{"current":true}`) || strings.Contains(resp, `{"ok":true}`) {
 		t.Fatalf("archive overwrote current exchange resp=%q err=%v", resp, err)
+	}
+}
+
+func TestTrafficImportArchiveRepairsIncompleteBlob(t *testing.T) {
+	trafficDir := t.TempDir()
+	tr, err := Open(trafficDir, "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tr.Close()
+	const body = "archived response"
+	digest := sha256.Sum256([]byte(body))
+	hash := hex.EncodeToString(digest[:])
+	archiveDir := t.TempDir()
+	source := filepath.Join(archiveDir, "blobs", hash+".bin")
+	destination := filepath.Join(trafficDir, "_blobs", "sha256", hash[:2], hash+".bin")
+	for path, contents := range map[string]string{source: body, destination: body[:5]} {
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(contents), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	raw, err := json.Marshal(ArchiveSnapshot{
+		Version: 1,
+		Blobs:   []string{hash},
+		Exchanges: []ArchiveExchange{
+			{ID: "archived-exchange", Host: "archive.example", RespBlob: hash, RespLen: len(body)},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(archiveDir, "traffic.json"), raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if imported, err := tr.ImportArchive(archiveDir); err != nil || imported != 1 {
+		t.Fatalf("ImportArchive imported=%d err=%v", imported, err)
+	}
+	if stored, err := os.ReadFile(destination); err != nil || string(stored) != body {
+		t.Fatalf("restored blob=%q err=%v, want %q", stored, err, body)
 	}
 }
 

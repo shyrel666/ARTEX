@@ -4,11 +4,51 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
+	"strings"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgconn"
 )
+
+func TestOpenRedactsInvalidConnectionConfiguration(t *testing.T) {
+	for name, dsn := range map[string]string{
+		"URI query": "postgres://artex:userinfo-secret@localhost/postgres?password=query-secret&sslmode=invalid",
+		"keywords":  "host=localhost dbname=postgres password='keyword \\'secret' sslmode=invalid",
+		"malformed": "postgres://artex:malformed-secret@localhost:wrong-port/postgres",
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := Open(dsn)
+			if err == nil || !strings.Contains(err.Error(), "invalid PostgreSQL connection configuration") {
+				t.Fatalf("expected a configuration diagnostic, got %v", err)
+			}
+			if strings.Contains(err.Error(), "secret") {
+				t.Fatalf("startup error exposes a connection password: %v", err)
+			}
+		})
+	}
+}
+
+func TestPostgresStartupErrorKeepsConnectionReason(t *testing.T) {
+	cause := fmt.Errorf("dial failed for password=connection-secret: %w", syscall.ECONNREFUSED)
+	err := postgresStartupError{"connect to PostgreSQL", cause}
+	if got, want := err.Error(), "connect to PostgreSQL: "+syscall.ECONNREFUSED.Error(); got != want {
+		t.Fatalf("startup error = %q, want %q", got, want)
+	}
+	if !errors.Is(err, syscall.ECONNREFUSED) {
+		t.Fatalf("connection cause was lost: %v", err)
+	}
+}
+
+func TestPostgresStartupQueryErrorKeepsMigrationDetail(t *testing.T) {
+	cause := &pgconn.PgError{Code: "42501", Message: "permission denied for table assets"}
+	err := postgresStartupQueryError("apply schema", cause)
+	if !strings.Contains(err.Error(), cause.Message) || !errors.Is(err, cause) {
+		t.Fatalf("migration diagnostic was lost: %v", err)
+	}
+}
 
 type schemaExecFunc func(context.Context, string, ...any) (sql.Result, error)
 

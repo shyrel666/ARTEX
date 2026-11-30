@@ -37,13 +37,16 @@ function humanSize(n?: number): string {
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
+type UpdateOperation = { fromVersion: string; targetVersion?: string };
+
 export function UpdateCard() {
   const [info, setInfo] = React.useState<UpdateCheck | null>(null);
   const [checking, setChecking] = React.useState(true);
   const [progress, setProgress] = React.useState<UpdateProgress | null>(null);
-  // 与 progress 分开：暂存完成后进程就没了，SSE 会断，此时要切到轮询 /api/health。
-  const [restarting, setRestarting] = React.useState(false);
-  const [busy, setBusy] = React.useState(false);
+  const [submitting, setSubmitting] = React.useState(false);
+  const [operation, setOperation] = React.useState<UpdateOperation | null>(null);
+  const [watchStatus, setWatchStatus] = React.useState<"progress" | "reconnecting" | "restarting">("progress");
+  const busy = submitting || operation !== null;
 
   // quiet 同时决定要不要绕过后端缓存：进页面时的自动检查用缓存（顶栏刚查过），
   // 用户手动点「检查更新」则强制回源，否则刚发布的版本要等缓存过期才看得到。
@@ -69,66 +72,103 @@ export function UpdateCard() {
     check(true);
   }, [check]);
 
-  // 轮询 /api/health 直到版本号变化。
-  //
-  // 判据必须是"版本变了"而不是"能连上了"：换装过程中旧版本会短暂地重新起来一次
-  // （那一次只负责把 artex.new 换上去然后立刻退出），只看连通性会误判成功。
-  const waitForNewVersion = React.useCallback(async (fromVersion: string) => {
-    setRestarting(true);
-    const deadline = Date.now() + RESTART_TIMEOUT_MS;
-    while (Date.now() < deadline) {
-      await sleep(2000);
-      try {
-        const r = await fetch("/api/health", { cache: "no-store" });
-        if (r.ok) {
-          const j = (await r.json()) as { version?: string };
-          if (j.version && j.version !== fromVersion) {
-            toast.success(`已更新到 ${j.version}，正在重新加载页面`);
+  React.useEffect(() => {
+    if (!operation) return;
+    const { fromVersion, targetVersion } = operation;
+    let stream: EventSource | undefined;
+    let stopVersionCheck: (() => void) | undefined;
+
+    const cleanup = () => {
+      stream?.close();
+      stopVersionCheck?.();
+    };
+    const finish = (error: string) => {
+      cleanup();
+      setOperation(null);
+      setProgress(null);
+      toast.error(error);
+    };
+
+    const checkVersion = (timeoutMessage: string) => {
+      if (stopVersionCheck) return;
+      const controller = new AbortController();
+      const { signal } = controller;
+      const timeout = window.setTimeout(() => finish(timeoutMessage), RESTART_TIMEOUT_MS);
+      stopVersionCheck = () => {
+        window.clearTimeout(timeout);
+        controller.abort();
+      };
+
+      // 换装过程中旧版本可能短暂上线，只有版本切换才表示成功。
+      void (async () => {
+        while (!signal.aborted) {
+          await sleep(2000);
+          if (signal.aborted) return;
+          try {
+            const r = await fetch("/api/health", { cache: "no-store", signal });
+            if (!r.ok) continue;
+            const { version } = (await r.json()) as { version?: string };
+            if (signal.aborted || !version || version === fromVersion) continue;
+            stream?.close();
+            window.clearTimeout(timeout);
+            toast.success(`已更新到 ${version}，正在重新加载页面`);
             await sleep(800);
-            window.location.reload();
+            if (!signal.aborted) window.location.reload();
             return;
+          } catch {
+            // 重启窗口内连不上时继续轮询。
           }
         }
-      } catch {
-        // 重启窗口内连不上是预期的，继续轮询。
-      }
-    }
-    setRestarting(false);
-    toast.error("等待服务重启超时。请检查后端日志，或确认 artex 是通过 start.sh / start.bat 启动的。");
-  }, []);
+      })();
+    };
 
-  // 订阅更新进度。SSE 不走 Next 的 /api 重写（那层会缓冲，事件推不出来）。
-  const openStream = React.useCallback(
-    (fromVersion: string) => {
-      const es = new EventSource(sseUrl("/api/update/stream"));
-      es.onmessage = (ev) => {
-        let p: UpdateProgress;
-        try {
-          p = JSON.parse(ev.data) as UpdateProgress;
-        } catch {
-          return;
-        }
-        setProgress(p);
-        if (p.phase === "failed") {
-          es.close();
-          setBusy(false);
-          toast.error("更新失败：" + (p.error || p.message));
-          return;
-        }
-        if (p.phase === "staged") {
-          es.close();
-          void waitForNewVersion(fromVersion);
-        }
-      };
-      es.onerror = () => {
-        // 进程退出时 SSE 必然断开。如果已经进入等待重启，这属于正常现象，
-        // 交给 /api/health 轮询继续判定即可。
-        es.close();
-      };
-      return es;
-    },
-    [waitForNewVersion],
-  );
+    const waitForRestart = () => {
+      stream?.close();
+      stopVersionCheck?.();
+      stopVersionCheck = undefined;
+      setWatchStatus("restarting");
+      checkVersion("等待服务重启超时。请检查后端日志，或确认 artex 是通过 start.sh / start.bat 启动的。");
+    };
+
+    if (!targetVersion) {
+      waitForRestart();
+      return cleanup;
+    }
+
+    const reconnect = () => {
+      // 保留浏览器自动重连，同时检查是否错过了重启事件。
+      setWatchStatus("reconnecting");
+      checkVersion("等待更新结果超时。请检查服务版本和后端日志后重试。");
+    };
+    // POST 确认启动后再订阅，避免收到上一次更新的失败状态。
+    stream = new EventSource(sseUrl("/api/update/stream"));
+    stream.onerror = reconnect;
+    stream.onmessage = (ev) => {
+      let p: UpdateProgress;
+      try {
+        p = JSON.parse(ev.data) as UpdateProgress;
+      } catch {
+        return;
+      }
+      if (p.phase === "idle" || p.version !== targetVersion) {
+        reconnect();
+        return;
+      }
+      if (p.phase === "failed") {
+        finish("更新失败：" + (p.error || p.message));
+        return;
+      }
+      if (p.phase === "staged") {
+        waitForRestart();
+        return;
+      }
+      stopVersionCheck?.();
+      stopVersionCheck = undefined;
+      setWatchStatus("progress");
+      setProgress(p);
+    };
+    return cleanup;
+  }, [operation]);
 
   const doUpdate = () => {
     if (!info) return;
@@ -143,15 +183,17 @@ export function UpdateCard() {
     );
     if (!ok) return;
 
-    setBusy(true);
+    setSubmitting(true);
+    setWatchStatus("progress");
     setProgress({ phase: "downloading", percent: 0, message: "准备中…" });
-    const es = openStream(from);
-    api.applyUpdate().catch((e) => {
-      es.close();
-      setBusy(false);
-      setProgress(null);
-      toast.error("启动更新失败：" + (e as Error).message);
-    });
+    api
+      .applyUpdate()
+      .then(({ target }) => setOperation({ fromVersion: from, targetVersion: target }))
+      .catch((e) => {
+        setProgress(null);
+        toast.error("启动更新失败：" + (e as Error).message);
+      })
+      .finally(() => setSubmitting(false));
   };
 
   const doRollback = () => {
@@ -163,24 +205,24 @@ export function UpdateCard() {
     )
       return;
     const from = info.current;
-    setBusy(true);
+    setSubmitting(true);
+    setWatchStatus("progress");
     api
       .rollbackUpdate()
       .then(() => {
         toast.success("已切换到上一版本，正在重启…");
-        void waitForNewVersion(from);
+        setOperation({ fromVersion: from });
       })
       .catch((e) => {
-        setBusy(false);
         toast.error("回滚失败：" + (e as Error).message);
-      });
+      })
+      .finally(() => setSubmitting(false));
   };
 
   const phase = progress?.phase;
-  const showProgress = busy || restarting;
   // 只有下载阶段拿得到真实百分比（按 Content-Length 算）。校验/解压/等待重启都是
   // 时长不可知的阶段，进度条填满并加个脉冲动画表示"在忙但说不准还要多久"。
-  const downloading = !restarting && phase === "downloading";
+  const downloading = watchStatus === "progress" && phase === "downloading";
   const pct = downloading ? Math.max(progress?.percent ?? 0, 0) : 100;
 
   return (
@@ -274,30 +316,34 @@ export function UpdateCard() {
           </p>
         )}
 
-        {showProgress && (
+        {busy && (
           <div className="space-y-1.5">
             <Progress value={pct} className={downloading ? undefined : "animate-pulse"} />
             <p className="text-xs text-muted-foreground">
-              {restarting ? "正在重启并应用新版本，请稍候（页面会自动刷新）…" : progress?.message}
+              {watchStatus === "restarting"
+                ? "正在重启并应用新版本，请稍候（页面会自动刷新）…"
+                : watchStatus === "reconnecting"
+                  ? "正在重新连接更新进度并检查服务状态…"
+                  : progress?.message}
             </p>
           </div>
         )}
 
         <div className="flex flex-wrap gap-2">
-          <Button variant="outline" size="sm" onClick={() => check(false)} disabled={checking || busy || restarting}>
+          <Button variant="outline" size="sm" onClick={() => check(false)} disabled={checking || busy}>
             <RefreshCwIcon className={checking ? "size-4 animate-spin" : "size-4"} />
             检查更新
           </Button>
           <Button
             size="sm"
             onClick={doUpdate}
-            disabled={busy || restarting || !info?.has_update || info?.asset_available === false}
+            disabled={busy || !info?.has_update || info?.asset_available === false}
           >
             <DownloadIcon className="size-4" />
             {info?.has_update ? `更新到 ${info.latest}` : "立即更新"}
           </Button>
           {info?.has_backup && (
-            <Button variant="ghost" size="sm" onClick={doRollback} disabled={busy || restarting}>
+            <Button variant="ghost" size="sm" onClick={doRollback} disabled={busy}>
               <RotateCcwIcon className="size-4" />
               回滚到上一版本
             </Button>

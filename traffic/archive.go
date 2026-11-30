@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -162,13 +163,8 @@ func (t *Traffic) ImportArchive(dir string) (int64, error) {
 			return 0, fmt.Errorf("traffic blob checksum mismatch: %s", hash)
 		}
 		destination := filepath.Join(t.dir, "_blobs", "sha256", hash[:2], hash+".bin")
-		if _, err := os.Stat(destination); os.IsNotExist(err) {
-			if err := os.MkdirAll(filepath.Dir(destination), 0o755); err != nil {
-				return 0, err
-			}
-			if err := os.WriteFile(destination, data, 0o644); err != nil {
-				return 0, err
-			}
+		if err := restoreArchiveBlob(destination, hash, data); err != nil {
+			return 0, fmt.Errorf("restore traffic blob %s: %w", hash, err)
 		}
 	}
 	tx, err := t.db.Begin()
@@ -216,6 +212,41 @@ VALUES(?,?,?,?,?,?,?)`, item.ID, item.ReqHead, item.ReqBody, nullIfEmpty(item.Re
 		return imported, err
 	}
 	return imported, nil
+}
+
+func restoreArchiveBlob(destination, hash string, data []byte) error {
+	existing, err := os.Open(destination)
+	if err == nil {
+		digest := sha256.New()
+		_, readErr := io.Copy(digest, existing)
+		if err := errors.Join(readErr, existing.Close()); err != nil {
+			return err
+		}
+		if hex.EncodeToString(digest.Sum(nil)) == hash {
+			return nil
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+
+	dir := filepath.Dir(destination)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	temp, err := os.CreateTemp(dir, ".archive-blob-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(temp.Name())
+	_, writeErr := temp.Write(data)
+	var syncErr error
+	if writeErr == nil {
+		syncErr = temp.Sync()
+	}
+	if err := errors.Join(writeErr, syncErr, temp.Close()); err != nil {
+		return err
+	}
+	return os.Rename(temp.Name(), destination)
 }
 
 func uniqueArchiveHosts(hosts []string) []string {

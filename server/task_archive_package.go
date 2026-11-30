@@ -386,7 +386,7 @@ func recoverTaskArchiveRestoreStages(dataDir string, pg *pgdb.DB) error {
 // recoverTaskArchiveStages resolves file renames left by an interrupted archive.
 // A committed cold task already has a verified package, so stale staging can be
 // discarded; otherwise files are moved back before the persistent job retries.
-func recoverTaskArchiveStages(dataDir string, pg *pgdb.DB) error {
+func recoverTaskArchiveStages(dataDir string, getArchive func(int64) (*pgdb.TaskArchive, error)) error {
 	parent := filepath.Join(taskArchiveRoot(dataDir), ".staging")
 	entries, err := os.ReadDir(parent)
 	if os.IsNotExist(err) {
@@ -423,12 +423,14 @@ func recoverTaskArchiveStages(dataDir string, pg *pgdb.DB) error {
 			errs = append(errs, err)
 			continue
 		}
-		archive, getErr := pg.GetTaskArchive(journal.ArchiveID)
+		archive, getErr := getArchive(journal.ArchiveID)
 		if getErr != nil {
 			errs = append(errs, getErr)
 			continue
 		}
-		if archive != nil && archive.State == pgdb.ArchiveReady {
+		// The commit marker survives subsequent restore and delete state
+		// transitions. A completed restore or deletion removes the row.
+		if archive == nil || archive.ArchivedAt != nil {
 			if err := os.RemoveAll(root); err != nil {
 				errs = append(errs, err)
 			}
@@ -437,9 +439,6 @@ func recoverTaskArchiveStages(dataDir string, pg *pgdb.DB) error {
 		stage := &taskArchiveFileStage{root: root, payload: filepath.Join(root, "payload"), journal: journal}
 		if err := stage.rollback(); err != nil {
 			errs = append(errs, err)
-		}
-		if archive != nil && archive.ArchivePath != "" {
-			_ = os.Remove(archive.ArchivePath)
 		}
 	}
 	return errors.Join(errs...)

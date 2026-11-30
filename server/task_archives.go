@@ -41,7 +41,7 @@ func (s *Server) startTaskArchiveWorker() {
 		log.Printf("[task-archive] recover jobs: %v", err)
 	}
 	recoveryFailed := false
-	if err := recoverTaskArchiveStages(s.m.dir, s.m.pg); err != nil {
+	if err := recoverTaskArchiveStages(s.m.dir, s.m.pg.GetTaskArchive); err != nil {
 		log.Printf("[task-archive] recover file staging: %v", err)
 		recoveryFailed = true
 	}

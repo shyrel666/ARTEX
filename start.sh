@@ -29,7 +29,7 @@ MAX_DELAY=60
 child=0
 stopping=0
 
-# 转发停止信号给 artex 本体。
+# 转发停止信号给正在运行的 artex 或退避计时进程。
 #
 # Docker 下这是必需的：docker stop 只把 SIGTERM 发给 PID 1（也就是本脚本），
 # 不会发给子进程。不转发的话 artex 收不到信号、做不了优雅关闭，10 秒后被 SIGKILL
@@ -42,24 +42,30 @@ forward() {
 }
 trap forward INT TERM
 
-delay=1
-while :; do
-	"$BIN" "$@" &
+wait_for_child() {
 	child=$!
+	# 启动子进程到记录 PID 之间也可能收到停止信号。
+	if [ "$stopping" -eq 1 ]; then
+		forward
+	fi
 
-	# 信号会打断 wait 并让它返回 >128。此时子进程其实还在做优雅关闭，
-	# 必须再 wait 一次才能拿到它真正的退出码。
+	# 信号打断 wait 后，继续等待仍在做优雅关闭的子进程。
 	wait "$child"
 	code=$?
-	if [ "$code" -gt 128 ]; then
+	while [ "$stopping" -eq 1 ] && [ "$code" -gt 128 ] && kill -0 "$child" 2>/dev/null; do
 		wait "$child"
 		code=$?
-	fi
+	done
 	child=0
+}
+
+delay=1
+while [ "$stopping" -eq 0 ]; do
+	"$BIN" "$@" &
+	wait_for_child
 
 	if [ "$stopping" -eq 1 ]; then
-		echo "[artex] 已停止"
-		exit 0
+		break
 	fi
 
 	case "$code" in
@@ -74,9 +80,11 @@ while :; do
 			;;
 		*)
 			echo "[artex] 异常退出 (code=$code)，${delay}s 后重启" >&2
-			sleep "$delay"
+			sleep "$delay" &
+			wait_for_child
 			delay=$((delay * 2))
 			[ "$delay" -gt "$MAX_DELAY" ] && delay=$MAX_DELAY
 			;;
 	esac
 done
+echo "[artex] 已停止"
