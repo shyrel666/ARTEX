@@ -23,7 +23,11 @@ import (
 // capture is on) to add to EVERY agent's base list — the DB tools table then
 // filters them per-agent binding. Empty/nil → no host tools this run (capture off).
 func wireAgentAugment(pg *db.DB, skillDir string, hostTools func() ([]actool.CoreTool, map[string][]string)) {
-	agent.ToolAugment = func(ctx context.Context, agentKey string) ([]actool.CoreTool, agent.DeferredInfo, func()) {
+	agent.ToolAugment = buildToolAugment(pg, skillDir, hostTools)
+}
+
+func buildToolAugment(pg *db.DB, skillDir string, hostTools func() ([]actool.CoreTool, map[string][]string)) func(context.Context, string) ([]actool.CoreTool, agent.DeferredInfo, func()) {
+	return func(ctx context.Context, agentKey string) ([]actool.CoreTool, agent.DeferredInfo, func()) {
 		a, err := pg.GetAgentByKey(agentKey)
 		if err != nil || a == nil {
 			return nil, agent.DeferredInfo{}, nil
@@ -85,13 +89,13 @@ func wireAgentAugment(pg *db.DB, skillDir string, hostTools func() ([]actool.Cor
 				}
 				cl, err := connectMCP(ctx, m)
 				if err != nil {
-					log.Printf("[mcp] %s 连接失败: %v", m.Name, err)
+					log.Printf("[mcp] %s: %v", m.Name, externalToolError("连接 MCP 失败", err))
 					continue
 				}
 				closers = append(closers, cl)
 				ts, err := cl.Tools(ctx)
 				if err != nil {
-					log.Printf("[mcp] %s tools/list 失败: %v", m.Name, err)
+					log.Printf("[mcp] %s: %v", m.Name, externalToolError("获取 MCP 工具列表失败", err))
 					continue
 				}
 				for _, t := range ts {
@@ -209,8 +213,17 @@ func seedPrompts(pg *db.DB) {
 // tool-assembly time each built-in tool is filtered by its agent binding / enabled
 // flag and, if kept, wrapped so the model sees the DB-overridden description/schema
 // and缺省入参 get injected. MCP/skill/host tools have no row and pass through.
-func wireTools(pg *db.DB, domainReg map[string]actool.CoreTool) {
-	agent.FindingTrafficBindingEnabled = func() bool { return pg.GetBool(settingAgentTrafficBinding, false) }
+func wireTools(pg *db.DB, assets *db.AssetStore) {
+	seedTools(pg)
+	agent.FindingTrafficBindingEnabled = buildFindingTrafficBindingEnabled(pg)
+	agent.ToolResolve = buildToolResolve(pg, assets)
+}
+
+func buildFindingTrafficBindingEnabled(pg *db.DB) func() bool {
+	return func() bool { return pg.GetBool(settingAgentTrafficBinding, false) }
+}
+
+func seedTools(pg *db.DB) {
 	// Seed the built-in domain tools (first-insert only; DO NOTHING preserves edits).
 	// No startup prune: rows we didn't seed are left alone so future user-defined
 	// custom tools (system=false, added via the UI) survive restarts.
@@ -232,11 +245,14 @@ func wireTools(pg *db.DB, domainReg map[string]actool.CoreTool) {
 			log.Printf("[tools] seed %s 失败: %v", t.Name(), err)
 		}
 	}
+}
+
+func buildToolResolve(pg *db.DB, assets *db.AssetStore) func(context.Context, string, []actool.CoreTool) []actool.CoreTool {
 	// bashInteractiveShellNote is appended to Bash's description ONLY for agents whose
 	// interactive_shell is on, so Bash points at shell_open for interactive programs
 	// without ever referencing a tool that isn't injected (§14.1/§14.2).
 	const bashInteractiveShellNote = "\n\n需要【交互输入】的程序（msfconsole / ssh 交互登录 / mysql、psql、python 等 REPL / 密码或 yes/no 提示 / nc 反弹 shell）不要用 Bash（它没有 stdin、会卡住），改用 shell_open 开交互会话（用完 shell_close）。一次性、非交互命令仍用 Bash。"
-	agent.ToolResolve = func(ctx context.Context, agentKey string, tools []actool.CoreTool) []actool.CoreTool {
+	return func(ctx context.Context, agentKey string, tools []actool.CoreTool) []actool.CoreTool {
 		rows, err := pg.ListTools()
 		if err != nil {
 			log.Printf("[tools] 读取工具表失败，按代码默认放行: %v", err)
@@ -271,7 +287,8 @@ func wireTools(pg *db.DB, domainReg map[string]actool.CoreTool) {
 		// and therefore never includes ToolSet-backed domain tools. Per-task instances
 		// in the base always win: inList is built from the original incoming list so a
 		// worker's own upsert_asset is never shadowed by the server-level registry copy.
-		if len(domainReg) > 0 {
+		if assets != nil {
+			var domainReg map[string]actool.CoreTool
 			inList := make(map[string]bool, len(tools))
 			for _, t := range tools {
 				inList[t.Name()] = true
@@ -279,6 +296,9 @@ func wireTools(pg *db.DB, domainReg map[string]actool.CoreTool) {
 			for _, row := range rows {
 				if row.Kind == "shell" || !row.Enabled || !contains(row.Agents, agentKey) || inList[row.Key] {
 					continue
+				}
+				if domainReg == nil {
+					domainReg = buildDomainReg(assets)
 				}
 				inst, ok := domainReg[row.Key]
 				if !ok {

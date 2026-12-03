@@ -110,6 +110,8 @@ function sdkTool(key: string, description: string): Tool {
 
 const SDK_EXEC: Tool[] = [
   sdkTool("Bash",        "在 shell 中执行命令"),
+  sdkTool("Monitor",     "在后台运行并监控命令"),
+  sdkTool("ExecuteExtraTool", "调用已解锁的延迟工具"),
   sdkTool("WebFetch",    "发起 HTTP/HTTPS 请求（含代理支持）"),
   sdkTool("web_search",  "网络搜索"),
   sdkTool("shell_open",  "开启持久 PTY 交互会话"),
@@ -149,6 +151,8 @@ type RuleForm = {
   enabled: boolean;
   priority: number;
   match_target: "tool_name" | "tool_input";
+  match_fields_text: string;
+  tool_scope: string;
   match_type: "string" | "regex";
   pattern: string;
   action: InterceptAction;
@@ -163,6 +167,8 @@ const defaultForm = (): RuleForm => ({
   enabled: true,
   priority: 0,
   match_target: "tool_name",
+  match_fields_text: "",
+  tool_scope: "",
   match_type: "string",
   pattern: "",
   action: "deny",
@@ -200,13 +206,14 @@ const defaultJudge = (): JudgeConfig => ({
   profile_id: 0,
   prompt: "",
   timeout_seconds: 15,
-  fail_action: "allow",
+  fail_action: "ask",
   ask_timeout_seconds: 300,
   ask_timeout_action: "deny",
 });
 
 function JudgeCard() {
   const [cfg, setCfg] = React.useState<JudgeConfig>(defaultJudge());
+  const [configLoaded, setConfigLoaded] = React.useState(false);
   const [profiles, setProfiles] = React.useState<LLMProfile[]>([]);
   const [loading, setLoading] = React.useState(true);
   const [saving, setSaving] = React.useState(false);
@@ -223,10 +230,17 @@ function JudgeCard() {
 
   const load = React.useCallback(async () => {
     setLoading(true);
+    setConfigLoaded(false);
     try {
-      const [j, ps] = await Promise.all([api.interceptGetJudgeConfig(), api.llmProfiles()]);
-      setCfg(j);
-      setProfiles(ps);
+      const [j, ps] = await Promise.allSettled([api.interceptGetJudgeConfig(), api.llmProfiles()]);
+      if (ps.status === "fulfilled") setProfiles(ps.value);
+      else toast.error("加载模型列表失败");
+      if (j.status === "rejected") throw j.reason;
+      setCfg(j.value);
+      setConfigLoaded(true);
+      if (j.value.timeout_seconds <= 0 || j.value.ask_timeout_seconds <= 0) {
+        toast.error("已保存的审批超时无效，请重新填写后保存");
+      }
     } catch (e) {
       toast.error("加载模型兜底配置失败: " + (e as Error).message);
     } finally {
@@ -248,6 +262,7 @@ function JudgeCard() {
   }
 
   async function save() {
+    if (!configLoaded) return;
     setSaving(true);
     try {
       await api.interceptSetJudgeConfig(cfg);
@@ -261,6 +276,7 @@ function JudgeCard() {
   }
 
   async function restorePrompt() {
+    if (!configLoaded) return;
     // 清空提示词并保存 → 服务端下次返回内置模板全文,回填到输入框。
     setSaving(true);
     try {
@@ -294,7 +310,7 @@ function JudgeCard() {
         </div>
         <div className="flex shrink-0 items-center gap-2">
           <span className="text-xs text-muted-foreground">{cfg.enabled ? "已启用" : "未启用"}</span>
-          <Switch checked={cfg.enabled} disabled={loading} onCheckedChange={(v) => patch({ enabled: v })} />
+          <Switch checked={cfg.enabled} disabled={!configLoaded || loading} onCheckedChange={(v) => patch({ enabled: v })} />
         </div>
       </div>
 
@@ -332,7 +348,7 @@ function JudgeCard() {
         </Card>
       )}
 
-      {cfg.enabled && (
+      {(cfg.enabled || (configLoaded && (cfg.timeout_seconds <= 0 || cfg.ask_timeout_seconds <= 0))) && (
         <div className="grid gap-4 lg:grid-cols-5">
           {/* 左:提示词编辑器(直接展开,主区域) */}
           <Card className="lg:col-span-3">
@@ -342,7 +358,7 @@ function JudgeCard() {
                   <p className="text-sm font-medium">审批提示词</p>
                   <p className="text-xs text-muted-foreground">模型据此判定 ALLOW / ASK / DENY，可直接编辑</p>
                 </div>
-                <Button variant="ghost" size="sm" className="h-7 text-xs" onClick={restorePrompt} disabled={saving}>
+                <Button variant="ghost" size="sm" className="h-7 text-xs" onClick={restorePrompt} disabled={saving || !configLoaded}>
                   恢复默认模板
                 </Button>
               </div>
@@ -429,7 +445,8 @@ function JudgeCard() {
       )}
 
       <div className="flex justify-end">
-        <Button size="sm" onClick={save} disabled={saving || loading}>
+        {!configLoaded && !loading && <Button variant="outline" size="sm" onClick={load}>重新加载配置</Button>}
+        <Button size="sm" onClick={save} disabled={saving || loading || !configLoaded}>
           {saving ? "保存中…" : "保存配置"}
         </Button>
       </div>
@@ -510,7 +527,10 @@ export default function InterceptPage() {
     setEditing(rule);
     setForm({
       name: rule.name, enabled: rule.enabled, priority: rule.priority,
-      match_target: rule.match_target, match_type: rule.match_type,
+      match_target: rule.match_target,
+      match_fields_text: (rule.match_fields ?? []).join(", "),
+      tool_scope: rule.tool_scope ?? "",
+      match_type: rule.match_type,
       pattern: rule.pattern, action: rule.action, message: rule.message,
       timeout_enabled: rule.timeout_enabled, timeout_seconds: rule.timeout_seconds,
       timeout_action: rule.timeout_action,
@@ -523,13 +543,26 @@ export default function InterceptPage() {
     if (!form.name.trim())    { toast.error("名称不能为空"); return; }
     if (!form.pattern.trim()) { toast.error("模式不能为空"); return; }
     if (regexErr)             { toast.error("正则表达式语法无效"); return; }
+    if (form.match_target === "tool_input" && form.action === "allow" && !form.tool_scope.trim()) {
+      toast.error("输入放行规则必须指定工具全名");
+      return;
+    }
+    const match_fields =
+      form.match_target === "tool_input"
+        ? form.match_fields_text
+            .split(/[,，\n]/)
+            .map((s) => s.trim())
+            .filter(Boolean)
+        : [];
+    const { match_fields_text: _, ...rest } = form;
+    const payload = { ...rest, ...(match_fields.length > 0 ? { match_fields } : {}) };
     setSaving(true);
     try {
       if (editing) {
-        await api.updateInterceptRule(editing.id, form);
+        await api.updateInterceptRule(editing.id, payload);
         toast.success("规则已更新");
       } else {
-        await api.createInterceptRule(form);
+        await api.createInterceptRule(payload);
         toast.success("规则已创建");
       }
       setOpen(false);
@@ -705,7 +738,12 @@ export default function InterceptPage() {
                     <TableCell className="font-medium text-sm">{rule.name}</TableCell>
                     <TableCell>
                       <span className="text-xs text-muted-foreground">
-                        {rule.match_target === "tool_name" ? "工具名" : "输入内容"}
+                        {rule.match_target === "tool_name"
+                          ? "工具名"
+                          : rule.match_fields && rule.match_fields.length > 0
+                            ? `字段(${rule.match_fields.join(",")})`
+                            : "输入内容"}
+                        {rule.tool_scope ? ` · ${rule.tool_scope}` : rule.match_target === "tool_input" && rule.action === "allow" ? " · 缺少工具范围，需人工审批" : ""}
                       </span>
                     </TableCell>
                     <TableCell>
@@ -791,7 +829,7 @@ export default function InterceptPage() {
             <Field label="匹配目标">
               <Select
                 value={form.match_target}
-                onValueChange={(v) => set({ match_target: v as RuleForm["match_target"] })}
+                onValueChange={(v) => set({ match_target: v as RuleForm["match_target"], ...(v === "tool_name" ? { tool_scope: "" } : {}) })}
               >
                 <SelectTrigger><SelectValue /></SelectTrigger>
                 <SelectContent>
@@ -800,6 +838,24 @@ export default function InterceptPage() {
                 </SelectContent>
               </Select>
             </Field>
+
+            {form.match_target === "tool_input" && (
+              <Field label={form.action === "allow" ? "适用工具（必填）" : "适用工具（可选）"}>
+                <Input value={form.tool_scope} placeholder="工具全名，区分大小写" onChange={(e) => set({ tool_scope: e.target.value })} />
+              </Field>
+            )}
+            {form.match_target === "tool_input" && (
+              <Field label="解码匹配字段（可选）">
+                <Input
+                  placeholder="留空匹配原始 JSON；如 command, path, options.tag, transmitted"
+                  value={form.match_fields_text}
+                  onChange={(e) => set({ match_fields_text: e.target.value })}
+                />
+                <p className="text-xs text-muted-foreground mt-1">
+                  逗号分隔字段路径。留空时匹配原始 JSON，拦截与审批规则也检查解码内容。字段放行规则要求数组中的每一项都匹配。
+                </p>
+              </Field>
+            )}
 
             <Field label="匹配类型">
               <Select

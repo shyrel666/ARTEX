@@ -453,10 +453,16 @@ func (s *ExplorationStore) PopulateFindingTrafficIDs(nodes []*Node) error {
 	return rows.Err()
 }
 
-func (d *DB) SetFindingReportVersionByNodeID(ctx context.Context, nodeID int64, report string, version *int64) (n int64, err error) {
+func (d *DB) SetFindingReportVersionByNodeID(ctx context.Context, nodeID int64, report string, version *int64) (int64, error) {
+	return d.SetFindingReportVersionByNodeIDForTask(ctx, nodeID, 0, report, version)
+}
+
+// SetFindingReportVersionByNodeIDForTask restricts task-scoped report writes to
+// findings owned by that task. Zero denotes a platform-wide caller.
+func (d *DB) SetFindingReportVersionByNodeIDForTask(ctx context.Context, nodeID, taskID int64, report string, version *int64) (n int64, err error) {
 	err = d.WithEvidenceTx(ctx, func(tx *sql.Tx) error {
 		var id int64
-		if err := tx.QueryRow(`SELECT id FROM findings WHERE node_id=$1`, nodeID).Scan(&id); err != nil {
+		if err := tx.QueryRow(`SELECT id FROM findings WHERE node_id=$1 AND ($2::bigint=0 OR task_id=$2)`, nodeID, taskID).Scan(&id); err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
 				return nil
 			}
@@ -465,7 +471,7 @@ func (d *DB) SetFindingReportVersionByNodeID(ctx context.Context, nodeID int64, 
 		if err := LockFindingEvidenceTx(tx, id, version); err != nil {
 			return err
 		}
-		res, err := tx.Exec(`UPDATE findings SET report=$2,report_evidence_version=COALESCE($3::bigint,CASE WHEN evidence_version=0 THEN 0 ELSE -1 END) WHERE id=$1`, id, report, version)
+		res, err := tx.Exec(`UPDATE findings SET report=$2,report_evidence_version=COALESCE($3::bigint,CASE WHEN evidence_version=0 THEN 0 ELSE -1 END) WHERE id=$1 AND ($4::bigint=0 OR task_id=$4)`, id, report, version, taskID)
 		if err != nil {
 			return err
 		}

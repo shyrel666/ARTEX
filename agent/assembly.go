@@ -7,6 +7,7 @@ import (
 	"log"
 	"runtime/debug"
 
+	"github.com/Autumn-27/artex/intercept"
 	actool "github.com/Autumn-27/norma/tool"
 )
 
@@ -41,11 +42,12 @@ func AugmentTools(ctx context.Context, agentKey string, base []actool.CoreTool) 
 		def     DeferredInfo
 		cleanup = func() {}
 		out     = base
+		hooks   = effectiveHooks(ctx)
 	)
-	if ToolAugment != nil {
+	if hooks.ToolAugment != nil {
 		var extra []actool.CoreTool
 		var cl func()
-		extra, def, cl = ToolAugment(ctx, agentKey)
+		extra, def, cl = hooks.ToolAugment(ctx, agentKey)
 		if cl != nil {
 			cleanup = cl
 		}
@@ -57,10 +59,10 @@ func AugmentTools(ctx context.Context, agentKey string, base []actool.CoreTool) 
 	// agent isn't bound to (or that are disabled) and swap in overridden
 	// descriptions/schemas + default injection. MCP/skill/host tools have no row
 	// and pass through untouched, so deferred/unlock wiring stays consistent.
-	if ToolResolve != nil {
-		out = ToolResolve(ctx, agentKey, out)
+	if hooks.ToolResolve != nil {
+		out = hooks.ToolResolve(ctx, agentKey, out)
 	}
-	out, def.FindingGuidance = findingWorkflowTools(agentKey, out)
+	out, def.FindingGuidance = findingWorkflowToolsWith(hooks.FindingTrafficBindingEnabled, agentKey, out)
 	for i, t := range out {
 		out[i] = guardPanic(t)
 	}
@@ -75,6 +77,10 @@ func AugmentTools(ctx context.Context, agentKey string, base []actool.CoreTool) 
 func guardPanic(t actool.CoreTool) actool.CoreTool { return &guardedTool{CoreTool: t} }
 
 type guardedTool struct{ actool.CoreTool }
+
+func (g *guardedTool) InputWithDefaults(in json.RawMessage) json.RawMessage {
+	return intercept.InputWithDefaults(g.CoreTool, in)
+}
 
 func (g *guardedTool) Call(ctx context.Context, in json.RawMessage, tc *actool.ToolContext) (res actool.Result, err error) {
 	defer func() {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 
+	"github.com/Autumn-27/artex/intercept"
 	actool "github.com/Autumn-27/norma/tool"
 )
 
@@ -132,6 +133,10 @@ type overriddenTool struct {
 func (o *overriddenTool) Description() string         { return o.desc }
 func (o *overriddenTool) InputSchema() map[string]any { return o.schema }
 
+func (o *overriddenTool) InputWithDefaults(in json.RawMessage) json.RawMessage {
+	return intercept.InputWithDefaults(o.CoreTool, injectDefaults(in, o.schema))
+}
+
 func (o *overriddenTool) Call(ctx context.Context, in json.RawMessage, tc *actool.ToolContext) (actool.Result, error) {
 	return o.CoreTool.Call(ctx, injectDefaults(in, o.schema), tc)
 }
@@ -149,6 +154,9 @@ func injectDefaults(in json.RawMessage, schema map[string]any) json.RawMessage {
 		if err := json.Unmarshal(in, &m); err != nil {
 			return in // non-object input: don't touch it
 		}
+	}
+	if m == nil {
+		m = make(map[string]json.RawMessage)
 	}
 	changed := false
 	for k, dv := range defs {

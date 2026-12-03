@@ -22,7 +22,7 @@ func TestTraceExactCorrelationAndSnapshot(t *testing.T) {
 		t.Fatalf("wrong snapshot: %+v", a)
 	}
 	var got string
-	trace.bind("call-a", func(status, output string, cut bool) { got = status + ":" + output })
+	trace.bind(callCtx.Value(callKey{}).(callContext).call, func(status, output string, cut bool) { got = status + ":" + output })
 	trace.Complete("different-call", "wrong", false)
 	if got != "" {
 		t.Fatal("unrelated result attached")
@@ -100,7 +100,8 @@ func TestTraceBoundsAndMissingResult(t *testing.T) {
 		trace.Append(db.InterceptContextEntry{Kind: "text", Text: strings.Repeat("中", entryLimit)})
 	}
 	trace.Start("a", "Read", []byte(`{}`))
-	a := auditFor(WithCall(ctx, "Read", []byte(`{}`)), Decision{}, nil, "pending")
+	callCtx := WithCall(ctx, "Read", []byte(`{}`))
+	a := auditFor(callCtx, Decision{}, nil, "pending")
 	if !a.UserTruncated || !a.ContextTruncated || len(a.Context) != contextLimit || !utf8.ValidString(a.UserMessage) {
 		t.Fatal("unbounded/invalid snapshot")
 	}
@@ -110,11 +111,137 @@ func TestTraceBoundsAndMissingResult(t *testing.T) {
 		}
 	}
 	got := ""
-	trace.bind("a", func(status, _ string, _ bool) { got = status })
+	trace.bind(callCtx.Value(callKey{}).(callContext).call, func(status, _ string, _ bool) { got = status })
 	trace.Finish()
 	if got != "unknown" {
 		t.Fatalf("missing result presented as %q", got)
 	}
+}
+
+func TestTraceCancelsInterruptedReviewAndCompletesLateBinding(t *testing.T) {
+	ctx, trace := WithTrace(t.Context(), "test", nil)
+	t.Cleanup(trace.Finish)
+	input := []byte(`{"path":"notes.txt"}`)
+	trace.Start("call", "Read", input)
+	callCtx := WithCall(ctx, "Read", input)
+	trace.Complete("call", "tool execution interrupted", true)
+	if callCtx.Err() == nil {
+		t.Fatal("interrupted call still has a live approval context")
+	}
+	got := ""
+	trace.bind(callCtx.Value(callKey{}).(callContext).call, func(status, _ string, _ bool) { got = status })
+	if got != "unknown" {
+		t.Fatalf("late audit binding got %q", got)
+	}
+	trace.Start("late", "Read", input)
+	trace.Complete("late", "tool execution interrupted", true)
+	if WithCall(ctx, "Read", input).Err() == nil {
+		t.Fatal("late tool hook can still start a review")
+	}
+}
+
+func TestTraceDrainsLateHooksWithoutClaimingLiveCalls(t *testing.T) {
+	ctx, trace := WithTrace(t.Context(), "test", nil)
+	defer trace.Finish()
+	input := []byte("{}")
+	for _, id := range []string{"late-1", "late-2"} {
+		trace.Start(id, "Read", input)
+		trace.Complete(id, "tool execution interrupted", true)
+	}
+
+	trace.Start("overlap", "Read", input)
+	hook := WithCall(ctx, "Read", input)
+	if hook.Err() == nil || hook.Value(callKey{}).(callContext).audit.Correlation != "ambiguous" {
+		t.Fatal("a hook overlapping an interruption must not be authorized or bound")
+	}
+	trace.Complete("overlap", "blocked", true)
+
+	for range 2 {
+		if WithCall(ctx, "Read", input).Err() == nil {
+			t.Fatal("late hook must be denied")
+		}
+	}
+
+	trace.Start("fresh", "Read", input)
+	hook = WithCall(ctx, "Read", input)
+	if hook.Err() != nil || hook.Value(callKey{}).(callContext).audit.ToolUseID != "fresh" {
+		t.Fatal("fresh call after all late hooks drained must correlate normally")
+	}
+}
+
+func TestTraceDelayedInterruptedHookCannotClaimSubsequentRetry(t *testing.T) {
+	ctx, trace := WithTrace(t.Context(), "test", nil)
+	defer trace.Finish()
+	input := []byte(`{"path":"notes.txt"}`)
+
+	// An interrupted call whose PreToolUse goroutine has not exited yet.
+	trace.Start("old", "Read", input)
+	trace.Complete("old", "tool execution interrupted", true)
+
+	// retry-1 starts, gets blocked, and finishes while old's hook is still delayed.
+	trace.Start("retry-1", "Read", input)
+	first := WithCall(ctx, "Read", input)
+	if first.Err() == nil || context.Cause(first) != ErrInterruptedCallAmbiguous {
+		t.Fatalf("retry-1 hook = %v (%v), want ambiguous cancel", first.Err(), context.Cause(first))
+	}
+	trace.Complete("retry-1", "Blocked by hook", true)
+
+	// retry-2 appears before old's delayed hook arrives: old must NOT claim retry-2.
+	trace.Start("retry-2", "Read", input)
+	delayedOld := WithCall(ctx, "Read", input)
+	if delayedOld.Err() == nil || context.Cause(delayedOld) != ErrInterruptedCallAmbiguous {
+		t.Fatalf("delayed old hook during retry-2 = %v (%v), want ambiguous cancel", delayedOld.Err(), context.Cause(delayedOld))
+	}
+	if a := delayedOld.Value(callKey{}).(callContext).audit; a.Correlation != "ambiguous" || a.ToolUseID != "" {
+		t.Fatalf("delayed old hook bound to retry-2: %+v", a)
+	}
+
+	// retry-2's own hook also stays blocked; now 3 hooks arrived for 2 retries,
+	// proving old's hook has drained.
+	retry2Hook := WithCall(ctx, "Read", input)
+	if retry2Hook.Err() == nil || context.Cause(retry2Hook) != ErrInterruptedCallAmbiguous {
+		t.Fatalf("retry-2 hook = %v (%v), want ambiguous cancel", retry2Hook.Err(), context.Cause(retry2Hook))
+	}
+	trace.Complete("retry-2", "Blocked by hook", true)
+
+	// Once old has provably drained, retry-3 correlates normally.
+	trace.Start("retry-3", "Read", input)
+	live := WithCall(ctx, "Read", input)
+	if live.Err() != nil || live.Value(callKey{}).(callContext).audit.ToolUseID != "retry-3" {
+		t.Fatalf("retry-3 after drain failed: err=%v audit=%+v", live.Err(), live.Value(callKey{}).(callContext).audit)
+	}
+	trace.Complete("retry-3", "ok", false)
+}
+
+func TestTraceUnobservedInterruptionRemainsBlockedUntilDrained(t *testing.T) {
+	ctx, trace := WithTrace(t.Context(), "test", nil)
+	defer trace.Finish()
+	input := []byte(`{"path":"notes.txt"}`)
+
+	trace.Start("old", "Read", input)
+	trace.Complete("old", "tool execution interrupted", true)
+
+	// As long as only one hook arrives per retry, old's hook might still be in flight.
+	for _, id := range []string{"retry-1", "retry-2"} {
+		trace.Start(id, "Read", input)
+		hook := WithCall(ctx, "Read", input)
+		if hook.Err() == nil || context.Cause(hook) != ErrInterruptedCallAmbiguous {
+			t.Fatalf("%s hook = %v (%v), want ambiguous cancel", id, hook.Err(), context.Cause(hook))
+		}
+		trace.Complete(id, "Blocked by hook", true)
+	}
+
+	// Once old's late hook arrives with no live candidate, it drains the pending count.
+	if orphaned := WithCall(ctx, "Read", input); orphaned.Err() == nil || context.Cause(orphaned) != context.Canceled {
+		t.Fatalf("orphaned late hook = %v (%v), want context.Canceled", orphaned.Err(), context.Cause(orphaned))
+	}
+
+	trace.Start("retry-3", "Read", input)
+	live := WithCall(ctx, "Read", input)
+	if live.Err() != nil || live.Value(callKey{}).(callContext).audit.ToolUseID != "retry-3" {
+		t.Fatalf("retry-3 after orphaned drain failed: err=%v audit=%+v", live.Err(), live.Value(callKey{}).(callContext).audit)
+	}
+	trace.Complete("retry-3", "ok", false)
 }
 
 func TestTraceConcurrentDistinctCalls(t *testing.T) {

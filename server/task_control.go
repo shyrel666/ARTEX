@@ -3,16 +3,26 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
+	"slices"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/sidequestion"
 )
 
 const maxBatchControlIDs = 100
+
+const (
+	maxIntentCancelChecks    = 6
+	intentCancelRecheckDelay = 50 * time.Millisecond
+)
 
 type taskControlResult struct {
 	ID     string `json:"id"`
@@ -134,7 +144,7 @@ func (s *Server) applyTaskControlWithCause(t *Task, action string, pauseCause er
 		// compensated and does not lose an otherwise valid conversation turn.
 		s.cancelTaskChat(t.ID, agent.AbortChatPausedWithTask)
 		out.Paused, out.Status = true, "paused"
-		go s.reconcileConcurrency()
+		s.startBackground(s.reconcileConcurrency)
 	case "resume":
 		queued, err := s.admitPausedTask(t)
 		if err != nil {
@@ -214,33 +224,73 @@ func (s *Server) applyIntentControl(ctx context.Context, t *Task, iid int64, act
 		if reason == "" {
 			return out, fmt.Errorf("请填写删除原因")
 		}
-		if node.State == "running" {
-			if err := s.engine.ControlWork(ctx, iid, "cancel"); err != nil {
-				return out, err
-			}
-		}
 		summary := intentSummaryOf(node)
-		if mode == "hard" {
-			cleanup, err := t.Store.CancelIntent(iid)
-			if err != nil {
-				return out, err
+		deleteIntent := func() error {
+			if err := ctx.Err(); err != nil {
+				return err
 			}
-			s.cancelWorkerSide(t.ID, t.ExpID, iid)
-			t.NotifyCancelled(iid, summary, reason)
-			out.Deleted = &cleanup
-			out.State = "" // 节点已删除,前端据 Deleted 从列表移除
-		} else {
-			if _, err := t.Store.SoftDeleteIntent(iid, reason); err != nil {
-				return out, err
+			if mode != "hard" {
+				_, err := t.Store.SoftDeleteIntentContext(ctx, iid, reason)
+				return err
 			}
+			cleanup, err := s.deleteIntentCascade(ctx, t, iid)
+			if err == nil {
+				out.Deleted = &cleanup
+			}
+			return err
+		}
+
+		if err := s.cancelRunningIntentsBeforeDelete(ctx, deleteIntent); err != nil {
+			return out, err
+		}
+		if mode != "hard" {
 			s.cancelWorkerSide(t.ID, t.ExpID, iid)
-			t.NotifyCancelled(iid, summary, reason)
 			out.State = db.StateIntentDeleted
 		}
+		t.NotifyCancelled(iid, summary, reason)
 	default:
 		return out, fmt.Errorf("action must be pause|resume|cancel")
 	}
 	return out, nil
+}
+
+func (s *Server) cancelRunningIntentsBeforeDelete(ctx context.Context, deleteIntent func() error) error {
+	for check := 1; ; check++ {
+		err := deleteIntent()
+		var running *db.RunningIntentConflict
+		if check == maxIntentCancelChecks || !errors.As(err, &running) {
+			return err
+		}
+
+		waitForHandle := false
+		for _, id := range running.IntentIDs {
+			err := s.engine.ControlWork(ctx, id, "cancel")
+			if errors.Is(err, errWorkHandleMissing) {
+				waitForHandle = true
+			} else if err != nil {
+				return err
+			}
+		}
+		if waitForHandle && sleepCtx(ctx, intentCancelRecheckDelay) {
+			return ctx.Err()
+		}
+	}
+}
+
+func (s *Server) deleteIntentCascade(ctx context.Context, t *Task, intentID int64) (db.IntentCleanup, error) {
+	cleanup, err := t.Store.CancelIntentContext(ctx, intentID)
+	if err != nil {
+		return db.IntentCleanup{}, err
+	}
+	if s.side != nil && len(cleanup.IntentIDs) > 0 {
+		taskID, _ := strconv.ParseInt(t.ID, 10, 64)
+		s.side.commands.Lock()
+		s.cancelSideWhere(func(parent sidequestion.Parent) bool {
+			return parent.TaskID == taskID && parent.ExplorationID == t.ExpID && slices.Contains(cleanup.IntentIDs, parent.IntentID)
+		})
+		s.side.commands.Unlock()
+	}
+	return cleanup, nil
 }
 
 func (s *Server) controlTasksBatch(w http.ResponseWriter, r *http.Request) {

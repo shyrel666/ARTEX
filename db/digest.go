@@ -5,53 +5,59 @@ package db
 // covers edges that are the source of truth for "which digest folds node X".
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
 )
 
+var ErrDigestStale = errors.New("task or graph changed during compaction")
+
+// ErrDigestTaskIneligible distinguishes a task-state refusal from a stale graph.
+// It remains a stale condition for callers that only need to know to abort.
+var ErrDigestTaskIneligible = fmt.Errorf("%w: persisted task is ineligible", ErrDigestStale)
+
+const digestTaskQuery = `SELECT id FROM tasks WHERE exploration_id=$1
+	AND status IN ('created','running')
+	AND NOT paused AND NOT queued AND archived_at IS NULL AND deleted_at IS NULL`
+
+type digestTaskQueryer interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}
+
+func (s *ExplorationStore) checkDigestTask(ctx context.Context, q digestTaskQueryer, query string) error {
+	var taskID int64
+	err := q.QueryRowContext(ctx, query, s.expID).Scan(&taskID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrDigestTaskIneligible
+	}
+	return err
+}
+
+// CheckDigestEligibility verifies task state before a compaction model call.
+func (s *ExplorationStore) CheckDigestEligibility(ctx context.Context) error {
+	return s.checkDigestTask(ctx, s.db, digestTaskQuery)
+}
+
 // BumpRound advances this exploration's planner-round counter and returns the
-// new value (§2.3). Called once per planner wake-up.
-func (s *ExplorationStore) BumpRound() (int64, error) {
-	var r int64
-	err := s.db.QueryRow(`UPDATE explorations SET round_no = round_no + 1 WHERE id=$1 RETURNING round_no`, s.expID).Scan(&r)
-	return r, err
-}
-
-// RoundNo returns the current planner-round counter.
-func (s *ExplorationStore) RoundNo() (int64, error) {
-	var r int64
-	err := s.db.QueryRow(`SELECT round_no FROM explorations WHERE id=$1`, s.expID).Scan(&r)
-	return r, err
-}
-
-// ColdStamps returns cold_since_round for every foldable node (intent/fact):
-// id → *round (nil when the node is hot / unstamped). Used to compute the ≥R
-// debounce and to know which stamps to set/clear this round.
-func (s *ExplorationStore) ColdStamps() (map[int64]*int64, error) {
-	rows, err := s.db.Query(`SELECT id, cold_since_round FROM exploration_nodes
-		WHERE exploration_id=$1 AND kind IN ('intent','fact')`, s.expID)
+// new value (§2.3) when the owning task is eligible for compaction.
+func (s *ExplorationStore) BumpRound(ctx context.Context) (int64, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return nil, err
+		return 0, err
 	}
-	defer rows.Close()
-	out := map[int64]*int64{}
-	for rows.Next() {
-		var id int64
-		var cs sql.NullInt64
-		if err := rows.Scan(&id, &cs); err != nil {
-			return nil, err
-		}
-		if cs.Valid {
-			v := cs.Int64
-			out[id] = &v
-		} else {
-			out[id] = nil
-		}
+	defer tx.Rollback()
+	if err := s.checkDigestTask(ctx, tx, digestTaskQuery+" FOR SHARE"); err != nil {
+		return 0, err
 	}
-	return out, rows.Err()
+	var r int64
+	if err := tx.QueryRowContext(ctx, `UPDATE explorations SET round_no = round_no + 1 WHERE id=$1 RETURNING round_no`, s.expID).Scan(&r); err != nil {
+		return 0, err
+	}
+	return r, tx.Commit()
 }
 
 // StampOp is one cold_since_round change: Set stamps Round; !Set clears it.
@@ -62,22 +68,25 @@ type StampOp struct {
 }
 
 // ApplyStampOps writes a batch of cold_since_round changes in one transaction.
-func (s *ExplorationStore) ApplyStampOps(ops []StampOp) error {
+func (s *ExplorationStore) ApplyStampOps(ctx context.Context, ops []StampOp) error {
 	if len(ops) == 0 {
 		return nil
 	}
-	tx, err := s.db.Begin()
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
+	if err := s.checkDigestTask(ctx, tx, digestTaskQuery+" FOR SHARE"); err != nil {
+		return err
+	}
 	for _, o := range ops {
 		if o.Set {
-			if _, err := tx.Exec(`UPDATE exploration_nodes SET cold_since_round=$1 WHERE id=$2 AND exploration_id=$3`, o.Round, o.ID, s.expID); err != nil {
+			if _, err := tx.ExecContext(ctx, `UPDATE exploration_nodes SET cold_since_round=$1 WHERE id=$2 AND exploration_id=$3`, o.Round, o.ID, s.expID); err != nil {
 				return err
 			}
 		} else {
-			if _, err := tx.Exec(`UPDATE exploration_nodes SET cold_since_round=NULL WHERE id=$1 AND exploration_id=$2`, o.ID, s.expID); err != nil {
+			if _, err := tx.ExecContext(ctx, `UPDATE exploration_nodes SET cold_since_round=NULL WHERE id=$1 AND exploration_id=$2`, o.ID, s.expID); err != nil {
 				return err
 			}
 		}
@@ -85,23 +94,185 @@ func (s *ExplorationStore) ApplyStampOps(ops []StampOp) error {
 	return tx.Commit()
 }
 
-// ContentVersions returns id → content_version for all nodes (§5.3 signature).
-func (s *ExplorationStore) ContentVersions() (map[int64]int, error) {
-	rows, err := s.db.Query(`SELECT id, content_version FROM exploration_nodes WHERE exploration_id=$1`, s.expID)
+// DigestSnapshot is one consistent read of the inputs to cold-node compaction.
+type DigestSnapshot struct {
+	Round    int64
+	Nodes    []*Node
+	Edges    []Edge
+	Versions map[int64]int
+	Stamps   map[int64]*int64
+}
+
+// DigestFormatVersion identifies bodies generated from the same members and
+// anchors that were checked at commit time.
+const DigestFormatVersion = 1
+
+// DigestReferences are the persisted IDs used to validate and expand a digest.
+type DigestReferences struct {
+	FormatVersion int     `json:"format_version"`
+	AnchorIDs     []int64 `json:"anchor_ids"`
+	MemberIDs     struct {
+		Facts   []int64 `json:"facts"`
+		Intents []int64 `json:"intents"`
+	} `json:"member_ids"`
+}
+
+func (r DigestReferences) Members() []int64 {
+	ids := make([]int64, 0, len(r.MemberIDs.Facts)+len(r.MemberIDs.Intents))
+	ids = append(ids, r.MemberIDs.Facts...)
+	return append(ids, r.MemberIDs.Intents...)
+}
+
+// NodeDetail includes the references needed to check a digest in the same
+// snapshot as its body. Related nodes carry only their state and compact data.
+type NodeDetail struct {
+	Node    *Node
+	Covers  []int64
+	Related map[int64]*Node
+}
+
+// NodeDetailWithSources reads a visible node and any digest references in one
+// repeatable-read snapshot. All related-node reads stay in the owner's exploration.
+func (s *ExplorationStore) NodeDetailWithSources(ctx context.Context, id int64) (NodeDetail, error) {
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true, Isolation: sql.LevelRepeatableRead})
 	if err != nil {
-		return nil, err
+		return NodeDetail{}, err
+	}
+	defer tx.Rollback()
+
+	row := tx.QueryRowContext(ctx, `
+WITH visible(exploration_id, source_task_id) AS (
+    SELECT $1::bigint, 0::bigint
+    UNION ALL
+    SELECT source.exploration_id, source.id`+directSourcesFrom+`
+)
+SELECT `+nodeCols+`, exploration_id, source_task_id,
+       CASE WHEN n.kind='digest' THEN ARRAY_TO_JSON(ARRAY(
+           SELECT dst_id FROM exploration_edges
+           WHERE exploration_id=n.exploration_id AND src_id=n.id AND rel='covers'
+           ORDER BY dst_id
+       )) END
+FROM exploration_nodes n JOIN visible USING (exploration_id)
+WHERE n.id=$2`, s.expID, id)
+	var ownerExp, sourceTask int64
+	var coversJSON []byte
+	n, err := scanNode(row, &ownerExp, &sourceTask, &coversJSON)
+	if errors.Is(err, sql.ErrNoRows) {
+		return NodeDetail{}, nil
+	}
+	if err != nil {
+		return NodeDetail{}, err
+	}
+	if sourceTask != 0 {
+		if !n.VisibleToLinkedTask() {
+			return NodeDetail{}, nil
+		}
+		markInheritedNode(n, sourceTask)
+	}
+	detail := NodeDetail{Node: n}
+	if n.Kind == KindDigest {
+		if err := json.Unmarshal(coversJSON, &detail.Covers); err != nil {
+			return NodeDetail{}, err
+		}
+		if err := detail.loadRelated(ctx, tx, ownerExp); err != nil {
+			return NodeDetail{}, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return NodeDetail{}, err
+	}
+	return detail, nil
+}
+
+func (d *NodeDetail) loadRelated(ctx context.Context, tx *sql.Tx, ownerExp int64) error {
+	var refs DigestReferences
+	if json.Unmarshal(d.Node.Payload, &refs) != nil || refs.FormatVersion != DigestFormatVersion {
+		return nil // The reader rejects unverifiable bodies without expanding their references.
+	}
+	ids := append(refs.Members(), refs.AnchorIDs...)
+	ids = append(ids, d.Covers...)
+	rows, err := tx.QueryContext(ctx, `
+SELECT id, kind, state, jsonb_build_object('summary', payload->'summary', 'confidence', payload->'confidence')
+FROM exploration_nodes WHERE exploration_id=$1 AND id=ANY($2::bigint[])`, ownerExp, ids)
+	if err != nil {
+		return err
 	}
 	defer rows.Close()
-	out := map[int64]int{}
+	d.Related = make(map[int64]*Node)
 	for rows.Next() {
-		var id int64
-		var v int
-		if err := rows.Scan(&id, &v); err != nil {
-			return nil, err
+		var n Node
+		if err := rows.Scan(&n.ID, &n.Kind, &n.State, &n.Payload); err != nil {
+			return err
 		}
-		out[id] = v
+		if d.Node.Inherited && !n.VisibleToLinkedTask() {
+			// Its body can paraphrase this member or anchor.
+			*d = NodeDetail{}
+			return nil
+		}
+		d.Related[n.ID] = &n
 	}
-	return out, rows.Err()
+	return rows.Err()
+}
+
+func (s *ExplorationStore) DigestSnapshot(ctx context.Context) (DigestSnapshot, error) {
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true, Isolation: sql.LevelRepeatableRead})
+	if err != nil {
+		return DigestSnapshot{}, err
+	}
+	defer tx.Rollback()
+	view, err := s.digestSnapshot(ctx, tx, false)
+	if err != nil {
+		return DigestSnapshot{}, err
+	}
+	return view, tx.Commit()
+}
+
+func (s *ExplorationStore) digestSnapshot(ctx context.Context, tx *sql.Tx, lock bool) (DigestSnapshot, error) {
+	var lockNode, lockEdge string
+	if lock {
+		// Lock the exploration and nodes against edits and FK-backed inserts.
+		// Lock existing edges too so removals cannot change the verified graph.
+		lockNode, lockEdge = " FOR UPDATE", " FOR SHARE"
+	}
+	view := DigestSnapshot{Versions: map[int64]int{}, Stamps: map[int64]*int64{}}
+	if err := tx.QueryRowContext(ctx, `SELECT round_no FROM explorations WHERE id=$1`+lockNode, s.expID).Scan(&view.Round); err != nil {
+		return view, err
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT id, kind, state, payload, content_version, cold_since_round
+		FROM exploration_nodes WHERE exploration_id=$1 ORDER BY id`+lockNode, s.expID)
+	if err != nil {
+		return view, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		n := &Node{}
+		var version int
+		var stamp *int64
+		if err := rows.Scan(&n.ID, &n.Kind, &n.State, &n.Payload, &version, &stamp); err != nil {
+			return view, err
+		}
+		view.Nodes = append(view.Nodes, n)
+		view.Versions[n.ID] = version
+		if stamp != nil {
+			view.Stamps[n.ID] = stamp
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return view, err
+	}
+	edges, err := tx.QueryContext(ctx, `SELECT src_id, rel, dst_id FROM exploration_edges WHERE exploration_id=$1`+lockEdge, s.expID)
+	if err != nil {
+		return view, err
+	}
+	defer edges.Close()
+	for edges.Next() {
+		var e Edge
+		if err := edges.Scan(&e.From, &e.Rel, &e.To); err != nil {
+			return view, err
+		}
+		view.Edges = append(view.Edges, e)
+	}
+	return view, edges.Err()
 }
 
 // ActiveDigests returns the exploration's live digest nodes (state='active'),
@@ -114,36 +285,6 @@ func (s *ExplorationStore) ActiveDigests() ([]*Node, error) {
 	}
 	defer rows.Close()
 	return scanNodes(rows)
-}
-
-// AddDigest writes one digest node and its covers edges (digest→member) in a
-// single transaction. payload is the digest body + member_ids + generation +
-// signature (see cold-digest §1). Returns the new digest id.
-func (s *ExplorationStore) AddDigest(payload map[string]any, memberIDs []int64) (int64, error) {
-	raw, _ := json.Marshal(payload)
-	tx, err := s.db.Begin()
-	if err != nil {
-		return 0, err
-	}
-	defer tx.Rollback()
-	var id int64
-	if err := tx.QueryRow(`
-INSERT INTO exploration_nodes(exploration_id, kind, payload, priority, state, origin)
-VALUES ($1, $2, $3, 0, $4, 'compactor') RETURNING id`,
-		s.expID, KindDigest, string(raw), StateDigestActive).Scan(&id); err != nil {
-		return 0, err
-	}
-	for _, m := range memberIDs {
-		if m == id {
-			continue
-		}
-		if _, err := tx.Exec(`
-INSERT INTO exploration_edges(exploration_id, src_id, rel, dst_id) VALUES ($1,$2,$3,$4)
-ON CONFLICT (exploration_id, src_id, rel, dst_id) DO NOTHING`, s.expID, id, RelCovers, m); err != nil {
-			return 0, err
-		}
-	}
-	return id, tx.Commit()
 }
 
 // CoveredMembers maps member id → covering digest id, for ACTIVE digests only
@@ -194,27 +335,57 @@ func (s *ExplorationStore) DigestMembers(digestID int64) ([]int64, error) {
 	return ids, rows.Err()
 }
 
-// SupersedeDigests retires digest nodes (state→superseded) AND removes their
-// covers edges, atomically, so the active-coverage set (CoveredMembers) never
-// double-counts a member during a major recompaction (§5.1). The digest node
-// itself is kept (node_detail can still resolve it).
-func (s *ExplorationStore) SupersedeDigests(ids []int64) error {
-	if len(ids) == 0 {
+type DigestWrite struct {
+	Payload map[string]any
+	Members []int64
+}
+
+// CommitDigests verifies a fresh graph in the write transaction and updates
+// active coverage atomically. The validation callback performs no I/O.
+func (s *ExplorationStore) CommitDigests(ctx context.Context, retire []int64, writes []DigestWrite, valid func(DigestSnapshot) bool) error {
+	if len(retire) == 0 && len(writes) == 0 {
 		return nil
 	}
-	tx, err := s.db.Begin()
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	for _, id := range ids {
-		if _, err := tx.Exec(`DELETE FROM exploration_edges
+	if err := s.checkDigestTask(ctx, tx, digestTaskQuery+" FOR SHARE"); err != nil {
+		return err
+	}
+	view, err := s.digestSnapshot(ctx, tx, true)
+	if err != nil {
+		return err
+	}
+	if !valid(view) {
+		return ErrDigestStale
+	}
+	for _, id := range retire {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM exploration_edges
 			WHERE exploration_id=$1 AND src_id=$2 AND rel=$3`, s.expID, id, RelCovers); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(`UPDATE exploration_nodes SET state=$1 WHERE id=$2 AND exploration_id=$3 AND kind=$4`,
+		if _, err := tx.ExecContext(ctx, `UPDATE exploration_nodes SET state=$1 WHERE id=$2 AND exploration_id=$3 AND kind=$4`,
 			StateDigestSuperseded, id, s.expID, KindDigest); err != nil {
 			return err
+		}
+	}
+	for _, write := range writes {
+		raw, err := json.Marshal(write.Payload)
+		if err != nil {
+			return err
+		}
+		var id int64
+		if err := tx.QueryRowContext(ctx, `INSERT INTO exploration_nodes(exploration_id, kind, payload, priority, state, origin)
+			VALUES ($1,$2,$3,0,$4,'compactor') RETURNING id`, s.expID, KindDigest, string(jsonbClean(raw)), StateDigestActive).Scan(&id); err != nil {
+			return err
+		}
+		for _, memberID := range write.Members {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO exploration_edges(exploration_id, src_id, rel, dst_id)
+				VALUES ($1,$2,$3,$4)`, s.expID, id, RelCovers, memberID); err != nil {
+				return err
+			}
 		}
 	}
 	return tx.Commit()

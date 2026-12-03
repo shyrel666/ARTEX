@@ -52,6 +52,10 @@ func WithReviewWorkingDirectory(ctx context.Context, workingDir string) context.
 }
 
 func BuildReviewInput(ctx context.Context, tool string, arguments json.RawMessage) (ReviewInput, error) {
+	const argumentsLimit = 64 * 1024
+	if len(arguments) > argumentsLimit {
+		return ReviewInput{}, fmt.Errorf("工具参数超过模型审批大小限制")
+	}
 	if !json.Valid(arguments) {
 		return ReviewInput{}, fmt.Errorf("工具参数不是有效 JSON")
 	}

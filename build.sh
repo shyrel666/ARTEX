@@ -87,9 +87,17 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 
-command -v go >/dev/null 2>&1 || die "未检测到 Go（项目需要 Go 1.26 或更高版本）"
-
+go_version="$(awk -F '[[:space:]]+' '$1 == "go" {print $2; exit}' go.mod)"
+export GOTOOLCHAIN="go${go_version}"
+command -v go >/dev/null 2>&1 || die "未检测到 Go，请安装 Go ${go_version}：https://go.dev/dl/"
 ARTEX_GOSUMDB="${ARTEX_GOSUMDB:-sum.golang.org}"
+toolchain="$(GOSUMDB="$ARTEX_GOSUMDB" go version)"
+info "$toolchain"
+
+case "$OSTYPE" in
+  msys*|cygwin*) windows_host=1 ;;
+  *) windows_host=0 ;;
+esac
 if [ -z "${ARTEX_BUILD_VERSION:-}" ]; then
   if command -v git >/dev/null 2>&1 && git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
     ARTEX_BUILD_VERSION="$(git describe --tags --always --dirty)"
@@ -115,15 +123,24 @@ if [ "${ARTEX_SKIP_FRONTEND:-0}" = "1" ]; then
   [ -d server/webui/dist ] || die "ARTEX_SKIP_FRONTEND=1 但 server/webui/dist 不存在"
 else
   command -v npm >/dev/null 2>&1 || die "未检测到 npm（前端静态构建需要 Node.js/npm）"
-  command -v rsync >/dev/null 2>&1 || die "未检测到 rsync"
+  [ "$windows_host" = "1" ] || command -v rsync >/dev/null 2>&1 || die "未检测到 rsync"
   info "构建前端静态资源"
   if [ "${ARTEX_SKIP_NPM_CI:-0}" != "1" ]; then
     (cd web && npm ci)
   fi
-  (cd web && npm run build:static)
+  (cd web && NEXT_EXPORT=1 npm run build)
+  [ -f web/out/index.html ] || die "前端导出缺少 web/out/index.html"
   info "同步前端资源到 server/webui/dist"
-  mkdir -p server/webui/dist
-  rsync -a --delete web/out/ server/webui/dist/
+  if [ "$windows_host" = "1" ]; then
+    frontend_dist="$(pwd -P)/server/webui/dist"
+    [ "$(realpath -m -- "$frontend_dist")" = "$frontend_dist" ] || die "前端资源目录指向了其他位置：$frontend_dist"
+    rm -rf -- "$frontend_dist"
+    mkdir -p -- "$frontend_dist"
+    cp -a -- web/out/. "$frontend_dist/"
+  else
+    mkdir -p server/webui/dist
+    rsync -a --delete web/out/ server/webui/dist/
+  fi
 fi
 
 compress_binary() {

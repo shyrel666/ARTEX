@@ -1,8 +1,7 @@
-// Package mcphttp contains remote Streamable HTTP and legacy SSE MCP clients.
+// Package mcphttp contains Streamable HTTP, legacy SSE and stdio MCP clients.
 //
-// The core mcp package only speaks stdio; this adapts an HTTP/JSON-RPC MCP server
-// to the same tool.CoreTool shape (mcp__server__tool) WITHOUT touching the SDK.
-// It implements the MCP "Streamable HTTP" transport: JSON-RPC over HTTP POST, with
+// All transports adapt remote tools to the same tool.CoreTool shape.
+// Streamable HTTP uses JSON-RPC over HTTP POST, with
 // the server free to answer either as application/json or a text/event-stream (SSE)
 // carrying the response. Custom headers (e.g. Authorization) come from the MCP
 // row's env map, so a bearer token is configured as {"Authorization":"Bearer …"}.
@@ -22,14 +21,19 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/Autumn-27/norma/llm"
 	"github.com/Autumn-27/norma/permission"
 	actool "github.com/Autumn-27/norma/tool"
+	"golang.org/x/net/idna"
 )
 
 const protocolVersion = "2025-06-18"
-const legacySSEProtocolVersion = "2024-11-05"
+const legacyProtocolVersion = "2024-11-05"
+const requestTimeout = 120 * time.Second
+const closeTimeout = 2 * time.Second
+const maxSSEFrame = 8 << 20
 
 // ToolName mirrors mcp.ToolName so remote tools share the mcp__server__tool scheme.
 func ToolName(server, name string) string { return "mcp__" + server + "__" + name }
@@ -55,13 +59,13 @@ type rpcError struct {
 
 func (e *rpcError) Error() string { return fmt.Sprintf("mcp rpc error %d: %s", e.Code, e.Message) }
 
-// Client is a connection to one remote MCP server. New uses Streamable HTTP;
-// NewSSE uses the legacy GET /sse + POST /message transport.
+// Client is a connection to one MCP server over HTTP, SSE or stdio.
 type Client struct {
 	server  string
 	url     string
 	headers map[string]string
 	http    *http.Client
+	stdio   *stdioTransport
 
 	mu        sync.Mutex
 	nextID    int
@@ -71,12 +75,13 @@ type Client struct {
 	legacySSE    bool
 	messageURL   string
 	streamBody   io.ReadCloser
+	streamCtx    context.Context
 	streamCancel context.CancelFunc
 	streamDone   chan struct{}
-	legacyMu     sync.Mutex
+	legacyCall   chan struct{}
 	pendingMu    sync.Mutex
 	pending      map[int]chan *rpcResponse
-	streamErr    chan error
+	streamErr    error // published by closing streamDone
 	protocol     string
 }
 
@@ -92,6 +97,67 @@ func normalizeHeaders(headers map[string]string) (map[string]string, error) {
 	return out, nil
 }
 
+func newHTTPClient(timeout time.Duration, insecure bool) *http.Client {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	if insecure {
+		transport.Proxy = nil
+		transport.TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
+	}
+	return &http.Client{
+		Transport: transport,
+		Timeout:   timeout,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return errors.New("mcp: too many redirects")
+			}
+			if req.URL.User != nil || !SameHTTPOrigin(via[0].URL, req.URL) {
+				return errors.New("mcp: redirect outside the configured origin")
+			}
+			return nil
+		},
+	}
+}
+
+// SameHTTPOrigin compares the credential destinations of two HTTP URLs.
+func SameHTTPOrigin(a, b *url.URL) bool {
+	if a == nil || b == nil || a.Scheme != b.Scheme || (a.Scheme != "http" && a.Scheme != "https") ||
+		a.Hostname() == "" || !sameHTTPHost(a.Hostname(), b.Hostname()) {
+		return false
+	}
+	return httpPort(a) == httpPort(b)
+}
+
+// DNS names and the hex digits of IPv6 addresses are case-insensitive.
+// An IPv6 zone identifies a local interface and must match exactly.
+func sameHTTPHost(a, b string) bool {
+	ah, az, aScoped := strings.Cut(a, "%")
+	bh, bz, bScoped := strings.Cut(b, "%")
+	if aScoped != bScoped || az != bz {
+		return false
+	}
+	ah, aErr := asciiHTTPHost(ah)
+	bh, bErr := asciiHTTPHost(bh)
+	return aErr == nil && bErr == nil && strings.EqualFold(ah, bh)
+}
+
+func asciiHTTPHost(host string) (string, error) {
+	// Match net/http's IDNA lookup and preserve its ASCII hostname handling.
+	if strings.IndexFunc(host, func(r rune) bool { return r > unicode.MaxASCII }) < 0 {
+		return host, nil
+	}
+	return idna.Lookup.ToASCII(host)
+}
+
+func httpPort(u *url.URL) string {
+	if port := u.Port(); port != "" {
+		return port
+	}
+	if u.Scheme == "https" {
+		return "443"
+	}
+	return "80"
+}
+
 // New connects to a remote MCP endpoint and performs the initialize handshake.
 // headers are sent on every request (Authorization, custom API keys, …).
 // When insecure is true, TLS certificate verification is skipped so servers that
@@ -101,10 +167,7 @@ func New(ctx context.Context, server, url string, headers map[string]string, ins
 	if err != nil {
 		return nil, err
 	}
-	hc := &http.Client{Timeout: 120 * time.Second}
-	if insecure {
-		hc.Transport = &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}
-	}
+	hc := newHTTPClient(requestTimeout, insecure)
 	c := &Client{
 		server:   server,
 		url:      url,
@@ -113,6 +176,7 @@ func New(ctx context.Context, server, url string, headers map[string]string, ins
 		protocol: protocolVersion,
 	}
 	if err := c.initialize(ctx); err != nil {
+		_ = c.Close()
 		return nil, err
 	}
 	return c, nil
@@ -126,14 +190,21 @@ func NewSSE(ctx context.Context, server, sseURL string, headers map[string]strin
 	if err != nil {
 		return nil, err
 	}
-	hc := &http.Client{} // the SSE stream is intentionally long-lived.
-	if insecure {
-		hc.Transport = &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}
-	}
-	streamCtx, cancel := context.WithCancel(context.Background())
+	hc := newHTTPClient(0, insecure) // the SSE stream is intentionally long-lived.
+	handshakeCtx, cancelHandshake := context.WithTimeout(ctx, requestTimeout)
+	defer cancelHandshake()
+	streamCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	stopHandshake := context.AfterFunc(handshakeCtx, cancel)
+	defer stopHandshake()
+	connected := false
+	defer func() {
+		if !connected {
+			cancel()
+			hc.CloseIdleConnections()
+		}
+	}()
 	req, err := http.NewRequestWithContext(streamCtx, http.MethodGet, sseURL, nil)
 	if err != nil {
-		cancel()
 		return nil, err
 	}
 	req.Header.Set("Accept", "text/event-stream")
@@ -142,19 +213,23 @@ func NewSSE(ctx context.Context, server, sseURL string, headers map[string]strin
 	}
 	resp, err := hc.Do(req)
 	if err != nil {
-		cancel()
+		if handshakeCtx.Err() != nil {
+			return nil, handshakeCtx.Err()
+		}
 		return nil, err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		defer resp.Body.Close()
-		cancel()
 		return nil, fmt.Errorf("mcp sse http %d: %s", resp.StatusCode, readSnippet(resp.Body))
 	}
-	reader := bufio.NewReader(resp.Body)
-	endpoint, err := readSSEEndpoint(reader, sseURL)
+	scanner := bufio.NewScanner(resp.Body)
+	scanner.Buffer(make([]byte, 0, 64*1024), maxSSEFrame)
+	endpoint, err := readSSEEndpoint(scanner, resp.Request.URL)
 	if err != nil {
-		resp.Body.Close()
-		cancel()
+		_ = resp.Body.Close()
+		if handshakeCtx.Err() != nil {
+			return nil, handshakeCtx.Err()
+		}
 		return nil, err
 	}
 	c := &Client{
@@ -165,68 +240,98 @@ func NewSSE(ctx context.Context, server, sseURL string, headers map[string]strin
 		legacySSE:    true,
 		messageURL:   endpoint,
 		streamBody:   resp.Body,
+		streamCtx:    streamCtx,
 		streamCancel: cancel,
 		streamDone:   make(chan struct{}),
+		legacyCall:   make(chan struct{}, 1),
 		pending:      make(map[int]chan *rpcResponse),
-		streamErr:    make(chan error, 1),
-		protocol:     legacySSEProtocolVersion,
+		protocol:     legacyProtocolVersion,
 	}
-	go c.readLegacySSE(reader)
-	if err := c.initialize(ctx); err != nil {
+	go c.readLegacySSE(scanner)
+	if err := c.initialize(handshakeCtx); err != nil {
+		if cause := handshakeCtx.Err(); cause != nil {
+			err = cause
+		}
 		_ = c.Close()
 		return nil, err
 	}
+	stopHandshake()
+	if err := handshakeCtx.Err(); err != nil {
+		_ = c.Close()
+		return nil, err
+	}
+	connected = true
 	return c, nil
 }
 
-func readSSEEndpoint(r *bufio.Reader, base string) (string, error) {
+func readSSEEndpoint(scanner *bufio.Scanner, base *url.URL) (string, error) {
 	for {
-		line, err := r.ReadString('\n')
+		event, data, err := readSSEFrame(scanner)
 		if err != nil {
 			return "", fmt.Errorf("mcp sse endpoint: %w", err)
 		}
-		line = strings.TrimRight(line, "\r\n")
-		if !strings.HasPrefix(line, "data:") {
+		if event != "endpoint" {
 			continue
 		}
-		candidate := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
-		if candidate == "" {
-			continue
+		candidate := strings.TrimSpace(data)
+		ref, err := url.Parse(candidate)
+		if err != nil || candidate == "" || ref.User != nil || ref.Fragment != "" {
+			return "", errors.New("mcp sse endpoint: invalid URL")
 		}
-		u, err := url.Parse(candidate)
-		if err != nil {
-			return "", fmt.Errorf("mcp sse endpoint URL: %w", err)
+		endpoint := base.ResolveReference(ref)
+		if !SameHTTPOrigin(base, endpoint) || endpoint.Opaque != "" {
+			return "", errors.New("mcp sse endpoint: outside the configured origin")
 		}
-		if !u.IsAbs() {
-			b, err := url.Parse(base)
-			if err != nil {
-				return "", err
-			}
-			candidate = b.ResolveReference(u).String()
-		}
-		return candidate, nil
+		return endpoint.String(), nil
 	}
 }
 
-func (c *Client) readLegacySSE(r *bufio.Reader) {
-	defer close(c.streamDone)
-	for {
-		line, err := r.ReadString('\n')
-		if err != nil {
-			if !errors.Is(err, context.Canceled) {
-				select {
-				case c.streamErr <- err:
-				default:
-				}
+func readSSEFrame(scanner *bufio.Scanner) (string, string, error) {
+	var event string
+	var data strings.Builder
+	for scanner.Scan() {
+		line := scanner.Text()
+		if line == "" {
+			if data.Len() != 0 {
+				return event, strings.TrimSuffix(data.String(), "\n"), nil
 			}
+			event = ""
+			continue
+		}
+		field, value, _ := strings.Cut(line, ":")
+		value = strings.TrimPrefix(value, " ")
+		switch field {
+		case "event":
+			event = value
+		case "data":
+			if data.Len()+len(value)+1 > maxSSEFrame {
+				return "", "", errors.New("mcp sse frame exceeds size limit")
+			}
+			data.WriteString(value)
+			data.WriteByte('\n')
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		return "", "", err
+	}
+	return "", "", io.EOF
+}
+
+func (c *Client) readLegacySSE(scanner *bufio.Scanner) {
+	defer close(c.streamDone)
+	defer c.streamBody.Close()
+	defer c.streamCancel()
+	for {
+		event, data, err := readSSEFrame(scanner)
+		if err != nil {
+			c.streamErr = fmt.Errorf("mcp sse stream: %w", err)
 			return
 		}
-		line = strings.TrimRight(line, "\r\n")
-		if !strings.HasPrefix(line, "data:") {
+		if event != "" && event != "message" {
 			continue
 		}
 		var response rpcResponse
-		if err := json.Unmarshal([]byte(strings.TrimSpace(strings.TrimPrefix(line, "data:"))), &response); err != nil || response.ID == 0 {
+		if err := json.Unmarshal([]byte(data), &response); err != nil || response.ID == 0 {
 			continue
 		}
 		c.pendingMu.Lock()
@@ -244,10 +349,14 @@ func (c *Client) initialize(ctx context.Context) error {
 	if version == "" {
 		version = protocolVersion
 	}
+	clientName := "artex"
+	if c.stdio != nil {
+		clientName = "norma"
+	}
 	if _, err := c.call(ctx, "initialize", map[string]any{
 		"protocolVersion": version,
 		"capabilities":    map[string]any{},
-		"clientInfo":      map[string]any{"name": "artex", "version": "0.2"},
+		"clientInfo":      map[string]any{"name": clientName, "version": "0.2"},
 	}); err != nil {
 		return err
 	}
@@ -355,18 +464,19 @@ func (c *Client) Call(ctx context.Context, tool string, args any) (string, error
 // Close terminates the MCP session best-effort (DELETE with the session id, per the
 // Streamable HTTP spec). Servers that don't track sessions simply ignore it.
 func (c *Client) Close() error {
+	if c.stdio != nil {
+		c.stdio.close()
+		return nil
+	}
+	defer c.http.CloseIdleConnections()
 	if c.legacySSE {
-		if c.streamCancel != nil {
-			c.streamCancel()
-		}
-		if c.streamBody != nil {
-			_ = c.streamBody.Close()
-		}
+		c.streamCancel()
 		select {
 		case <-c.streamDone:
-		case <-time.After(time.Second):
+			return nil
+		case <-time.After(closeTimeout):
+			return fmt.Errorf("mcp sse stream cleanup: %w", context.DeadlineExceeded)
 		}
-		return nil
 	}
 	c.mu.Lock()
 	sid := c.sessionID
@@ -374,7 +484,9 @@ func (c *Client) Close() error {
 	if sid == "" {
 		return nil
 	}
-	req, err := http.NewRequest(http.MethodDelete, c.url, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), closeTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, c.url, nil)
 	if err != nil {
 		return nil
 	}
@@ -417,6 +529,9 @@ func (c *Client) notify(ctx context.Context, method string, params any) error {
 // server replies 202 Accepted with no body. Otherwise the reply is parsed from JSON
 // or from an SSE stream, whichever the server chose.
 func (c *Client) roundTrip(ctx context.Context, body rpcRequest, expectResp bool) (*rpcResponse, error) {
+	if c.stdio != nil {
+		return c.stdio.roundTrip(ctx, body, expectResp)
+	}
 	if c.legacySSE {
 		return c.legacyRoundTrip(ctx, body, expectResp)
 	}
@@ -479,10 +594,25 @@ func (c *Client) roundTrip(ctx context.Context, body rpcRequest, expectResp bool
 // legacyRoundTrip posts to the endpoint announced by GET /sse. The HTTP POST
 // only acknowledges receipt; the JSON-RPC response arrives on the SSE stream.
 func (c *Client) legacyRoundTrip(ctx context.Context, body rpcRequest, expectResp bool) (*rpcResponse, error) {
-	// Serializing calls keeps the first implementation deterministic while the
-	// shared SSE reader still handles asynchronous delivery.
-	c.legacyMu.Lock()
-	defer c.legacyMu.Unlock()
+	ctx, cancelTimeout := context.WithTimeout(ctx, requestTimeout)
+	defer cancelTimeout()
+	select {
+	case c.legacyCall <- struct{}{}:
+		defer func() { <-c.legacyCall }()
+	case <-c.streamDone:
+		return nil, c.streamErr
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	select {
+	case <-c.streamDone:
+		return nil, c.streamErr
+	default:
+	}
+	callCtx, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(c.streamCtx, cancel)
+	defer stop()
+	defer cancel()
 
 	data, err := json.Marshal(body)
 	if err != nil {
@@ -500,7 +630,7 @@ func (c *Client) legacyRoundTrip(ctx context.Context, body rpcRequest, expectRes
 			c.pendingMu.Unlock()
 		}()
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.messageURL, bytes.NewReader(data))
+	req, err := http.NewRequestWithContext(callCtx, http.MethodPost, c.messageURL, bytes.NewReader(data))
 	if err != nil {
 		return nil, err
 	}
@@ -511,6 +641,27 @@ func (c *Client) legacyRoundTrip(ctx context.Context, body rpcRequest, expectRes
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if c.streamCtx.Err() != nil && errors.Is(err, context.Canceled) {
+			// Both Close and EOF cancel the POST. Join the reader before
+			// inspecting its final delivery and the stream error.
+			select {
+			case <-c.streamDone:
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+				select {
+				case response := <-responseCh:
+					return response, nil
+				default:
+					return nil, c.streamErr
+				}
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
 		return nil, err
 	}
 	defer resp.Body.Close()
@@ -523,8 +674,14 @@ func (c *Client) legacyRoundTrip(ctx context.Context, body rpcRequest, expectRes
 	select {
 	case response := <-responseCh:
 		return response, nil
-	case err := <-c.streamErr:
-		return nil, fmt.Errorf("mcp sse stream: %w", err)
+	case <-c.streamDone:
+		// The final response may already have arrived before the stream ended.
+		select {
+		case response := <-responseCh:
+			return response, nil
+		default:
+			return nil, c.streamErr
+		}
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}

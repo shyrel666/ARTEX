@@ -10,7 +10,7 @@ import (
 
 func TestAssetUpsertWaitsForCompanyScopeMutation(t *testing.T) {
 	d, assets, companies := testSetup(t)
-	defer d.Close()
+	t.Cleanup(func() { checkDBCleanup(t, d.Close()) })
 
 	stamp := time.Now().UnixNano()
 	domain := fmt.Sprintf("scope-lock-%d.example", stamp)
@@ -23,8 +23,8 @@ func TestAssetUpsertWaitsForCompanyScopeMutation(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		_, _ = d.Exec(`DELETE FROM assets WHERE domain = $1`, domain)
-		_, _ = d.Exec(`DELETE FROM companies WHERE id IN ($1,$2)`, oldCompany, newCompany)
+		execDBCleanup(t, d, `DELETE FROM assets WHERE domain = $1`, domain)
+		execDBCleanup(t, d, `DELETE FROM companies WHERE id IN ($1,$2)`, oldCompany, newCompany)
 	})
 	if added, _, invalid, validationErrors, err := companies.AddScopeInputsChecked(oldCompany, []ScopeInput{
 		{Kind: "domain", Value: domain},
@@ -90,7 +90,7 @@ func TestAssetUpsertWaitsForCompanyScopeMutation(t *testing.T) {
 
 func TestResolveAndRecomputeUseStableCompanyIDTieBreak(t *testing.T) {
 	d, assets, companies := testSetup(t)
-	defer d.Close()
+	t.Cleanup(func() { checkDBCleanup(t, d.Close()) })
 
 	stamp := time.Now().UnixNano()
 	first, _, err := companies.UpsertCompany(fmt.Sprintf("Tie Break First %d", stamp), "")
@@ -109,8 +109,8 @@ func TestResolveAndRecomputeUseStableCompanyIDTieBreak(t *testing.T) {
 	icp := fmt.Sprintf("ICP-TIE-%d", stamp)
 	appName := fmt.Sprintf("Tie Break App %d", stamp)
 	t.Cleanup(func() {
-		_, _ = d.Exec(`DELETE FROM assets WHERE domain=$1 OR ip=$2 OR app_name=$3`, domain, ip, appName)
-		_, _ = d.Exec(`DELETE FROM companies WHERE id IN ($1,$2)`, first, second)
+		execDBCleanup(t, d, `DELETE FROM assets WHERE domain=$1 OR ip=$2 OR app_name=$3`, domain, ip, appName)
+		execDBCleanup(t, d, `DELETE FROM companies WHERE id IN ($1,$2)`, first, second)
 	})
 
 	rules := []ScopeInput{
@@ -169,6 +169,47 @@ func TestResolveAndRecomputeUseStableCompanyIDTieBreak(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertAssets("recomputed")
+}
+
+func TestMappedIPCompanyAttributionPreservesAddressFamily(t *testing.T) {
+	d, _, _ := testSetup(t)
+	defer d.Close()
+	tx, err := d.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback() //nolint:errcheck
+
+	// Recompute scans all assets. Keep both tables local to this transaction.
+	if _, err := tx.Exec(`
+CREATE TEMP TABLE assets AS TABLE assets WITH NO DATA;
+CREATE TEMP TABLE company_scope AS TABLE company_scope WITH NO DATA;
+INSERT INTO company_scope(company_id, kind, net)
+VALUES (4, 'cidr', '192.0.2.0/24'), (6, 'cidr', '::ffff:192.0.2.0/120')`); err != nil {
+		t.Fatal(err)
+	}
+	const ip = "::ffff:192.0.2.7"
+	company, err := resolveCompanyWithICP(tx, "", ip, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if company == nil || *company != 6 {
+		t.Fatalf("write-time lookup did not select the IPv6 company: %v", company)
+	}
+	if _, err := tx.Exec(`INSERT INTO assets(id, type, ip, company_id, company_source)
+VALUES (1, 'ip', $1, $2, 'scope')`, ip, *company); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := recomputeAttributionTx(tx); err != nil {
+		t.Fatal(err)
+	}
+	var owner int64
+	if err := tx.QueryRow(`SELECT company_id FROM assets WHERE id=1`).Scan(&owner); err != nil {
+		t.Fatal(err)
+	}
+	if owner != *company {
+		t.Fatalf("recompute changed company from %d to %d", *company, owner)
+	}
 }
 
 func TestCompanyScopeLimitsAndCheckedErrors(t *testing.T) {

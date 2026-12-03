@@ -74,6 +74,13 @@ func TestDecorateToolInjectsDefaults(t *testing.T) {
 		t.Errorf("injected = %v, want limit=3 q=x", seen)
 	}
 
+	if _, err := dec.Call(t.Context(), json.RawMessage("null"), nil); err != nil {
+		t.Fatal(err)
+	}
+	if seen["limit"] != float64(3) {
+		t.Fatalf("default on null input = %v, want 3", seen["limit"])
+	}
+
 	// limit provided → default does NOT override.
 	if _, err := dec.Call(context.Background(), json.RawMessage(`{"limit":9}`), nil); err != nil {
 		t.Fatal(err)

@@ -10,22 +10,27 @@ package agent
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
+	"iter"
 	"log"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"regexp"
 	"strings"
 	"time"
 
+	"github.com/Autumn-27/artex/internal/llmusage"
 	"github.com/Autumn-27/artex/llmrec"
 	"github.com/Autumn-27/norma/agentcore"
 	"github.com/Autumn-27/norma/compaction"
 	"github.com/Autumn-27/norma/llm"
 	acperm "github.com/Autumn-27/norma/permission"
 	"github.com/Autumn-27/norma/transcript"
+	"golang.org/x/net/idna"
 )
 
 // Config describes the LLM backend resolved from the environment.
@@ -280,7 +285,45 @@ func (c Config) NewProvider() (llm.Provider, error) {
 	if c.RatePerSecond > 0 || c.RatePerMinute > 0 {
 		lc.RateLimit = &llm.RateLimit{PerSecond: c.RatePerSecond, PerMinute: c.RatePerMinute}
 	}
-	return llm.NewProvider(lc)
+	p, err := llm.NewProvider(lc)
+	if err != nil {
+		return nil, err
+	}
+	return redirectSafeProvider{p}, nil
+}
+
+// net/http puts the raw Location in url.Error.URL when CheckRedirect fails.
+// Let the SDK handle the original transport error and its configured retries,
+// then remove the URL before clients, logs or recorders see the failure.
+type redirectSafeProvider struct{ llm.Provider }
+
+type llmRedirectError string
+
+func (e llmRedirectError) Error() string { return string(e) }
+
+func withoutRedirectURL(err error) error {
+	var uerr *url.Error
+	if err != nil && errors.As(err, &uerr) {
+		if reason, ok := uerr.Err.(llmRedirectError); ok {
+			return &url.Error{Op: uerr.Op, URL: "[redacted]", Err: reason}
+		}
+	}
+	return err
+}
+
+func (p redirectSafeProvider) Stream(ctx context.Context, req llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
+	return func(yield func(llm.StreamEvent, error) bool) {
+		for ev, err := range p.Provider.Stream(ctx, req) {
+			if !yield(ev, withoutRedirectURL(err)) {
+				return
+			}
+		}
+	}
+}
+
+func (p redirectSafeProvider) Complete(ctx context.Context, req llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
+	msg, stop, usage, err := p.Provider.Complete(ctx, req)
+	return msg, stop, usage, withoutRedirectURL(err)
 }
 
 // IsQuotaExhaustedMessage deliberately recognizes only explicit balance,
@@ -342,6 +385,7 @@ func (t quotaAwareTransport) RoundTrip(req *http.Request) (*http.Response, error
 	// a session-keyed prompt cache wants. Skipped when no session id is present.
 	if t.sessionHeaderKey != "" {
 		if sid := transcript.SessionIDFrom(req.Context()); sid != "" {
+			req = req.Clone(req.Context())
 			req.Header.Set(t.sessionHeaderKey, sid)
 		}
 	}
@@ -350,16 +394,27 @@ func (t quotaAwareTransport) RoundTrip(req *http.Request) (*http.Response, error
 	// them: norma builds the request body internally and decodes the SSE response
 	// before either reaches the recorder.
 	capt := llmrec.CaptureFrom(req.Context())
-	capt.SetRequest(requestBodySnapshot(req))
+	if capt != nil && capt.RawRequest() == "" {
+		capt.SetRequest(requestBodySnapshot(req))
+	}
 
 	resp, err := t.base.RoundTrip(req)
 	if err != nil || resp == nil {
 		return resp, err
 	}
-	// Tee rather than read: a 200 is an SSE stream that must keep streaming. The
-	// 429 branch below reads through this wrapper, so its body lands in the
-	// capture before being replaced.
+	// Tee rather than read: a 200 is an SSE stream that must keep streaming.
 	resp.Body = capt.TeeResponse(resp.StatusCode, resp.Body)
+	// net/http parses Location before calling CheckRedirect and includes malformed
+	// values in its error. Record the status, then discard the body unread.
+	switch resp.StatusCode {
+	case 301, 302, 303, 307, 308:
+		if loc := resp.Header.Get("Location"); loc != "" {
+			if _, err := req.URL.Parse(loc); err != nil {
+				return nil, rejectLLMRedirect(resp, "llm: invalid redirect location")
+			}
+		}
+	}
+	llmusage.ObserveResponse(req, resp)
 
 	if resp.StatusCode != http.StatusTooManyRequests {
 		return resp, nil
@@ -397,6 +452,43 @@ func requestBodySnapshot(req *http.Request) string {
 	return string(b)
 }
 
+// A redirect body can echo its signed Location. Discard it before net/http
+// drains it through the recording transport.
+func rejectLLMRedirect(resp *http.Response, reason llmRedirectError) error {
+	if resp != nil {
+		_ = resp.Body.Close()
+		resp.Header.Del("Location")
+		resp.Body = http.NoBody
+		resp.ContentLength = 0
+	}
+	return reason
+}
+
+func llmDefaultPort(u *url.URL) bool {
+	port := u.Port()
+	return port == "" || (u.Scheme == "https" && port == "443") || (u.Scheme == "http" && port == "80")
+}
+
+// Match net/http's ASCII fast path and IDNA lookup for DNS names. An IPv6
+// interface name is local and case-sensitive, so preserve its exact spelling.
+func llmRedirectHost(host string) (string, bool) {
+	if strings.ContainsRune(host, ':') {
+		if _, err := netip.ParseAddr(host); err != nil {
+			return "", false
+		}
+		if i := strings.IndexByte(host, '%'); i >= 0 {
+			return strings.ToLower(host[:i]) + host[i:], true
+		}
+	}
+	for i := 0; i < len(host); i++ {
+		if host[i] >= 0x80 {
+			name, err := idna.Lookup.ToASCII(host)
+			return strings.ToLower(name), err == nil && name != ""
+		}
+	}
+	return strings.ToLower(host), host != ""
+}
+
 func quotaAwareHTTPClient(proxy, sessionHeaderKey string) (*http.Client, error) {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	proxy = strings.TrimSpace(proxy)
@@ -405,50 +497,49 @@ func quotaAwareHTTPClient(proxy, sessionHeaderKey string) (*http.Client, error) 
 	} else {
 		proxyURL, err := url.Parse(proxy)
 		if err != nil {
-			return nil, fmt.Errorf("llm: invalid proxy %q: %w", proxy, err)
+			return nil, fmt.Errorf("llm: invalid proxy URL")
 		}
 		switch proxyURL.Scheme {
 		case "http", "https", "socks5":
 		case "":
-			return nil, fmt.Errorf("llm: proxy %q missing scheme (use http://, https:// or socks5://)", proxy)
+			return nil, fmt.Errorf("llm: proxy missing scheme (use http://, https:// or socks5://)")
 		default:
-			return nil, fmt.Errorf("llm: unsupported proxy scheme %q (use http, https or socks5)", proxyURL.Scheme)
+			return nil, fmt.Errorf("llm: unsupported proxy scheme (use http, https or socks5)")
+		}
+		if proxyURL.Hostname() == "" {
+			return nil, fmt.Errorf("llm: proxy missing hostname")
 		}
 		transport.Proxy = http.ProxyURL(proxyURL)
 	}
-	return &http.Client{Transport: quotaAwareTransport{base: transport, sessionHeaderKey: strings.TrimSpace(sessionHeaderKey)}}, nil
+	return &http.Client{
+		Transport: quotaAwareTransport{base: transport, sessionHeaderKey: strings.TrimSpace(sessionHeaderKey)},
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return rejectLLMRedirect(req.Response, "llm: too many redirects")
+			}
+			from, to := via[len(via)-1].URL, req.URL
+			fromHost, fromOK := llmRedirectHost(from.Hostname())
+			toHost, toOK := llmRedirectHost(to.Hostname())
+			samePort := from.Port() == to.Port() || (from.Scheme == to.Scheme && llmDefaultPort(from) && llmDefaultPort(to))
+			if !fromOK || !toOK || fromHost != toHost || !samePort ||
+				(to.Scheme != "https" && (to.Scheme != "http" || from.Scheme == "https")) {
+				return rejectLLMRedirect(req.Response, "llm: redirect to a different host or insecure scheme")
+			}
+			return nil
+		},
+	}, nil
 }
 
-// logTestConnection prints the raw HTTP status code(s) and response body of a
-// connection test to the server log, so "点击测试" leaves a diagnosable trail of
-// exactly what the gateway returned — 401 bodies, quota text, empty frames — not
-// just the collapsed ok/err the UI shows. Bodies are clipped to keep a chatty
-// SSE stream from flooding the log.
+// Record status and retry counts without exposing endpoint credentials or upstream content.
 func logTestConnection(c Config, capt *llmrec.Capture) {
 	attempts := capt.Attempts()
 	if len(attempts) == 0 {
-		log.Printf("[llm-test] %s / %s @ %s — 未发出任何 HTTP 请求(配置解析或建连即失败)",
-			c.Provider(), c.Model, c.BaseURL)
+		log.Printf("[llm-test] %s — 未收到 HTTP 响应", c.Provider())
 		return
 	}
 	for i, a := range attempts {
-		log.Printf("[llm-test] %s / %s @ %s — 尝试 %d/%d HTTP %d\n响应体: %s",
-			c.Provider(), c.Model, c.BaseURL, i+1, len(attempts), a.Status, clipBody(a.Body))
+		log.Printf("[llm-test] %s — 尝试 %d/%d HTTP %d", c.Provider(), i+1, len(attempts), a.Status)
 	}
-}
-
-// clipBody trims a wire body for logging. 4K is plenty to show an error JSON or
-// the head of an SSE stream while bounding a runaway response.
-func clipBody(s string) string {
-	s = strings.TrimSpace(s)
-	if s == "" {
-		return "(空)"
-	}
-	const max = 4096
-	if len(s) > max {
-		return s[:max] + fmt.Sprintf("…(截断,共 %d 字节)", len(s))
-	}
-	return s
 }
 
 // TestConnection makes a minimal real completion to verify the provider/model/
@@ -461,9 +552,7 @@ func TestConnection(ctx context.Context, c Config) (time.Duration, string, error
 	}
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	// 抓取原始 wire 报文:连接测试最需要看到的就是网关到底回了什么(状态码+响应体),
-	// 而 norma 把响应解码成 StreamEvent 后这些就没了。quotaAwareTransport 会在
-	// context 里找到这个 Capture 并填入每次 HTTP 尝试的状态码与 body。
+	// The transport records each attempt so the server can log its status.
 	ctx, capt := llmrec.NewCapture(ctx)
 	defer logTestConnection(c, capt)
 	// 连接测试是一条单发路径,不经过 agentcore 的会话循环,因此没人往 context 上挂

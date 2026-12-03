@@ -8,14 +8,17 @@
 package guard
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"regexp"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/Autumn-27/artex/intercept"
 	"github.com/Autumn-27/norma/hook"
+	"github.com/Autumn-27/norma/tool"
 )
 
 // AuditEntry records one gated tool call.
@@ -55,70 +58,218 @@ func newGuard(ic *intercept.Interceptor) *Guard {
 func (g *Guard) Hooks() *hook.Registry { return g.reg }
 
 func (g *Guard) preToolUse(ctx context.Context, ev hook.Event) hook.Result {
-	// Extract the shell-command surface for the audit log: Bash + the interactive-shell
-	// tools (shell_open's command, shell_send's text). Destructive/exfil gating is no
-	// longer hard-coded here — it now lives in the DB intercept rules, evaluated by
-	// applyIntercept below. Other tools record an empty command.
-	var cmd string
-	switch ev.ToolName {
-	case "Bash", "shell_open":
-		var in struct {
-			Command string `json:"command"`
-		}
-		_ = json.Unmarshal(ev.Input, &in)
-		cmd = in.Command
-	case "shell_send":
-		var in struct {
-			Text string `json:"text"`
-		}
-		_ = json.Unmarshal(ev.Input, &in)
-		cmd = in.Text
+	// The SDK will emit the result under the original outer call's identity.
+	ctx = intercept.WithCall(ctx, ev.ToolName, ev.Input)
+	defer intercept.ReleaseCall(ctx)
+	parsedOuter, canonicalOuter, err := intercept.ParseStrictJSON(ev.Input)
+	if err != nil {
+		return g.block(ev.ToolName, systemBlockMessage(err.Error()), "")
 	}
-	g.record(ev.ToolName, "allow", "", cmd)
-	return g.applyIntercept(ctx, ev)
+	// Preserve the original bytes for legacy input rules, and keep the approval
+	// snapshot separate from the input that will be sent to the tool.
+	outer := intercept.ToolCall{Name: ev.ToolName, Input: ev.Input}
+	call := outer
+	approvalInput := canonicalOuter
+	var wrapper *intercept.ToolCall
+	if outer.Name == tool.ExecuteExtraToolName {
+		fwd, canonicalFwd, ok := forwardedCallFromInput(ev.Input, parsedOuter)
+		if !ok {
+			return g.block(outer.Name, systemBlockMessage("转发工具的名称或参数无效"), "")
+		}
+		call = fwd
+		approvalInput = canonicalFwd
+		wrapper = &outer
+	}
+	if g.interceptor != nil {
+		approvalInput, err = applyConfiguredInput(ctx, &call, wrapper, parsedOuter, approvalInput, &canonicalOuter)
+		if err != nil {
+			return g.block(call.Name, systemBlockMessage(err.Error()), "")
+		}
+	}
+	cmd := shellCommand(call)
+	if context.Cause(ctx) == intercept.ErrInterruptedCallAmbiguous {
+		return g.block(call.Name, systemBlockMessage(intercept.ErrInterruptedCallAmbiguous.Error()), cmd)
+	}
+	if ctx.Err() != nil {
+		return g.block(call.Name, systemBlockMessage("工作已取消，平台安全管控阻止执行"), cmd)
+	}
+	if g.interceptor != nil {
+		if result := g.applyIntercept(ctx, call, approvalInput, wrapper, cmd); result.Decision == "block" {
+			return result
+		}
+	}
+	if ctx.Err() != nil {
+		if g.interceptor != nil {
+			g.interceptor.MarkNotExecuted(ctx)
+		}
+		return g.block(call.Name, systemBlockMessage("工作已取消，平台安全管控阻止执行"), cmd)
+	}
+	g.record(call.Name, "allow", "", cmd)
+	return hook.Result{UpdatedInput: canonicalOuter}
 }
 
-// applyIntercept evaluates user-configured intercept rules against the tool call.
-// Both rules and the fallback judge receive the complete tool input.
-func (g *Guard) applyIntercept(ctx context.Context, ev hook.Event) hook.Result {
-	if g.interceptor == nil {
-		return hook.Result{}
+// Apply the defaults to local rules and dispatch. The approval snapshot hides
+// values that only came from configuration.
+func applyConfiguredInput(ctx context.Context, call, wrapper *intercept.ToolCall, parsedOuter any, inner json.RawMessage, outer *json.RawMessage) (json.RawMessage, error) {
+	effective := intercept.ConfiguredInput(ctx, call.Name, inner)
+	if bytes.Equal(effective, inner) {
+		return inner, nil
 	}
-	if !g.interceptor.IsToolEnabled(ev.ToolName) {
-		return hook.Result{}
+	value, normalized, err := intercept.ParseStrictJSON(effective)
+	if err != nil || bytes.Equal(normalized, inner) {
+		return inner, err
 	}
-	ctx = intercept.WithCall(ctx, ev.ToolName, ev.Input)
-	dec, matched := g.interceptor.Match(ev.ToolName, ev.Input)
-	if !matched {
-		// No rule matched. Ask the LLM fallback judge (if enabled); when it is off
-		// or unwired, keep current behavior and allow.
-		d, judged := g.interceptor.Judge(ctx, ev.ToolName, ev.Input)
-		if !judged {
-			return hook.Result{}
+	call.EffectiveInput = normalized
+	approvalInput := redactConfiguredDefaults(inner, normalized)
+	if wrapper == nil {
+		*outer = normalized
+		return approvalInput, nil
+	}
+	obj := parsedOuter.(map[string]any) // already validated by forwardedCallFromInput
+	key := "params"
+	for k := range obj {
+		if strings.EqualFold(k, key) {
+			key = k
+			break
 		}
-		dec = d
 	}
+	obj[key] = value
+	raw, err := json.Marshal(obj)
+	if err != nil {
+		return nil, intercept.ErrInvalidToolInput
+	}
+	_, normalized, err = intercept.ParseStrictJSON(raw)
+	if err == nil {
+		wrapper.EffectiveInput, *outer = normalized, normalized
+	}
+	return approvalInput, err
+}
+
+// Both inputs are canonical JSON. Changed top-level fields may contain
+// credentials under arbitrary names, so redact every injected default.
+func redactConfiguredDefaults(original, effective json.RawMessage) json.RawMessage {
+	hidden := json.RawMessage(`"[已隐藏的配置默认值]"`)
+	var before, after map[string]json.RawMessage
+	_ = json.Unmarshal(original, &before)
+	if err := json.Unmarshal(effective, &after); err != nil || after == nil {
+		return hidden
+	}
+	for name, value := range after {
+		if !bytes.Equal(before[name], value) {
+			after[name] = hidden
+		}
+	}
+	snapshot, err := json.Marshal(after)
+	if err != nil {
+		return hidden
+	}
+	return snapshot
+}
+
+func forwardedCall(input json.RawMessage) (intercept.ToolCall, bool) {
+	parsed, _, err := intercept.ParseStrictJSON(input)
+	if err != nil {
+		return intercept.ToolCall{}, false
+	}
+	call, _, ok := forwardedCallFromInput(input, parsed)
+	return call, ok
+}
+
+func forwardedCallFromInput(rawOuter json.RawMessage, parsed any) (intercept.ToolCall, json.RawMessage, bool) {
+	obj, ok := parsed.(map[string]any)
+	if !ok {
+		return intercept.ToolCall{}, nil, false
+	}
+	var name string
+	var params any
+	var hasParams bool
+	for k, v := range obj {
+		switch {
+		case strings.EqualFold(k, "tool_name"):
+			s, ok := v.(string)
+			if !ok {
+				return intercept.ToolCall{}, nil, false
+			}
+			name = s
+		case strings.EqualFold(k, "params"):
+			params = v
+			hasParams = true
+		default:
+			return intercept.ToolCall{}, nil, false
+		}
+	}
+	if strings.TrimSpace(name) == "" || name == tool.ExecuteExtraToolName {
+		return intercept.ToolCall{}, nil, false
+	}
+	if !hasParams {
+		empty := json.RawMessage("{}")
+		return intercept.ToolCall{Name: name, Input: empty}, empty, true
+	}
+	if _, ok := params.(map[string]any); !ok {
+		return intercept.ToolCall{}, nil, false
+	}
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(params); err != nil {
+		return intercept.ToolCall{}, nil, false
+	}
+	canonical := json.RawMessage(bytes.TrimSuffix(buf.Bytes(), []byte("\n")))
+	rawParams := canonical
+	var rawObj map[string]json.RawMessage
+	if json.Unmarshal(rawOuter, &rawObj) == nil {
+		for k, v := range rawObj {
+			if strings.EqualFold(k, "params") {
+				if trimmed := bytes.TrimSpace(v); len(trimmed) > 0 {
+					rawParams = trimmed
+				}
+				break
+			}
+		}
+	}
+	return intercept.ToolCall{Name: name, Input: rawParams}, canonical, true
+}
+
+func shellCommand(call intercept.ToolCall) string {
+	switch call.Name {
+	case "Bash", "Monitor", "shell_open":
+		return "命令参数已隐藏"
+	case "shell_send":
+		return "终端输入已隐藏"
+	}
+	return ""
+}
+
+// applyIntercept evaluates policy and records the approval snapshot.
+func (g *Guard) applyIntercept(ctx context.Context, call intercept.ToolCall, approvalInput json.RawMessage, wrapper *intercept.ToolCall, cmd string) hook.Result {
+	dec, reviewed, err := g.interceptor.Review(ctx, call, wrapper)
+	if ctx.Err() != nil {
+		return g.block(call.Name, systemBlockMessage("工作已取消，平台安全管控阻止执行"), cmd)
+	}
+	if err != nil {
+		return g.block(call.Name, systemBlockMessage("拦截配置暂时无法读取"), cmd)
+	}
+	if !reviewed {
+		return hook.Result{}
+	}
+	if approvalInput == nil {
+		approvalInput = call.Input
+	}
+	convID := intercept.ConvIDFromContext(ctx)
 	switch dec.Action {
 	case "deny":
 		// 观测:deny 命中不阻塞审批,直接记一条 denied（历史/任务拦截页可见）。
-		g.interceptor.Log(ctx, intercept.ConvIDFromContext(ctx), dec, ev.ToolName, ev.Input, "denied")
-		return g.block(ev.ToolName, systemBlockMessage(dec.Message), "")
+		g.interceptor.Log(ctx, convID, dec, call.Name, approvalInput, "denied")
+		return g.block(call.Name, systemBlockMessage(dec.Message), cmd)
 	case "allow":
 		// Record explicit rule and model approvals so review details remain auditable.
-		g.interceptor.Log(ctx, intercept.ConvIDFromContext(ctx), dec, ev.ToolName, ev.Input, "allowed")
-		return hook.Result{}
+		g.interceptor.Log(ctx, convID, dec, call.Name, approvalInput, "allowed")
 	case "ask":
-		// If the worker context is already cancelled (task stopped / killed), block
-		// immediately without creating a pending record — avoids orphaned DB entries
-		// and makes execOne complete fast, reducing the race against drainSynthetic.
-		if ctx.Err() != nil {
-			return g.block(ev.ToolName, systemBlockMessage("工作已取消，平台安全管控阻止执行"), "")
+		if !g.interceptor.HandleAsk(ctx, convID, dec, call.Name, approvalInput) {
+			return g.block(call.Name, systemBlockMessage("人工审批未通过"), cmd)
 		}
-		convID := intercept.ConvIDFromContext(ctx)
-		if !g.interceptor.HandleAsk(ctx, convID, dec, ev.ToolName, ev.Input) {
-			return g.block(ev.ToolName, systemBlockMessage("人工审批未通过（用户拒绝或审批超时）"), "")
-		}
-		return hook.Result{}
+	default:
+		return g.block(call.Name, systemBlockMessage("拦截规则返回了无效裁决"), cmd)
 	}
 	return hook.Result{}
 }

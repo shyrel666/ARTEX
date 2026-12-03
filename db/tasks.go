@@ -1,6 +1,7 @@
 package db
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -491,16 +492,27 @@ UPDATE tasks
 // Returns won=false (no error) when another terminal status already stuck — the
 // caller then leaves it alone. Non-terminal transitions / re-run still use SetStatus.
 func (d *DB) SetTerminalStatusGuarded(id int64, status string) (won bool, err error) {
-	res, err := d.Exec(`
+	return d.setTerminalStatusGuarded(context.Background(), id, status, false)
+}
+
+// CompleteActiveTask commits a normal completion only after bootstrap and while the task is active.
+func (d *DB) CompleteActiveTask(ctx context.Context, id int64) (bool, error) {
+	return d.setTerminalStatusGuarded(ctx, id, "done", true)
+}
+
+func (d *DB) setTerminalStatusGuarded(ctx context.Context, id int64, status string, activeOnly bool) (bool, error) {
+	res, err := d.ExecContext(ctx, `
 UPDATE tasks
    SET status = $1,
        completed_at = COALESCE(completed_at, now())
- WHERE id = $2 AND status NOT IN ('done','failed','timeout')`, status, id)
+ WHERE id = $2 AND deleted_at IS NULL AND status NOT IN ('done','failed','timeout')
+   AND (NOT $3 OR (status IN ('created','running') AND archived_at IS NULL
+                   AND NOT paused AND NOT queued AND queue_mode IS DISTINCT FROM 'bootstrap'))`, status, id, activeOnly)
 	if err != nil {
 		return false, err
 	}
-	n, _ := res.RowsAffected()
-	return n > 0, nil
+	n, err := res.RowsAffected()
+	return n > 0, err
 }
 
 // StampFirstRun records a task's first-real-run moment and computes its absolute

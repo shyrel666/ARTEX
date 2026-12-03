@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
-	"fmt"
 
 	"github.com/Autumn-27/artex/sidequestion"
 	"github.com/google/uuid"
@@ -13,6 +12,7 @@ import (
 
 var ErrSideBusy = errors.New("当前会话已有旁路问题正在回答")
 var ErrSideParentGone = errors.New("旁路父会话已删除或归档")
+var ErrSideClientIDConflict = errors.New("同一请求 ID 不能用于不同问题")
 
 // Lock the real parent before the side session, also covering soft task/intent
 // deletion. A delayed checkpoint cannot recreate data after archive cleanup.
@@ -23,8 +23,11 @@ func lockSideParent(ctx context.Context, tx *sql.Tx, p sidequestion.Parent) erro
 		err = tx.QueryRowContext(ctx, `SELECT id FROM conversations WHERE id=$1 FOR SHARE`, p.ConversationID).Scan(&id)
 	} else {
 		err = tx.QueryRowContext(ctx, `SELECT id FROM tasks WHERE id=$1 AND exploration_id=$2 AND deleted_at IS NULL AND archived_at IS NULL FOR SHARE`, p.TaskID, p.ExplorationID).Scan(&id)
+		if err == nil {
+			err = tx.QueryRowContext(ctx, `SELECT id FROM explorations WHERE id=$1 FOR KEY SHARE`, p.ExplorationID).Scan(&id)
+		}
 		if err == nil && p.IntentID > 0 {
-			err = tx.QueryRowContext(ctx, `SELECT id FROM exploration_nodes WHERE id=$1 AND exploration_id=$2 AND kind='intent' AND state<>'stopped' FOR SHARE`, p.IntentID, p.ExplorationID).Scan(&id)
+			err = tx.QueryRowContext(ctx, `SELECT id FROM exploration_nodes WHERE id=$1 AND exploration_id=$2 AND kind='intent' AND state<>$3 FOR SHARE`, p.IntentID, p.ExplorationID, StateIntentDeleted).Scan(&id)
 		}
 	}
 	if errors.Is(err, sql.ErrNoRows) {
@@ -173,7 +176,7 @@ func (d *DB) StartSideRequest(ctx context.Context, s sidequestion.Snapshot, clie
 	e, err := scanSide(tx.QueryRowContext(ctx, `SELECT `+sideCols+` FROM side_question_requests WHERE session_key=$1 AND generation=$2 AND client_id=$3`, s.Parent.Key(), generation, clientID))
 	if err == nil {
 		if e.Question != question {
-			return nil, false, fmt.Errorf("同一请求 ID 不能用于不同问题")
+			return nil, false, ErrSideClientIDConflict
 		}
 		return &e, false, tx.Commit()
 	}

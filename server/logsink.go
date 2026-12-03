@@ -28,6 +28,17 @@ type dbWriteReq struct {
 	ll  LogLine
 }
 
+type logDBWriter struct {
+	requests chan dbWriteReq
+	cancel   context.CancelFunc
+	done     chan struct{}
+}
+
+func (w *logDBWriter) stop() {
+	w.cancel()
+	<-w.done
+}
+
 // logSinkT tees the standard logger into an in-memory ring buffer and fans new
 // lines out to SSE subscribers, so the UI can show a live backend log stream.
 // It still passes everything through to stderr (the terminal keeps working).
@@ -39,8 +50,8 @@ type logSinkT struct {
 	subs map[chan LogLine]struct{}
 	out  io.Writer // passthrough (stderr)
 
-	dbOnce sync.Once
-	dbCh   chan dbWriteReq // buffered async channel; nil until SetDB is called
+	historyOnce sync.Once // restore history once per in-memory ring
+	writer      *logDBWriter
 }
 
 var logSink = &logSinkT{cap: 3000, subs: map[chan LogLine]struct{}{}, out: os.Stderr}
@@ -49,22 +60,33 @@ var logSink = &logSinkT{cap: 3000, subs: map[chan LogLine]struct{}{}, out: os.St
 // (still writing to stderr). Call once at startup, as early as possible.
 func StartLogCapture() { log.SetOutput(logSink) }
 
-// SetDB wires a postgres DB into the sink once (idempotent). It:
-//  1. Restores the last 100 log rows from DB into the ring so the /logs page
-//     shows history immediately after restart.
-//  2. Starts an async goroutine that persists every subsequent log line to DB.
-func (s *logSinkT) SetDB(ctx context.Context, pg *db.DB) {
-	if pg == nil {
-		return
+// SetDB binds persistence to this server's lifetime. Rebinding retires the
+// previous writer. The returned function waits only for the writer it owns.
+func (s *logSinkT) SetDB(ctx context.Context, pg *db.DB) func() {
+	if pg == nil || ctx.Err() != nil {
+		return func() {}
 	}
-	s.dbOnce.Do(func() {
-		ch := make(chan dbWriteReq, 2000)
-		s.mu.Lock()
-		s.dbCh = ch
-		s.mu.Unlock()
+	return s.bindWriter(ctx, pg)
+}
 
+type logDatabase interface {
+	RecentLogsContext(context.Context, int) ([]*db.DBLog, error)
+	InsertLogContext(context.Context, string, string, string) (int64, error)
+}
+
+func (s *logSinkT) bindWriter(parent context.Context, pg logDatabase) func() {
+	ctx, cancel := context.WithCancel(parent)
+	w := &logDBWriter{requests: make(chan dbWriteReq, 2000), cancel: cancel, done: make(chan struct{})}
+	s.mu.Lock()
+	prev := s.writer
+	s.writer = w
+	s.mu.Unlock()
+	if prev != nil {
+		prev.stop()
+	}
+	s.historyOnce.Do(func() {
 		// Restore last 100 rows from DB → prepend to ring as history context.
-		if logs, err := pg.RecentLogs(100); err == nil && len(logs) > 0 {
+		if logs, err := pg.RecentLogsContext(ctx, 100); err == nil && len(logs) > 0 {
 			s.mu.Lock()
 			restored := make([]LogLine, 0, len(logs))
 			for _, l := range logs {
@@ -85,36 +107,41 @@ func (s *logSinkT) SetDB(ctx context.Context, pg *db.DB) {
 			}
 			s.mu.Unlock()
 		}
-
-		// Async writer: picks from channel and inserts into server_logs.
-		// Uses os.Stderr directly to report errors and avoids recursive log calls.
-		go func() {
-			for {
-				select {
-				case req, ok := <-ch:
-					if !ok {
-						return
-					}
-					id, err := pg.InsertLog(req.ll.Level, req.ll.Tag, req.ll.Text)
-					if err != nil {
-						_, _ = os.Stderr.Write([]byte("[logsink] db write: " + err.Error() + "\n"))
-						continue
-					}
-					// Stamp DBID back into the ring entry so history pagination works.
-					s.mu.Lock()
-					for i := range s.ring {
-						if s.ring[i].Seq == req.seq {
-							s.ring[i].DBID = id
-							break
-						}
-					}
-					s.mu.Unlock()
-				case <-ctx.Done():
-					return
-				}
-			}
-		}()
 	})
+	go func() {
+		defer func() {
+			cancel()
+			s.mu.Lock()
+			if s.writer == w {
+				s.writer = nil
+			}
+			s.mu.Unlock()
+			close(w.done)
+		}()
+		for ctx.Err() == nil {
+			select {
+			case <-ctx.Done():
+				return
+			case req := <-w.requests:
+				id, err := pg.InsertLogContext(ctx, req.ll.Level, req.ll.Tag, req.ll.Text)
+				if err != nil {
+					if ctx.Err() == nil {
+						_, _ = os.Stderr.Write([]byte("[logsink] db write: " + err.Error() + "\n"))
+					}
+					continue
+				}
+				s.mu.Lock()
+				for i := range s.ring {
+					if s.ring[i].Seq == req.seq {
+						s.ring[i].DBID = id
+						break
+					}
+				}
+				s.mu.Unlock()
+			}
+		}
+	}()
+	return w.stop
 }
 
 // Write implements io.Writer for the log package: one call per log.Printf line.
@@ -137,9 +164,9 @@ func (s *logSinkT) add(l LogLine) {
 		s.ring = s.ring[len(s.ring)-s.cap:]
 	}
 	// Async DB write (non-blocking; drops if channel is full under extreme load).
-	if s.dbCh != nil {
+	if s.writer != nil {
 		select {
-		case s.dbCh <- dbWriteReq{seq: l.Seq, ll: l}:
+		case s.writer.requests <- dbWriteReq{seq: l.Seq, ll: l}:
 		default:
 		}
 	}

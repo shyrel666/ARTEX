@@ -13,17 +13,14 @@ import (
 )
 
 func TestSeedAssociatesTargetAssetWithTask(t *testing.T) {
-	m, err := NewManager(t.TempDir(), "")
-	if err != nil {
-		t.Skipf("postgres unavailable (%v) - skipping", err)
-	}
-	defer m.Close()
+	m := openRouteTestManager(t)
 	task, err := m.CreateTask("seed ownership", "seed ownership", nil, 0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		_, _ = m.DeleteTask(task.ID, DeleteTaskOptions{DeleteAssets: true})
+		_, err := m.DeleteTask(task.ID, DeleteTaskOptions{DeleteAssets: true})
+		checkCleanup(t, "delete seeded task", err)
 	})
 
 	host := fmt.Sprintf("seed-%s.example.test", task.ID)

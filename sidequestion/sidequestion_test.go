@@ -99,7 +99,7 @@ func TestSnapshotExcludesPartialStreamAndSelectsPoolMember(t *testing.T) {
 			if !y(llm.StreamEvent{Type: llm.SETextDelta, Text: "complete"}, nil) {
 				return
 			}
-			y(llm.StreamEvent{Type: llm.SEMessageStop}, nil)
+			y(llm.StreamEvent{Type: llm.SEMessageDelta, StopReason: "end_turn"}, nil)
 		}
 	}}, Model{Model: "selected"})
 	pool := llmpool.New([]*llmpool.Member{{ID: 1, Name: "failed", Rank: 2, Prov: failed}, {ID: 2, Name: "selected", Rank: 1, Prov: good}}, nil)

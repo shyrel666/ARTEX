@@ -10,14 +10,15 @@ import (
 	"io"
 	"log"
 	"net/http"
-	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/traffic"
 	"github.com/Autumn-27/norma/permission"
 	actool "github.com/Autumn-27/norma/tool"
 )
@@ -335,15 +336,19 @@ func (s *Server) runCommandTool(ctx context.Context, execRaw json.RawMessage, pa
 		return actool.Errorf("command 为空"), nil
 	}
 	cmd := renderTemplate(spec.Command, params, shellQuote)
-	// 复用 Bash 也在用的底层 run(经 Bash CoreTool.Call):自动继承安全 floor/超时/
-	// 代理 env/输出溢出。工具与 Bash 平级、共用底层,不经过 Bash 这个工具让模型调。
+	// The custom tool has its own permission policy. Honor Bash's explicit deny
+	// before calling its executor directly.
 	bashIn, _ := json.Marshal(map[string]any{"command": cmd})
+	bash := actool.NewBash()
+	if dec := bash.CheckPermissions(ctx, bashIn, permission.Context{}); dec.Behavior == permission.Deny {
+		return actool.Errorf(dec.Message), nil
+	}
 	if spec.TimeoutMs > 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, timeoutOr(spec.TimeoutMs, 120000))
 		defer cancel()
 	}
-	return actool.NewBash().Call(ctx, bashIn, tc)
+	return bash.Call(ctx, bashIn, tc)
 }
 
 // ---------- script(仅 Python):临时文件 + stdin JSON + env ----------
@@ -436,70 +441,99 @@ func (s *Server) runHTTPTool(ctx context.Context, execRaw json.RawMessage, param
 	defer cancel()
 	req, err := http.NewRequestWithContext(runCtx, method, rawURL, bodyReader)
 	if err != nil {
-		return actool.Errorf(err.Error()), nil
+		return actool.Errorf("HTTP 请求方法或地址无效"), nil
 	}
 	for k, v := range spec.Headers {
 		req.Header.Set(k, renderTemplate(v, params, identity))
 	}
+	tr, err := s.httpProxyTransport(spec)
+	if err != nil {
+		return actool.Errorf(err.Error()), nil
+	}
 	client := &http.Client{Timeout: timeoutOr(spec.TimeoutMs, 30000)}
-	if tr := s.httpProxyTransport(spec); tr != nil {
+	if tr != nil {
 		client.Transport = tr
+		defer tr.CloseIdleConnections()
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return actool.Errorf("请求失败: " + err.Error()), nil
+		return actool.Errorf(externalToolError("HTTP 请求失败", err).Error()), nil
 	}
 	defer resp.Body.Close()
-	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	respBody, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return actool.Errorf(externalToolError("读取 HTTP 响应失败", err).Error()), nil
+	}
 	out := map[string]any{"status": resp.StatusCode, "body": string(respBody)}
 	b, _ := json.Marshal(out)
 	return actool.Text(actool.Capture(tc, string(b))), nil
 }
 
-// httpProxyTransport builds a Transport for the http tool's proxy config, or nil
-// (direct). use_recording_proxy routes through the recording proxy + trusts its CA.
-func (s *Server) httpProxyTransport(spec httpExec) *http.Transport {
+// httpProxyTransport uses the configured proxy or the recording listener. A nil
+// transport lets HTTP tools with no proxy configuration use the default client.
+func (s *Server) httpProxyTransport(spec httpExec) (*http.Transport, error) {
 	proxyStr := strings.TrimSpace(spec.Proxy)
 	var caFile string
 	if spec.UseRecordingProxy {
-		if addr := s.m.ProxyAddr(); addr != "" {
-			proxyStr = "http://" + addr
-			caFile = s.m.ProxyCACert()
+		if s.m == nil || s.m.traffic == nil || !s.m.TrafficEnabled() {
+			return nil, fmt.Errorf("录制代理未启用")
+		}
+		proxyStr = s.m.traffic.ProxyAddr()
+		caFile = s.m.traffic.CACertPath()
+		if strings.TrimSpace(proxyStr) == "" || caFile == "" {
+			return nil, fmt.Errorf("录制代理地址或证书缺失")
 		}
 	}
 	if proxyStr == "" {
-		return nil
+		return nil, nil
 	}
-	pu, err := url.Parse(proxyStr)
+	if !strings.Contains(proxyStr, "://") {
+		proxyStr = "http://" + proxyStr
+	}
+	pu, err := traffic.ValidateProxyURL(proxyStr)
 	if err != nil {
-		return nil
+		return nil, err
 	}
-	tr := &http.Transport{Proxy: http.ProxyURL(pu)}
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.Proxy = http.ProxyURL(pu)
 	if caFile != "" {
-		if pem, err := os.ReadFile(caFile); err == nil {
-			pool := x509.NewCertPool()
-			if pool.AppendCertsFromPEM(pem) {
-				tr.TLSClientConfig = &tls.Config{RootCAs: pool}
-			}
+		pem, err := os.ReadFile(caFile)
+		if err != nil {
+			return nil, fmt.Errorf("读取录制代理 CA: %w", err)
 		}
+		pool := x509.NewCertPool()
+		if !pool.AppendCertsFromPEM(pem) {
+			return nil, fmt.Errorf("录制代理 CA 无效")
+		}
+		tr.TLSClientConfig = &tls.Config{RootCAs: pool}
 	}
-	return tr
+	return tr, nil
 }
 
 // ---------- helpers ----------
 
 func identity(s string) string { return s }
 
-// shellQuote single-quotes a value for safe shell interpolation.
-func shellQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
+// localCommandShell is set by the Windows build that switches Norma to Git Bash.
+var localCommandShell string
+
+var powerShellApostrophes = strings.NewReplacer("'", "''", "‘", "‘‘", "’", "’’", "‚", "‚‚", "‛", "‛‛")
+
+// shellQuote quotes a value for the shell that runs Norma's Bash tool.
+func shellQuote(s string) string {
+	if runtime.GOOS == "windows" && localCommandShell != "bash" {
+		return "'" + powerShellApostrophes.Replace(s) + "'"
+	}
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
 
 // renderTemplate replaces {name} placeholders with each param's rendered value.
 func renderTemplate(tmpl string, params map[string]any, quote func(string) string) string {
-	out := tmpl
+	replacements := make([]string, 0, len(params)*2)
 	for k, v := range params {
-		out = strings.ReplaceAll(out, "{"+k+"}", quote(valToStr(v)))
+		replacements = append(replacements, "{"+k+"}", quote(valToStr(v)))
 	}
-	return out
+	return strings.NewReplacer(replacements...).Replace(tmpl)
 }
 
 // valToStr renders a param value: scalars as-is, arrays/objects as compact JSON.

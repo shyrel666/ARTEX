@@ -167,7 +167,7 @@ func (p *boundProvider) Stream(ctx context.Context, req llm.CompletionRequest) i
 				failed = true
 			} else {
 				acc.Add(ev)
-				if ev.Type == llm.SEMessageStop {
+				if streamCompleted(ev) {
 					complete = true
 				}
 			}

@@ -8,7 +8,6 @@ import (
 
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/mcphttp"
-	"github.com/Autumn-27/norma/mcp"
 	actool "github.com/Autumn-27/norma/tool"
 )
 
@@ -27,7 +26,7 @@ func connectMCP(ctx context.Context, m *db.MCPServer) (mcpClient, error) {
 		if m.Command == "" {
 			return nil, fmt.Errorf("stdio 传输缺少命令")
 		}
-		return mcp.NewStdioClient(ctx, m.Name, m.Command, jsonStrMap(m.Env), jsonStrSlice(m.Args)...)
+		return mcphttp.NewStdio(ctx, m.Name, m.Command, jsonStrMap(m.Env), jsonStrSlice(m.Args)...)
 	case "http":
 		if m.URL == "" {
 			return nil, fmt.Errorf("http 传输缺少 URL")
@@ -49,12 +48,12 @@ func connectMCP(ctx context.Context, m *db.MCPServer) (mcpClient, error) {
 func (s *Server) discoverAndCacheMCP(ctx context.Context, m *db.MCPServer) error {
 	cl, err := connectMCP(ctx, m)
 	if err != nil {
-		return err
+		return externalToolError("连接 MCP 失败", err)
 	}
 	defer cl.Close()
 	ts, err := cl.Tools(ctx)
 	if err != nil {
-		return err
+		return externalToolError("获取 MCP 工具列表失败", err)
 	}
 	tools := make([]db.MCPTool, 0, len(ts))
 	for _, t := range ts {
@@ -72,12 +71,18 @@ func (s *Server) discoverAndCacheMCP(ctx context.Context, m *db.MCPServer) error
 // goroutine so we never spawn many stdio servers (npx) at once, and never blocks
 // startup. Best-effort: a failure leaves the cache empty to retry next start.
 func (s *Server) discoverEmptyMCPsOnStartup() {
+	if s.ctx.Err() != nil {
+		return
+	}
 	servers, err := s.m.pg.ListMCP()
 	if err != nil {
 		log.Printf("[mcp] 启动自动发现: 读取列表失败: %v", err)
 		return
 	}
 	for _, m := range servers {
+		if s.ctx.Err() != nil {
+			return
+		}
 		if !m.Enabled || len(m.Tools) > 0 {
 			continue
 		}

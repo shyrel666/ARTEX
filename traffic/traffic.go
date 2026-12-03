@@ -334,17 +334,20 @@ func ValidateProxyURL(raw string) (*url.URL, error) {
 	raw = strings.TrimSpace(raw)
 	u, err := url.Parse(raw)
 	if err != nil {
-		return nil, fmt.Errorf("解析代理地址 %q: %w", raw, err)
+		return nil, fmt.Errorf("代理地址格式无效")
 	}
 	switch u.Scheme {
 	case "http", "https", "socks5":
 	case "":
-		return nil, fmt.Errorf("代理 %q 缺少协议(用 http://、https:// 或 socks5://)", raw)
+		return nil, fmt.Errorf("代理缺少协议(用 http://、https:// 或 socks5://)")
 	default:
-		return nil, fmt.Errorf("不支持的代理协议 %q(用 http、https 或 socks5)", u.Scheme)
+		return nil, fmt.Errorf("不支持的代理协议(用 http、https 或 socks5)")
 	}
-	if u.Host == "" {
-		return nil, fmt.Errorf("代理 %q 缺少主机地址", raw)
+	if u.Hostname() == "" {
+		return nil, fmt.Errorf("代理缺少主机地址")
+	}
+	if (u.Path != "" && u.Path != "/") || u.ForceQuery || u.RawQuery != "" || u.Fragment != "" {
+		return nil, fmt.Errorf("代理地址仅支持协议、凭据、主机及端口")
 	}
 	return u, nil
 }
@@ -356,7 +359,12 @@ func (t *Traffic) CACertPath() string {
 }
 
 // Start runs the proxy (blocking); run in a goroutine.
-func (t *Traffic) Start() error { return t.proxy.Start() }
+func (t *Traffic) Start() error {
+	if t.stopping() {
+		return http.ErrServerClosed
+	}
+	return t.proxy.Start()
+}
 
 // Close waits for background tree reclamation to finish before closing the
 // index, so shutdown never leaves a goroutine unlinking files out from under a
@@ -365,9 +373,16 @@ func (t *Traffic) Start() error { return t.proxy.Start() }
 // shutdown for — the next deletion resumes it.
 func (t *Traffic) Close() error {
 	if t.closed != nil {
-		t.closeOnce.Do(func() { close(t.closed) })
+		t.closeOnce.Do(func() {
+			close(t.closed)
+			if t.proxy != nil {
+				_ = t.proxy.Close()
+			}
+		})
 	}
 	t.reaping.Wait()
+	t.wmu.Lock()
+	defer t.wmu.Unlock()
 	return t.db.Close()
 }
 
@@ -438,6 +453,9 @@ func (t *Traffic) record(f *mproxy.Flow) {
 	// can run under the same lock without racing a concurrent record.
 	t.wmu.Lock()
 	defer t.wmu.Unlock()
+	if t.stopping() {
+		return
+	}
 	host := f.Request.URL.Hostname()
 	method := f.Request.Method
 	tmpl := db.TemplatePath(f.Request.URL.EscapedPath())

@@ -99,31 +99,165 @@ func TestEvaluateAssetGate(t *testing.T) {
 	}
 }
 
-func TestAssetInterceptCandidates(t *testing.T) {
-	// 只带 URL 的服务资产：host 应被拆出并归入域名候选，从而被 fuzzy_domain 命中。
-	a := &Asset{Type: "service", URL: "https://portal.beijing.gov.cn:8443/app"}
-	domains, _, urls := a.interceptCandidates()
-	if len(urls) != 1 || urls[0] != a.URL {
-		t.Fatalf("urls = %v", urls)
+func TestAssetRecordGateUsesAffectedTargets(t *testing.T) {
+	tests := []struct {
+		name  string
+		asset Asset
+		block []AssetInterceptRule
+		allow []AssetInterceptRule
+		want  bool
+	}{
+		{
+			name:  "domain derived from legacy URL",
+			asset: Asset{Type: "service", URL: " portal.example:8443/app "},
+			block: []AssetInterceptRule{rule("exact_domain", "PORTAL.EXAMPLE.", true)},
+		},
+		{
+			name:  "CIDR applies to URL host",
+			asset: Asset{Type: "service", URL: "http://192.0.2.25/x"},
+			block: []AssetInterceptRule{rule("cidr", "192.0.2.0/24", true)},
+		},
+		{
+			name:  "root domain is not the primary target",
+			asset: Asset{Type: "subdomain", Domain: "portal.example.com", RootDomain: "example.com"},
+			allow: []AssetInterceptRule{rule("exact_domain", "example.com", true)},
+		},
+		{
+			name:  "DNS record values are checked",
+			asset: Asset{Type: "subdomain", Domain: "portal.example", RecordType: "AAAA", RecordValue: []string{"2001:0db8:0000::3"}},
+			block: []AssetInterceptRule{rule("exact_ip", "2001:db8::3", true)},
+		},
+		{
+			name:  "block retains raw mapped IPv6 host prefix",
+			asset: Asset{Type: "service", URL: "https://[::ffff:192.0.2.7]/"},
+			block: []AssetInterceptRule{rule("fuzzy_ip", "::ffff:", true)},
+		},
+		{
+			name:  "raw IP supplied for blocking does not widen allow rules",
+			asset: Asset{Type: "service", URL: "https://[::ffff:192.0.2.7]/"},
+			allow: []AssetInterceptRule{rule("fuzzy_ip", "::ffff:", true)},
+		},
+		{
+			name:  "block retains raw mapped AAAA value",
+			asset: Asset{Type: "subdomain", Domain: "record.example", RecordType: "AAAA", RecordValue: []string{"::ffff:192.0.2.7"}},
+			block: []AssetInterceptRule{rule("fuzzy_ip", "::ffff:", true)},
+		},
+		{
+			name:  "normalized primary URL is allowed",
+			asset: Asset{Type: "endpoint", URL: " https://PORTAL.EXAMPLE./ "},
+			allow: []AssetInterceptRule{rule("exact_url", "https://portal.example", true)},
+			want:  true,
+		},
+		{
+			name:  "secondary IP cannot authorize URL",
+			asset: Asset{Type: "endpoint", URL: "https://portal.example", IP: "192.0.2.25"},
+			allow: []AssetInterceptRule{rule("exact_ip", "192.0.2.25", true)},
+		},
+		{
+			name:  "malformed URL rejected",
+			asset: Asset{Type: "endpoint", URL: "https:///path"},
+		},
+		{
+			name:  "raw trailing slash matches fuzzy_url rule",
+			asset: Asset{Type: "service", URL: "https://portal.example/"},
+			block: []AssetInterceptRule{rule("fuzzy_url", "portal.example/", true)},
+		},
+		{
+			name:  "IPv4 exact_url does not authorize a mapped IPv6 URL",
+			asset: Asset{Type: "service", URL: "http://[::ffff:192.0.2.7]:8080/a"},
+			allow: []AssetInterceptRule{rule("exact_url", "http://192.0.2.7:8080/a", true)},
+		},
+		{
+			name:  "exact_url matches equivalent mapped IPv6 spellings",
+			asset: Asset{Type: "service", URL: "http://[::ffff:c000:207]:8080/a"},
+			allow: []AssetInterceptRule{rule("exact_url", "http://[::ffff:192.0.2.7]:8080/a", true)},
+			want:  true,
+		},
+		{
+			name:  "exact_ip matches a mapped URL host",
+			asset: Asset{Type: "endpoint", URL: "http://[::ffff:192.0.2.7]/a"},
+			allow: []AssetInterceptRule{rule("exact_ip", "192.0.2.7", true)},
+			want:  true,
+		},
+		{
+			name:  "IPv4 CIDR matches a mapped URL host",
+			asset: Asset{Type: "endpoint", URL: "http://[::ffff:192.0.2.7]/a"},
+			allow: []AssetInterceptRule{rule("cidr", "192.0.2.0/24", true)},
+			want:  true,
+		},
+		{
+			name:  "exact_url distinguishes IPv6 zone interfaces",
+			asset: Asset{Type: "service", URL: "http://[fe80::1%25Eth1]:8080/a"},
+			block: []AssetInterceptRule{rule("exact_url", "http://[fe80::1%25Eth0]:8080/a", true)},
+			want:  true,
+		},
+		{
+			name:  "exact_url preserves IPv6 zone case",
+			asset: Asset{Type: "service", URL: "http://[fe80::1%25eth0]:8080/a"},
+			block: []AssetInterceptRule{rule("exact_url", "http://[fe80::1%25Eth0]:8080/a", true)},
+			want:  true,
+		},
+		{
+			name:  "exact_url matches same IPv6 zone case after address canonicalization",
+			asset: Asset{Type: "service", URL: "http://[FE80:0000::0001%25Eth0]:8080/a"},
+			block: []AssetInterceptRule{rule("exact_url", "http://[fe80::1%25Eth0]:8080/a", true)},
+		},
+		{
+			name:  "exact_url allow on one IPv6 interface does not authorize another",
+			asset: Asset{Type: "service", URL: "http://[fe80::1%25eth1]:8080/a"},
+			allow: []AssetInterceptRule{rule("exact_url", "http://[fe80::1%25eth0]:8080/a", true)},
+		},
+		{
+			name:  "exact_ip strips IPv6 zone and still blocks link-local URL",
+			asset: Asset{Type: "service", URL: "http://[fe80::1%25Eth0]:8080/a"},
+			block: []AssetInterceptRule{rule("exact_ip", "fe80::1", true)},
+		},
+		{
+			name:  "cidr strips IPv6 zone and still blocks link-local URL",
+			asset: Asset{Type: "service", URL: "http://[fe80::1%25Eth0]:8080/a"},
+			block: []AssetInterceptRule{rule("cidr", "fe80::/10", true)},
+		},
 	}
-	found := false
-	for _, d := range domains {
-		if d == "portal.beijing.gov.cn" {
-			found = true
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.asset.EvaluateAssetRecordGate(tc.block, tc.allow); got.Allowed != tc.want {
+				t.Fatalf("allowed = %v, want %v (%s)", got.Allowed, tc.want, got.Reason)
+			}
+		})
+	}
+}
+
+func TestNormalizeAssetWriteURL(t *testing.T) {
+	for _, raw := range []string{
+		"",
+		"   ",
+		"portal.example/app",
+		"portal.example:8443/app",
+		"//portal.example/app",
+		"https:///path",
+		"ftp://portal.example/file",
+	} {
+		if got, host, err := NormalizeAssetWriteURL(raw); err == nil {
+			t.Fatalf("NormalizeAssetWriteURL(%q) = (%q, %q), want error", raw, got, host)
 		}
 	}
-	if !found {
-		t.Fatalf("URL host 未拆入域名候选: %v", domains)
+	got, host, err := NormalizeAssetWriteURL("  https://PORTAL.EXAMPLE./app  ")
+	if err != nil || got != "https://portal.example./app" || host != "portal.example" {
+		t.Fatalf("NormalizeAssetWriteURL trailing dot = (%q, %q, %v)", got, host, err)
 	}
-	r, _, ok := MatchAssetInterceptRules([]AssetInterceptRule{rule("fuzzy_domain", ".gov.cn", true)}, domains, nil, urls)
-	if !ok {
-		t.Fatalf("仅带 URL 的政府服务资产应被 fuzzy_domain 命中, rule=%+v", r)
+	gotEth0, hostEth0, err := NormalizeAssetWriteURL("  http://[FE80::1%25Eth0]:8080/  ")
+	if err != nil || gotEth0 != "http://[fe80::1%25Eth0]:8080" || hostEth0 != "fe80::1" {
+		t.Fatalf("NormalizeAssetWriteURL ipv6 zone Eth0 = (%q, %q, %v)", gotEth0, hostEth0, err)
 	}
-
-	// URL host 是 IP 时应归入 IP 候选，可被 CIDR 命中。
-	b := &Asset{Type: "service", URL: "http://10.1.2.3/x"}
-	_, ips, _ := b.interceptCandidates()
-	if r, _, ok := MatchAssetInterceptRules([]AssetInterceptRule{rule("cidr", "10.0.0.0/8", true)}, nil, ips, nil); !ok {
-		t.Fatalf("URL 中的 IP 应被 CIDR 命中, ips=%v rule=%+v", ips, r)
+	gotEth0Lower, hostEth0Lower, err := NormalizeAssetWriteURL("http://[FE80::1%25eth0]:8080/")
+	if err != nil || gotEth0Lower != "http://[fe80::1%25eth0]:8080" || hostEth0Lower != "fe80::1" {
+		t.Fatalf("NormalizeAssetWriteURL ipv6 zone eth0 = (%q, %q, %v)", gotEth0Lower, hostEth0Lower, err)
+	}
+	gotEth1, hostEth1, err := NormalizeAssetWriteURL("http://[FE80::1%25Eth1]:8080/")
+	if err != nil || gotEth1 != "http://[fe80::1%25Eth1]:8080" || hostEth1 != "fe80::1" {
+		t.Fatalf("NormalizeAssetWriteURL ipv6 zone Eth1 = (%q, %q, %v)", gotEth1, hostEth1, err)
+	}
+	if gotEth0 == gotEth0Lower || gotEth0 == gotEth1 {
+		t.Fatalf("distinct IPv6 interfaces or zone cases collapsed: Eth0=%q eth0=%q Eth1=%q", gotEth0, gotEth0Lower, gotEth1)
 	}
 }

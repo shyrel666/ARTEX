@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/Autumn-27/artex/agent"
+	"github.com/Autumn-27/artex/db"
 )
 
 func TestPauseCancelsWithNamedCause(t *testing.T) {
@@ -110,7 +111,7 @@ func TestControlWorkRejectsConcurrentController(t *testing.T) {
 	first := make(chan error, 1)
 	go func() { first <- e.ControlWork(context.Background(), 42, "pause") }()
 	<-ctx.Done()
-	if err := e.ControlWork(context.Background(), 42, "cancel"); !errors.Is(err, errWorkControlConflict) {
+	if err := e.ControlWork(context.Background(), 42, "cancel"); !errors.Is(err, errWorkControlConflict) || errors.Is(err, errWorkHandleMissing) {
 		t.Fatalf("second control error=%v, want conflict", err)
 	}
 	action, complete := e.detachWork(42)
@@ -120,6 +121,35 @@ func TestControlWorkRejectsConcurrentController(t *testing.T) {
 	complete(nil)
 	if err := <-first; err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestIntentDeletionRechecksAfterMissingWorkHandle(t *testing.T) {
+	e := NewEngine(nil)
+	s := &Server{engine: e}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	workCtx, workCancel := context.WithCancelCause(ctx)
+	e.registerWork(43, workCancel)
+	go func() {
+		<-workCtx.Done()
+		_, complete := e.detachWork(43)
+		complete(nil)
+	}()
+
+	checks := 0
+	err := s.cancelRunningIntentsBeforeDelete(ctx, func() error {
+		checks++
+		if checks == 1 {
+			return &db.RunningIntentConflict{IntentIDs: []int64{42, 43}}
+		}
+		return nil
+	})
+	if err != nil || checks != 2 {
+		t.Fatalf("deletion checks=%d, err=%v", checks, err)
+	}
+	if !errors.Is(context.Cause(workCtx), agent.AbortWorkCancelledByUser) {
+		t.Fatalf("registered descendant was not canceled: %v", context.Cause(workCtx))
 	}
 }
 

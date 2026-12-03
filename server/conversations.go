@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"log"
@@ -198,7 +199,7 @@ func (s *Server) pgRenameConversation(w http.ResponseWriter, r *http.Request) {
 		}
 		req.Title = &title
 	}
-	updated, err := pg.UpdateConversation(c.ID, db.ConversationPatch{Title: req.Title, Pinned: req.Pinned})
+	updated, err := pg.UpdateConversationContext(r.Context(), c.ID, db.ConversationPatch{Title: req.Title, Pinned: req.Pinned})
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -221,6 +222,7 @@ func (s *Server) pgDeleteConversation(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
+	s.cancelConversation(c.ID) // catch a reservation made before the delete committed
 	writeJSON(w, 200, map[string]any{"deleted": c.ID})
 }
 
@@ -284,6 +286,7 @@ func (s *Server) pgDeleteConversationsBatch(w http.ResponseWriter, r *http.Reque
 	}
 	deletedSet := make(map[int64]struct{}, len(deleted))
 	for _, id := range deleted {
+		s.cancelConversation(id)
 		deletedSet[id] = struct{}{}
 	}
 	items := make([]conversationDeleteItem, 0, len(ids))
@@ -390,6 +393,17 @@ func (s *Server) pgSendConversationMessage(w http.ResponseWriter, r *http.Reques
 	if !ok {
 		return
 	}
+	if c.AgentKey == db.FindingRetestAgentKey {
+		active, err := pg.ConversationHasActiveRetest(r.Context(), c.ID)
+		if err != nil {
+			writeErr(w, 500, "读取复测状态失败")
+			return
+		}
+		if active {
+			writeErr(w, 409, "该会话的首次复测尚未结束")
+			return
+		}
+	}
 	var req struct {
 		Message     string           `json:"message"`
 		Attachments []chatAttachment `json:"attachments,omitempty"` // 方式1 上传的文件(路径相对会话工作目录)
@@ -417,14 +431,21 @@ func (s *Server) pgSendConversationMessage(w http.ResponseWriter, r *http.Reques
 	}
 
 	busyKey := s.convBusyKey(c.ID)
-	s.chatMu.Lock()
-	if s.chatBusy[busyKey] {
-		s.chatMu.Unlock()
+	ctx, cancel, ok := s.reserveConversationRun(c.ID, busyKey)
+	if !ok {
 		writeErr(w, 409, "该会话正在处理上一条消息，请稍候")
 		return
 	}
-	s.chatBusy[busyKey] = true
-	s.chatMu.Unlock()
+	started := false
+	defer func() {
+		if !started {
+			s.releaseConversationRun(cancel, busyKey)
+		}
+	}()
+	if ctx.Err() != nil {
+		writeErr(w, 409, "会话已停止")
+		return
+	}
 
 	// persist + float the human turn; auto-title the thread from the first message.
 	// Worker is the agent key (not "user") so the transcript stays a single lane
@@ -437,70 +458,63 @@ func (s *Server) pgSendConversationMessage(w http.ResponseWriter, r *http.Reques
 	if ua.Detail == "" {
 		ua.Detail = msg
 	}
-	if _, err := pg.AppendConvActivity(c.ID, ua); err != nil {
+	if _, err := pg.AppendConvActivityContext(ctx, c.ID, ua); err != nil {
+		if ctx.Err() != nil {
+			writeErr(w, 409, "会话已停止")
+			return
+		}
 		log.Printf("[conv %d] append user msg failed: %v", c.ID, err)
+		writeErr(w, 500, "保存会话消息失败")
+		return
 	}
+	// The human message is now durably persisted — treat persistence as the
+	// acceptance boundary so a stop racing after this point returns 202 instead
+	// of 409 (which would make the client restore the draft and resend a copy).
 	if c.Title == "" || c.Title == "新对话" {
 		title := firstLine(msg, 40)
 		if title == "" {
 			title = "附件消息"
 		}
-		_ = pg.RenameConversation(c.ID, title)
+		_, _ = pg.UpdateConversationContext(ctx, c.ID, db.ConversationPatch{Title: &title})
 	}
-	_ = pg.TouchConversation(c.ID)
+	_ = pg.TouchConversationContext(ctx, c.ID)
 
 	// Append the uploaded files' ABSOLUTE paths so the ChatAgent opens them with its
 	// Read/Bash tools. baseDir = the agent's per-session CWD (<workDir>/sessions/
 	// conv-<id>/), matching chatUpload's landing dir and agent/chat.go's sessionWorkDir
 	// — busyKey == convBusyKey(c.ID) == "conv-<id>" == that session id.
 	baseDir := filepath.Join(s.m.dir, "sessions", busyKey)
-	s.runConversation(c, composeAgentMessage(agentMessage, req.Attachments, baseDir), busyKey, msg)
+	ctx = intercept.WithReviewContext(ctx, "", intercept.ReviewBackground{Source: intercept.BackgroundUserMessage, Text: msg})
+	started = true
+	go s.runConversationTurn(ctx, cancel, c, composeAgentMessage(agentMessage, req.Attachments, baseDir), busyKey)
 	writeJSON(w, 202, map[string]any{"status": "accepted"})
 }
 
-// runConversation runs ONE agent turn on a conversation in a background goroutine
-// (each conversation is independent → parallel). Steps stream to
-// conversation_activities. Shared by the chat HTTP handler and the P3 scheduler.
-// busyKey clears when the run ends (best-effort in-flight marker).
-func (s *Server) runConversation(c *db.Conversation, msg, busyKey string, userMessage ...string) {
-	ctx, cancel := s.conversationRunContext(c.ID, busyKey)
-	// Only the human-message handler supplies this field, before adding the
-	// attachment manifest. Scheduler/retest prompts must not be labelled as users.
-	if len(userMessage) == 1 {
-		ctx = intercept.WithReviewContext(ctx, "", intercept.ReviewBackground{Source: intercept.BackgroundUserMessage, Text: userMessage[0]})
-	}
-	go s.runConversationTurn(ctx, cancel, c, msg, busyKey)
-}
-
-// runConversationSync runs ONE agent turn on a conversation and BLOCKS until the
-// run ends (clearing busyKey). runConversation wraps it in a goroutine for the
-// fire-and-forget chat path; the P3 trigger queue calls it directly so it can wait
-// for completion before starting the next queued fire for the same agent.
-func (s *Server) runConversationSync(c *db.Conversation, msg, busyKey string) {
-	ctx, cancel := s.conversationRunContext(c.ID, busyKey)
-	s.runConversationTurn(ctx, cancel, c, msg, busyKey)
-}
-
-// Register cancellation before returning 202, so an immediate stop/delete cannot
-// miss a background goroutine which has not started yet.
-func (s *Server) conversationRunContext(id int64, busyKey string) (context.Context, context.CancelCauseFunc) {
-	// Per-run cancellable context so a manual stop (pgStopConversation) can abort
-	// just this session. Registered under chatMu so the stop handler can find it.
-	ctx, cancel := context.WithCancelCause(intercept.WithConvID(s.ctx, id))
+// reserveConversationRun atomically marks the conversation busy and makes its
+// cancellation available before its first write or model call.
+func (s *Server) reserveConversationRun(id int64, busyKey string) (context.Context, context.CancelCauseFunc, bool) {
 	s.chatMu.Lock()
+	defer s.chatMu.Unlock()
+	if s.chatBusy[busyKey] || !s.beginWork() {
+		return nil, nil, false
+	}
+	ctx, cancel := context.WithCancelCause(intercept.WithConvID(s.ctx, id))
+	s.chatBusy[busyKey] = true
 	s.chatCancel[busyKey] = cancel
+	return ctx, cancel, true
+}
+
+func (s *Server) releaseConversationRun(cancel context.CancelCauseFunc, busyKey string) {
+	defer s.workWG.Done()
+	cancel(agent.AbortChatTurnFinished)
+	s.chatMu.Lock()
+	delete(s.chatBusy, busyKey)
+	delete(s.chatCancel, busyKey)
 	s.chatMu.Unlock()
-	return ctx, cancel
 }
 
 func (s *Server) runConversationTurn(ctx context.Context, cancel context.CancelCauseFunc, c *db.Conversation, msg, busyKey string) {
-	defer func() {
-		cancel(agent.AbortChatTurnFinished)
-		s.chatMu.Lock()
-		delete(s.chatBusy, busyKey)
-		delete(s.chatCancel, busyKey)
-		s.chatMu.Unlock()
-	}()
+	defer s.releaseConversationRun(cancel, busyKey)
 	// Only the first turn executes a historical retest. Follow-up conversation
 	// turns may explain the sealed result; the result tool refuses to overwrite it.
 	finishStatus, finishReason := "failed", "复测未能启动"
@@ -569,7 +583,7 @@ func (s *Server) runConversationTurn(ctx context.Context, cancel context.CancelC
 	} else {
 		finishStatus, finishReason = "completed", ""
 	}
-	_ = pg.TouchConversation(c.ID)
+	_ = pg.TouchConversationContext(ctx, c.ID)
 }
 
 // triggerBehavior is an agent's cached P3 trigger post-processing策略 (see the
@@ -608,6 +622,10 @@ func (s *Server) readTriggerBehavior(agentKey string) triggerBehavior {
 // merging by task / all / none); parallel → run each fire in its own concurrent
 // conversation up to trigger_max_parallel. Distinct agents always run concurrently.
 func (s *Server) StartTriggeredRun(agentKey, title, message string, taskID int64, mergeable bool, taskDesc, taskGoal string) {
+	if !s.beginWork() {
+		return
+	}
+	defer s.workWG.Done()
 	if s.m.pg == nil || s.chatAgentRef() == nil {
 		return
 	}
@@ -637,9 +655,15 @@ func (s *Server) pumpLocked(agentKey string) {
 		}
 	}
 	for s.triggerActive[agentKey] < limit && len(s.triggerQ[agentKey]) > 0 {
+		if !s.beginWork() {
+			return
+		}
 		item := s.nextTriggerRun(agentKey, cfg)
 		s.triggerActive[agentKey]++
-		go s.runAndPump(agentKey, item)
+		go func() {
+			defer s.workWG.Done()
+			s.runAndPump(agentKey, item)
+		}()
 	}
 }
 
@@ -802,20 +826,35 @@ func (s *Server) runTriggeredRun(item triggeredRun) {
 		}
 	}()
 	pg := s.m.pg
-	c, err := pg.CreateConversation(item.agentKey, firstLine(item.title, 60), nil)
+	c, err := pg.CreateTriggeredConversation(item.agentKey, firstLine(item.title, 60))
+	if errors.Is(err, sql.ErrNoRows) {
+		return
+	}
 	if err != nil {
 		log.Printf("[trigger] create conversation for %s failed: %v", item.agentKey, err)
+		return
+	}
+	busyKey := s.convBusyKey(c.ID)
+	ctx, cancel, ok := s.reserveConversationRun(c.ID, busyKey)
+	if !ok {
+		return
+	}
+	started := false
+	defer func() {
+		if !started {
+			s.releaseConversationRun(cancel, busyKey)
+		}
+	}()
+	if ctx.Err() != nil {
 		return
 	}
 	msg := finalTriggerMessage(item) // prepend the task-context header for single (non-merged) fires
 	if _, err := pg.AppendConvActivity(c.ID, db.Activity{Worker: item.agentKey, Kind: "user", Summary: firstLine(msg, 200), Detail: msg}); err != nil {
 		log.Printf("[trigger] append msg failed: %v", err)
+		return
 	}
-	busyKey := s.convBusyKey(c.ID)
-	s.chatMu.Lock()
-	s.chatBusy[busyKey] = true
-	s.chatMu.Unlock()
-	s.runConversationSync(c, msg, busyKey)
+	started = true
+	s.runConversationTurn(ctx, cancel, c, msg, busyKey)
 }
 
 // firstLine returns a single-line, length-capped preview (shared with summaries).

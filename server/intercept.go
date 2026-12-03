@@ -32,8 +32,11 @@ func (s *Server) chatGuard() *guard.Guard {
 // judge runs only on tool calls that matched no rule (see intercept.Judge). It
 // resolves the configured judge profile (0 → active/default), builds a provider,
 // runs a one-shot JSON classification with an explanation for every verdict.
-func (s *Server) wireInterceptReviewer() {
-	s.m.interceptor.SetReviewer(func(ctx context.Context, profileID int64, prompt string, input intercept.ReviewInput) (intercept.Decision, error) {
+func (s *Server) wireInterceptReviewer() func() {
+	if s.m == nil || s.m.interceptor == nil {
+		return func() {}
+	}
+	return s.m.interceptor.BindReviewer(func(ctx context.Context, profileID int64, prompt string, input intercept.ReviewInput) (intercept.Decision, error) {
 		if profileID == 0 {
 			if p, err := s.m.pg.ActiveProfile(); err == nil && p != nil {
 				profileID = p.ID
@@ -42,14 +45,15 @@ func (s *Server) wireInterceptReviewer() {
 		if profileID == 0 {
 			return intercept.Decision{}, fmt.Errorf("未配置可用的裁判模型")
 		}
-		prov, _, ok := s.providerForProfile(profileID)
+		prov, cfg, ok := s.providerForProfile(profileID)
 		if !ok {
 			return intercept.Decision{ProfileID: profileID}, fmt.Errorf("裁判模型 profile %d 不可用", profileID)
 		}
 		// Tag this call's usage as the "judge" lane so the config page can report
 		// how much the fallback approval has spent, separate from model profiles.
 		ctx = llmrec.WithWorker(ctx, judgeWorkerLane)
-		text, err := reviewCompletion(ctx, prov, prompt, input)
+		ctx = llmrec.WithTaskID(ctx, intercept.TaskIDFrom(ctx))
+		text, err := reviewCompletion(ctx, prov, cfg.Stream, prompt, input)
 		if err != nil {
 			return intercept.Decision{ProfileID: profileID}, err
 		}
@@ -61,25 +65,23 @@ func (s *Server) wireInterceptReviewer() {
 	})
 }
 
-func reviewCompletion(ctx context.Context, prov llm.Provider, prompt string, input intercept.ReviewInput) (string, error) {
+func reviewCompletion(ctx context.Context, prov llm.Provider, streaming bool, prompt string, input intercept.ReviewInput) (string, error) {
 	user, err := json.Marshal(input)
 	if err != nil {
 		return "", err
 	}
-	return streamCollectText(ctx, prov, prompt, string(user))
-}
-
-// streamCollectText runs a single non-streaming-style completion (thinking off,
-// low temperature, bounded output) and returns the concatenated text. The
-// budget includes the explanation and complete closing JSON delimiters.
-func streamCollectText(ctx context.Context, prov llm.Provider, system, user string) (string, error) {
+	// The output budget includes the explanation and closing JSON delimiters.
 	temp := 0.0
 	req := llm.CompletionRequest{
-		System:      []string{system},
-		Messages:    []llm.Message{llm.UserText(user)},
+		System:      []string{prompt},
+		Messages:    []llm.Message{llm.UserText(string(user))},
 		MaxTokens:   1024,
 		Temperature: &temp,
 		Thinking:    "disabled",
+	}
+	if !streaming {
+		msg, _, _, err := prov.Complete(ctx, req)
+		return msg.Text(), err
 	}
 	var sb strings.Builder
 	for ev, err := range prov.Stream(ctx, req) {
@@ -121,11 +123,13 @@ func (s *Server) interceptCreateRule(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err.Error())
 		return
 	}
-	if err := validateInterceptRuleReq(req); err != nil {
+	if err := validateInterceptRuleReq(&req); err != nil {
 		writeErr(w, 400, err.Error())
 		return
 	}
-	rule, err := pg.CreateInterceptRule(req.Name, req.MatchTarget, req.MatchType, req.Pattern, req.Action, req.Message, req.Priority, req.Enabled, req.TimeoutEnabled, req.TimeoutSeconds, req.TimeoutAction)
+	row := db.InterceptRule(req)
+	row.ID = 0
+	rule, err := pg.SaveInterceptRule(row)
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -149,11 +153,17 @@ func (s *Server) interceptUpdateRule(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err.Error())
 		return
 	}
-	if err := validateInterceptRuleReq(req); err != nil {
+	if err := validateInterceptRuleReq(&req); err != nil {
 		writeErr(w, 400, err.Error())
 		return
 	}
-	rule, err := pg.UpdateInterceptRule(id, req.Name, req.MatchTarget, req.MatchType, req.Pattern, req.Action, req.Message, req.Priority, req.Enabled, req.TimeoutEnabled, req.TimeoutSeconds, req.TimeoutAction)
+	if id <= 0 {
+		writeErr(w, 400, "bad rule id")
+		return
+	}
+	row := db.InterceptRule(req)
+	row.ID = id
+	rule, err := pg.SaveInterceptRule(row)
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -416,14 +426,31 @@ func (s *Server) interceptSetToolConfig(w http.ResponseWriter, r *http.Request) 
 // interceptGetJudgeConfig returns the resolved judge configuration. Prompt is the
 // effective prompt (built-in template when unset), so the UI can prefill it.
 func (s *Server) interceptGetJudgeConfig(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, 200, s.m.interceptor.GetJudgeConfig())
+	cfg, err := s.m.interceptor.ReadJudgeConfig()
+	if err != nil {
+		writeErr(w, 500, "读取模型审批配置失败")
+		return
+	}
+	writeJSON(w, 200, cfg)
 }
 
 // interceptSetJudgeConfig persists the judge configuration.
 func (s *Server) interceptSetJudgeConfig(w http.ResponseWriter, r *http.Request) {
-	var req intercept.JudgeConfig
+	var req struct {
+		intercept.JudgeConfig
+		Timeout    json.RawMessage `json:"timeout_seconds"`
+		AskTimeout json.RawMessage `json:"ask_timeout_seconds"`
+	}
 	if err := decode(r, &req); err != nil {
 		writeErr(w, 400, err.Error())
+		return
+	}
+	// Missing timeouts keep the defaults supplied by SetJudgeConfig.
+	readTimeout := func(raw json.RawMessage, dst *int) bool {
+		return raw == nil || (json.Unmarshal(raw, dst) == nil && intercept.ValidTimeoutSeconds(*dst))
+	}
+	if !readTimeout(req.Timeout, &req.TimeoutSeconds) || !readTimeout(req.AskTimeout, &req.AskTimeoutSeconds) {
+		writeErr(w, 400, "审批超时秒数无效")
 		return
 	}
 	switch req.FailAction {
@@ -438,7 +465,7 @@ func (s *Server) interceptSetJudgeConfig(w http.ResponseWriter, r *http.Request)
 		writeErr(w, 400, "ask_timeout_action 必须是 allow 或 deny")
 		return
 	}
-	if err := s.m.interceptor.SetJudgeConfig(req); err != nil {
+	if err := s.m.interceptor.SetJudgeConfig(req.JudgeConfig); err != nil {
 		writeErr(w, 500, err.Error())
 		return
 	}
@@ -464,21 +491,9 @@ func (s *Server) interceptJudgeUsage(w http.ResponseWriter, r *http.Request) {
 
 // --- helpers ---
 
-type interceptRuleReq struct {
-	Name           string `json:"name"`
-	Enabled        bool   `json:"enabled"`
-	Priority       int    `json:"priority"`
-	MatchTarget    string `json:"match_target"`
-	MatchType      string `json:"match_type"`
-	Pattern        string `json:"pattern"`
-	Action         string `json:"action"`
-	Message        string `json:"message"`
-	TimeoutEnabled bool   `json:"timeout_enabled"`
-	TimeoutSeconds int    `json:"timeout_seconds"`
-	TimeoutAction  string `json:"timeout_action"`
-}
+type interceptRuleReq db.InterceptRule
 
-func validateInterceptRuleReq(req interceptRuleReq) error {
+func validateInterceptRuleReq(req *interceptRuleReq) error {
 	if req.Name == "" {
 		return fmt.Errorf("name 不能为空")
 	}
@@ -486,6 +501,37 @@ func validateInterceptRuleReq(req interceptRuleReq) error {
 	case "tool_name", "tool_input":
 	default:
 		return fmt.Errorf("match_target 必须是 tool_name 或 tool_input")
+	}
+	req.ToolScope = strings.TrimSpace(req.ToolScope)
+	if req.MatchTarget == "tool_input" && req.Action == "allow" && req.ToolScope == "" {
+		return errors.New("输入放行规则必须指定工具全名")
+	}
+	if len(req.MatchFields) > 0 {
+		if req.MatchTarget != "tool_input" {
+			return fmt.Errorf("仅 tool_input 规则支持指定 match_fields")
+		}
+		normalized := make([]string, 0, len(req.MatchFields))
+		seen := make(map[string]struct{}, len(req.MatchFields))
+		for _, raw := range req.MatchFields {
+			field := strings.TrimSpace(raw)
+			if field == "" {
+				return fmt.Errorf("match_fields 不能包含空字段路径")
+			}
+			for _, seg := range strings.Split(field, ".") {
+				if seg == "" || strings.TrimSpace(seg) != seg {
+					return fmt.Errorf("match_fields 字段路径无效：%s", raw)
+				}
+			}
+			if _, ok := seen[field]; ok {
+				continue
+			}
+			seen[field] = struct{}{}
+			normalized = append(normalized, field)
+		}
+		req.MatchFields = normalized
+	}
+	if req.TimeoutEnabled && (!intercept.ValidTimeoutSeconds(req.TimeoutSeconds) || (req.TimeoutAction != "deny" && req.TimeoutAction != "allow")) {
+		return fmt.Errorf("审批超时秒数或超时动作无效")
 	}
 	switch req.MatchType {
 	case "string", "regex":

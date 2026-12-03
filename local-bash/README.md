@@ -20,7 +20,7 @@
    ```powershell
    pwsh -NoProfile -File .\local-bash\build.ps1
    ```
-   脚本先通过实际 SDK 工具验证 Bash、工作目录、中文和空格路径、引号、heredoc、环境变量、退出码与后台执行，然后复用 `server/webui/dist` 构建程序。SDK 副本和独立 Go modfile 仅用于本机构建，不修改共享 Go 模块缓存或项目的 go.mod。生成文件位于 `data/local-bash/`，原版 `artex.exe` 保留，旧 `artex-bash.exe` 自动备份为 `data/local-bash/artex-bash.<时间戳>.exe.bak`。
+   脚本固定使用 Go 1.27.4，先通过实际 SDK 工具验证 Bash、工作目录、中文和空格路径、引号、heredoc、环境变量、退出码与后台执行，然后复用 `server/webui/dist` 构建程序。SDK 副本和独立 Go modfile 仅用于本机构建，不修改共享 Go 模块缓存或项目的 go.mod。生成文件位于 `data/local-bash/`，原版 `artex.exe` 保留，旧 `artex-bash.exe` 自动备份为 `data/local-bash/artex-bash.<时间戳>.exe.bak`。
 4. **重启服务**：关闭原启动窗口（Ctrl+C），双击桌面 `ARTEX 启动.bat`。已有服务在运行时再次双击 BAT 只打开浏览器，不会中断正在进行的任务。
 
 本机版本标记为 `dev-bash`，按项目已有规则不参与正式版一键换装。更新项目源码后，重新运行上述构建命令以保留 Bash 执行器；SDK 源码不再匹配时脚本会停止并要求复核补丁。

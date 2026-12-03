@@ -21,6 +21,7 @@ type InterceptContextEntry struct {
 type InterceptAudit struct {
 	RunID            string                  `json:"run_id,omitempty"`
 	ToolUseID        string                  `json:"tool_use_id,omitempty"`
+	ExecutionTool    string                  `json:"execution_tool,omitempty"`
 	Correlation      string                  `json:"correlation"` // exact | ambiguous | unavailable
 	InputDigest      string                  `json:"input_digest"`
 	UserMessage      string                  `json:"user_message"`
@@ -110,5 +111,16 @@ func (d *DB) CompleteIntercept(id int64, runID, toolUseID, status, output string
 		WHERE id=$1 AND audit->>'run_id'=$2 AND audit->>'tool_use_id'=$3
 		AND audit->>'effective_action'='allow' AND audit->>'execution_status'='awaiting_result'`,
 		id, runID, toolUseID, patch)
+	return err
+}
+
+// MarkInterceptNotExecuted records the guard's final pre-dispatch cancellation.
+// A synthetic SDK result can reach the audit before the guard observes it.
+func (d *DB) MarkInterceptNotExecuted(id int64) error {
+	_, err := d.Exec(`UPDATE intercept_pending SET audit = audit || jsonb_build_object(
+		'execution_status','not_executed','execution_ended_at',now(),
+		'output','执行前工作已取消','output_truncated',false)
+		WHERE id=$1 AND audit->>'effective_action'='allow'
+		AND audit->>'execution_status' IN ('unknown','awaiting_result','failed')`, id)
 	return err
 }

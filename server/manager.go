@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -63,8 +64,10 @@ type Task struct {
 	Store                *pgdb.ExplorationStore `json:"-"`
 	Guard                *guard.Guard           `json:"-"`
 	notify               chan struct{}
+	bootstrapMu          sync.Mutex
 	lifecycleMu          sync.RWMutex
 	llmMu                sync.RWMutex
+	compactor            *agent.Compactor // initialized under Server.taskAgentMu
 
 	// pendingTriggers accumulates the concrete changes (worker done / finding) that
 	// fired planning rounds since the last one consumed them. The debounce coalesces
@@ -216,6 +219,13 @@ type DeleteTaskResult struct {
 // Manager owns the PostgreSQL data source (asset graph + every task's exploration
 // graph + config) and the in-memory set of task handles.
 type Manager struct {
+	serversMu sync.Mutex
+	servers   map[*Server]struct{}
+	closing   bool
+	closeOnce sync.Once
+	closeErr  error
+	proxyWG   sync.WaitGroup
+
 	dir         string
 	pg          *pgdb.DB
 	assets      *pgdb.AssetStore
@@ -399,12 +409,12 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 		}
 		if tr != nil {
 			m.traffic = tr
-			go func() {
+			m.proxyWG.Go(func() {
 				log.Printf("[traffic] recording proxy on %s (set HTTP_PROXY=%s + trust _ca CA)", proxyAddr, tr.ProxyAddr())
 				if err := tr.Start(); err != nil {
 					log.Printf("[traffic] proxy stopped: %v", err)
 				}
-			}()
+			})
 		}
 	}
 	// Asset auto-completion engine (§5): HTTP probes routed through the recording
@@ -436,7 +446,7 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 	}
 	if m.traffic != nil {
 		if err := m.traffic.SetUpstreamProxy(m.globalProxy); err != nil {
-			log.Printf("[proxy] 全局代理 %q 无效，已忽略: %v", m.globalProxy, err)
+			log.Printf("[proxy] 全局代理无效，已忽略: %v", err)
 		}
 	}
 	m.enrich = enrich.New(m.assets, m.ProxyAddr, 4)
@@ -673,7 +683,7 @@ func (m *Manager) syncBrowserMCPProxy() {
 		return
 	}
 	if proxy != "" {
-		log.Printf("[mcp] browser MCP 已挂捕获代理 %s (CA %s)", proxy, cert)
+		log.Printf("[mcp] browser MCP 已同步代理配置 (CA %s)", cert)
 	} else {
 		log.Printf("[mcp] browser MCP 已移除捕获代理配置")
 	}
@@ -801,12 +811,25 @@ func (m *Manager) SetGlobalProxy(raw string) error {
 }
 
 func (m *Manager) Close() error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.traffic != nil {
-		m.traffic.Close()
-	}
-	return m.pg.Close()
+	m.closeOnce.Do(func() {
+		m.serversMu.Lock()
+		m.closing = true
+		servers := m.servers
+		m.servers = nil
+		m.serversMu.Unlock()
+		for s := range servers {
+			s.Close()
+		}
+		m.enrich.Close()
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		if m.traffic != nil {
+			m.traffic.Close()
+			m.proxyWG.Wait()
+		}
+		m.closeErr = m.pg.Close()
+	})
+	return m.closeErr
 }
 
 // isTerminalStatus reports whether a task status is terminal (done/failed/timeout).
@@ -1153,18 +1176,14 @@ func (m *Manager) ApplyTaskAdmission(id, expectedStatus, status string, queued b
 	if err != nil {
 		return err
 	}
-	if queued {
-		if mode != "bootstrap" && mode != "resume" {
-			return fmt.Errorf("invalid queue mode %q", mode)
-		}
-	} else {
-		mode = ""
+	if queued && mode != "bootstrap" && mode != "resume" {
+		return fmt.Errorf("invalid queue mode %q", mode)
 	}
 
 	var queuedAt, completedAt, firstRunAt, deadlineAt sql.NullTime
-	var committedMode string
+	var committedMode, committedStatus string
 	err = m.pg.QueryRow(`UPDATE tasks
-	SET status=$2,
+	SET status=CASE WHEN $2='paused' AND ($4='bootstrap' OR queue_mode='bootstrap') THEN 'running' ELSE $2 END,
 	    completed_at=CASE
 	        WHEN $2 IN ('done','failed','timeout') THEN COALESCE(completed_at, now())
 	        ELSE NULL
@@ -1177,8 +1196,8 @@ func (m *Manager) ApplyTaskAdmission(id, expectedStatus, status string, queued b
 	        ELSE now()
 	    END,
 	    queue_mode=CASE
+	        WHEN ($6 NOT IN ('done','failed','timeout') AND queue_mode='bootstrap') OR $4='bootstrap' THEN 'bootstrap'
 	        WHEN NOT $3 THEN ''
-	        WHEN ($5 AND queued AND queue_mode='bootstrap') OR $4='bootstrap' THEN 'bootstrap'
 	        ELSE 'resume'
 	    END,
 	    first_run_at=CASE
@@ -1190,8 +1209,8 @@ func (m *Manager) ApplyTaskAdmission(id, expectedStatus, status string, queued b
 	        ELSE deadline_at
 	    END
 	WHERE id=$1 AND deleted_at IS NULL AND status=$6
-	RETURNING queued_at, queue_mode, completed_at, first_run_at, deadline_at`, n, status, queued, mode, preservePosition, expectedStatus).
-		Scan(&queuedAt, &committedMode, &completedAt, &firstRunAt, &deadlineAt)
+	RETURNING queued_at, queue_mode, completed_at, first_run_at, deadline_at, status`, n, status, queued, mode, preservePosition, expectedStatus).
+		Scan(&queuedAt, &committedMode, &completedAt, &firstRunAt, &deadlineAt, &committedStatus)
 	if errors.Is(err, sql.ErrNoRows) {
 		return fmt.Errorf("task %s lifecycle changed before admission (expected status %q)", id, expectedStatus)
 	}
@@ -1202,7 +1221,7 @@ func (m *Manager) ApplyTaskAdmission(id, expectedStatus, status string, queued b
 	m.mu.Lock()
 	if t := m.tasks[id]; t != nil {
 		t.updateLifecycle(func(state *taskLifecycleState) {
-			state.Status = status
+			state.Status = committedStatus
 			state.Paused = false
 			state.Queued = queued
 			state.QueueMode = committedMode
@@ -1226,6 +1245,21 @@ func (m *Manager) ApplyTaskAdmission(id, expectedStatus, status string, queued b
 	}
 	m.mu.Unlock()
 	return nil
+}
+
+func (m *Manager) finishTaskBootstrap(ctx context.Context, t *Task, taskID int64, goal string) (finished, seeded bool, err error) {
+	// Include admission-lock contention in the bootstrap write's time budget.
+	for !m.taskStateMu.TryLock() {
+		if sleepCtx(ctx, 10*time.Millisecond) {
+			return false, false, ctx.Err()
+		}
+	}
+	defer m.taskStateMu.Unlock()
+	finished, seeded, err = t.Store.FinishTaskBootstrap(ctx, taskID, goal)
+	if finished {
+		t.updateLifecycle(func(state *taskLifecycleState) { state.QueueMode = "" })
+	}
+	return finished, seeded, err
 }
 
 // ApplyTaskPause atomically removes a task from the admission queue and records
@@ -1284,7 +1318,8 @@ func (m *Manager) EnqueueTask(id, mode string) error {
 		        WHEN queue_mode='bootstrap' OR $2='bootstrap' THEN 'bootstrap'
 		        ELSE 'resume'
 		    END
-		WHERE id=$1 AND deleted_at IS NULL
+		WHERE id=$1 AND deleted_at IS NULL AND NOT paused
+		  AND status NOT IN ('done','failed','timeout')
 		RETURNING queued_at, queue_mode`, n, mode).Scan(&queuedAt, &committedMode)
 	if errors.Is(err, sql.ErrNoRows) {
 		return fmt.Errorf("task %s is unavailable for enqueue", id)
@@ -1380,13 +1415,25 @@ func (m *Manager) StampTaskFirstRun(id string) (int64, error) {
 // (resolves the completed↔timeout race — first terminal writer wins). Reflects the
 // won status on the live handle. won=false means another terminal already stuck.
 func (m *Manager) SetTaskStatusGuarded(id, status string) (won bool, err error) {
+	return m.setTaskStatusGuarded(id, status, func(n int64) (bool, error) {
+		return m.pg.SetTerminalStatusGuarded(n, status)
+	})
+}
+
+func (m *Manager) CompleteActiveTask(ctx context.Context, id string) (bool, error) {
+	return m.setTaskStatusGuarded(id, "done", func(n int64) (bool, error) {
+		return m.pg.CompleteActiveTask(ctx, n)
+	})
+}
+
+func (m *Manager) setTaskStatusGuarded(id, status string, commit func(int64) (bool, error)) (won bool, err error) {
 	m.taskStateMu.Lock()
 	defer m.taskStateMu.Unlock()
 	n, err := strconv.ParseInt(id, 10, 64)
 	if err != nil {
 		return false, err
 	}
-	won, err = m.pg.SetTerminalStatusGuarded(n, status)
+	won, err = commit(n)
 	if err != nil || !won {
 		return won, err
 	}

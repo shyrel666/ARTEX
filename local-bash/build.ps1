@@ -21,7 +21,14 @@ function Replace-Once([string]$Source, [string]$Before, [string]$After) {
 
 Push-Location $projectRoot
 $previousBash = $env:ARTEX_BASH
+$previousGoToolchain = $env:GOTOOLCHAIN
 try {
+    $goMod = Get-Content -Raw -LiteralPath 'go.mod'
+    if ($goMod -notmatch '(?m)^go\s+(\S+)') { throw 'Could not read the Go version from go.mod.' }
+    $env:GOTOOLCHAIN = "go$($Matches[1])"
+    $goRoot = & go env GOROOT
+    if ($LASTEXITCODE -ne 0) { throw "Could not select $env:GOTOOLCHAIN." }
+
     $moduleDir = & go list -m -f '{{.Dir}}' github.com/Autumn-27/norma
     if ($LASTEXITCODE -ne 0) { throw 'Could not locate the Norma module.' }
     $moduleDir = ([string]$moduleDir).Trim()
@@ -70,7 +77,7 @@ func artexLocalShellNotice() string {
 
     [IO.File]::WriteAllText($taskPath, $taskSource, $utf8)
     [IO.File]::WriteAllText($bashToolPath, $bashSource, $utf8)
-    & gofmt -w $taskPath $bashToolPath
+    & (Join-Path $goRoot 'bin\gofmt.exe') -w $taskPath $bashToolPath
     if ($LASTEXITCODE -ne 0) { throw 'Could not format the local patch.' }
 
     $modFile = Join-Path $artifactDir 'artex.mod'
@@ -89,7 +96,7 @@ func artexLocalShellNotice() string {
     }
     Write-Host 'Building artex-bash.exe with the existing embedded frontend...'
     $stagedExe = Join-Path $artifactDir 'artex-bash.build.exe'
-    & go build -modfile $modFile -tags embedui -ldflags '-s -w -X main.version=dev-bash' -o $stagedExe ./cmd/artex
+    & go build -modfile $modFile -tags embedui -ldflags '-s -w -X main.version=dev-bash -X github.com/Autumn-27/artex/server.localCommandShell=bash' -o $stagedExe ./cmd/artex
     if ($LASTEXITCODE -ne 0) { throw 'Build failed; the installed program was not changed.' }
     $installedExe = Join-Path $projectRoot 'artex-bash.exe'
     if (Test-Path -LiteralPath $installedExe) {
@@ -101,5 +108,6 @@ func artexLocalShellNotice() string {
     Write-Host "Default Bash: $BashPath"
 } finally {
     $env:ARTEX_BASH = $previousBash
+    $env:GOTOOLCHAIN = $previousGoToolchain
     Pop-Location
 }

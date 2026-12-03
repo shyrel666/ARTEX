@@ -114,6 +114,17 @@ cp config.example.json config.json   # 填好 database 连接
 
 ### 方式四：从源码编译单二进制
 
+Windows 上安装 [Go 1.27.4](https://go.dev/dl/#go1.27.4) 和 Node.js 22，克隆仓库后在项目根目录打开 Git Bash。配置好 PostgreSQL 连接后，构建并启动：
+
+```bash
+ARTEX_OUTPUT=artex.exe ./build.sh
+./start.bat
+```
+
+构建会固定使用 Go 1.27.4，即使 PATH 中的 Go 版本更新。已有的 `artex.exe` 需要重新编译，启动时会在控制台显示二进制的 Go 版本。先结束正在运行的 ARTEX，再覆盖其可执行文件。
+
+Linux 或 macOS：
+
 ```bash
 # 1) 前端静态导出
 cd web && npm ci && npm run build:static && cd ..
@@ -271,13 +282,15 @@ server {
 
 ### 本地运行与测试
 
+`dev.sh` 固定使用 Go 1.27.4。Windows 在 Git Bash 中运行，首次使用前执行 `(cd web && npm ci)`。
+
 ```bash
 ./dev.sh    # 后端(:8787) + 流量代理(:8788) + 前端 next dev(:5173) → http://localhost:5173
 ```
 
-- 后端：`go run ./cmd/artex`（不带 `-tags embedui` 则不内嵌前端）
+- 后端：`GOTOOLCHAIN=go1.27.4 go run ./cmd/artex`（不带 `-tags embedui` 则不内嵌前端）
 - 前端：`cd web && npm run dev`（`/api` 反代到后端，带热更新）
-- 测试：`go test ./...`
+- 测试：`GOTOOLCHAIN=go1.27.4 go test ./...`
 - Mock 预览（无后端）：`cd web && NEXT_PUBLIC_MOCK=1 npm run dev`
 
 ---

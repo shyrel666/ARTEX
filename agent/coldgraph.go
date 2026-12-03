@@ -92,9 +92,13 @@ func isLiveIntent(n cgNode) bool {
 	return false
 }
 
-// foldableKind reports whether a node kind is eligible for folding at all (§2:
-// only fact and settled intent; finding/goal/hint/begin/digest never fold).
-func foldableKind(k string) bool { return k == db.KindIntent || k == db.KindFact }
+// compactionAnchor excludes the task root and deleted intents from the grouping
+// and from the context sent to the summarizer.
+func compactionAnchor(n cgNode) bool {
+	return n.Kind != db.KindDigest && n.Kind != db.KindBegin &&
+		!(n.Kind == db.KindFact && n.State == db.StateOrigin) &&
+		!(n.Kind == db.KindIntent && n.State == db.StateIntentDeleted)
+}
 
 // hotSet computes the hot nodes (§2 rule 1+2): a node is hot iff it can reach a
 // live intent by going downstream (it is an ancestor of a live intent), OR it is
@@ -136,7 +140,7 @@ func (g *coldGraph) hotSet() map[int64]bool {
 func (g *coldGraph) structuralCold(hot map[int64]bool) map[int64]bool {
 	cold := map[int64]bool{}
 	for id, n := range g.nodes {
-		if foldableKind(n.Kind) && !hot[id] {
+		if (n.Kind == db.KindIntent || n.Kind == db.KindFact) && compactionAnchor(n) && !hot[id] {
 			cold[id] = true
 		}
 	}
@@ -226,7 +230,7 @@ func (g *coldGraph) group(set map[int64]bool, p coldParams) []block {
 		}
 		s := ids[0]
 		for _, par := range g.parents[s] {
-			if g.nodes[par].Kind == db.KindDigest { // anchor must be a real node, not a digest
+			if !compactionAnchor(g.nodes[par]) {
 				continue
 			}
 			byParent[par] = append(byParent[par], s)
@@ -259,7 +263,7 @@ func (g *coldGraph) group(set map[int64]bool, p coldParams) []block {
 					continue
 				}
 				pn, ok := g.nodes[par]
-				if !ok || pn.Kind == db.KindDigest {
+				if !ok || !compactionAnchor(pn) {
 					continue
 				}
 				anchorSet[par] = true

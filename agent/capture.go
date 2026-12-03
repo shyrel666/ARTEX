@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -12,7 +13,91 @@ import (
 	"github.com/Autumn-27/norma/agentcore"
 	"github.com/Autumn-27/norma/harness"
 	"github.com/Autumn-27/norma/llm"
+	actool "github.com/Autumn-27/norma/tool"
 )
+
+// inflightHookTracker bridges Norma's detached tool goroutines into the session's
+// caller lifetime. On cancellation Norma synthesizes an interrupted tool_result and
+// returns from Session.Prompt while execOne (PreToolUse -> Call -> PostToolUse) may
+// still be running in its own goroutine. Tracking admission in PreToolUse through
+// PostToolUse ensures CloseAndWait blocks until every started approval hook and
+// tool call finishes its final database write, while rejecting any late-scheduled
+// goroutine before it touches Guard, Interceptor, or tool implementations.
+type inflightHookTracker struct {
+	inner  harness.HookRunner
+	mu     sync.Mutex
+	closed bool
+	wg     sync.WaitGroup
+}
+
+func newTrackedSession(opts agentcore.Options) (*agentcore.Session, *inflightHookTracker) {
+	if len(opts.Tools) > 0 {
+		wrapped := make([]actool.CoreTool, len(opts.Tools))
+		for i, t := range opts.Tools {
+			if _, ok := t.(*guardedTool); ok {
+				wrapped[i] = t
+			} else {
+				wrapped[i] = guardPanic(t)
+			}
+		}
+		opts.Tools = wrapped
+	}
+	tracker := &inflightHookTracker{inner: opts.Hooks}
+	opts.Hooks = tracker
+	return agentcore.NewSession(opts), tracker
+}
+
+func (h *inflightHookTracker) PreToolUse(ctx context.Context, name string, input []byte) (block bool, message string, updated []byte) {
+	h.mu.Lock()
+	if h.closed {
+		h.mu.Unlock()
+		return true, "工作已取消，平台安全管控阻止执行", nil
+	}
+	h.wg.Add(1)
+	h.mu.Unlock()
+
+	keepForTool := false
+	defer func() {
+		if !keepForTool {
+			h.wg.Done()
+		}
+	}()
+	if h.inner != nil {
+		block, message, updated = h.inner.PreToolUse(ctx, name, input)
+		if block {
+			return true, message, updated
+		}
+	}
+	if ctx.Err() != nil {
+		return true, "工作已取消，平台安全管控阻止执行", nil
+	}
+	keepForTool = true
+	return false, message, updated
+}
+
+func (h *inflightHookTracker) PostToolUse(ctx context.Context, name string, input, result []byte, isErr bool) {
+	defer h.wg.Done()
+	if h.inner != nil {
+		h.inner.PostToolUse(ctx, name, input, result, isErr)
+	}
+}
+
+func (h *inflightHookTracker) Stop(ctx context.Context, messages []llm.Message) (bool, []string, string) {
+	if h.inner != nil {
+		return h.inner.Stop(ctx, messages)
+	}
+	return false, nil, ""
+}
+
+func (h *inflightHookTracker) CloseAndWait() {
+	if h == nil {
+		return
+	}
+	h.mu.Lock()
+	h.closed = true
+	h.mu.Unlock()
+	h.wg.Wait()
+}
 
 // captureRun drives one agent turn-to-completion over Session.Prompt and emits a
 // coalesced ActivityRecord per execution step (tool_use / tool_result / text /
@@ -26,17 +111,32 @@ import (
 // contiguous run is coalesced into a single record so the trace shows whole
 // messages, not dozens of fragments.
 func captureRun(ctx context.Context, opts agentcore.Options, input string, emit func(db.Activity)) (string, harness.TerminalReason, error) {
-	s := agentcore.NewSession(opts)
+	ctx = intercept.WithToolSchemas(ctx, opts.Tools)
+	s, tracker := newTrackedSession(opts)
 	defer s.Close() // release the session's background-task manager (temp dir + processes)
-	return captureRunSession(ctx, s, input, emit)
+	defer tracker.CloseAndWait()
+	return captureRunTrackedSession(ctx, s, tracker, input, emit)
 }
 
 // captureRunSession is captureRun over an existing session, so a caller can run
 // multiple prompts on the SAME conversation (e.g. a settlement round that reuses
 // the worker's accumulated context after the main run hit max_turns).
 func captureRunSession(ctx context.Context, s *agentcore.Session, input string, emit func(db.Activity)) (string, harness.TerminalReason, error) {
+	return captureRunTrackedSession(ctx, s, nil, input, emit)
+}
+
+func captureRunTrackedSession(ctx context.Context, s *agentcore.Session, tracker *inflightHookTracker, input string, emit func(db.Activity)) (string, harness.TerminalReason, error) {
 	ctx, auditTrace := intercept.WithTrace(ctx, input, approvalHistory(s.Messages()))
 	defer auditTrace.Finish()
+	promptCtx, cancelPrompt := context.WithCancelCause(ctx)
+	defer func() {
+		cause := context.Cause(ctx)
+		if cause == nil {
+			cause = AbortWorkFinished
+		}
+		cancelPrompt(cause)
+		tracker.CloseAndWait()
+	}()
 	var reason harness.TerminalReason
 	rec := func(r db.Activity) {
 		if r.Kind == "text" || r.Kind == "tool_result" {
@@ -77,7 +177,7 @@ func captureRunSession(ctx context.Context, s *agentcore.Session, input string, 
 
 	var finalText string
 	var rerr error
-	for ev, err := range s.Prompt(ctx, input) {
+	for ev, err := range s.Prompt(promptCtx, input) {
 		if err != nil {
 			flush()
 			if ctx.Err() != nil { // engine/user cancellation, not a provider failure

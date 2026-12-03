@@ -1,11 +1,13 @@
 package db
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"net/url"
 	"sort"
 	"strings"
@@ -88,11 +90,30 @@ type AssetStore struct {
 	db      *DB
 	company *CompanyStore
 	tx      *sql.Tx
+	ctx     context.Context
 }
 
 // Assets returns the asset store.
 func (d *DB) Assets() *AssetStore {
 	return &AssetStore{db: d, company: d.Companies()}
+}
+
+// WithContext returns a shallow copy of s whose transactions and scope-lock
+// acquisitions honor ctx cancellation.
+func (s *AssetStore) WithContext(ctx context.Context) *AssetStore {
+	if s == nil || ctx == nil {
+		return s
+	}
+	cp := *s
+	cp.ctx = ctx
+	return &cp
+}
+
+func (s *AssetStore) opCtx() context.Context {
+	if s != nil && s.ctx != nil {
+		return s.ctx
+	}
+	return context.Background()
 }
 
 // Companies returns the company store associated with this asset store.
@@ -105,15 +126,16 @@ func (s *AssetStore) withCompanyScopeMutation(fn func(*AssetStore) (int64, error
 	if s.tx != nil {
 		return fn(s)
 	}
-	tx, err := s.db.Begin()
+	ctx := s.opCtx()
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, err
 	}
 	defer tx.Rollback() //nolint:errcheck
-	if err := lockCompanyScopeMutation(tx); err != nil {
+	if err := lockCompanyScopeMutationContext(ctx, tx); err != nil {
 		return 0, err
 	}
-	scoped := &AssetStore{db: s.db, company: s.company, tx: tx}
+	scoped := &AssetStore{db: s.db, company: s.company, tx: tx, ctx: ctx}
 	id, err := fn(scoped)
 	if err != nil {
 		return 0, err
@@ -125,10 +147,11 @@ func (s *AssetStore) withCompanyScopeMutation(fn func(*AssetStore) (int64, error
 }
 
 func (s *AssetStore) resolveCompanyWithICP(rootDomain, ipStr, icp string) (*int64, error) {
+	ctx := s.opCtx()
 	if s.tx != nil {
-		return resolveCompanyWithICP(s.tx, rootDomain, ipStr, icp)
+		return resolveCompanyWithICPContext(ctx, s.tx, rootDomain, ipStr, icp)
 	}
-	return s.company.ResolveCompanyWithICP(rootDomain, ipStr, icp)
+	return resolveCompanyWithICPContext(ctx, s.company.db, rootDomain, ipStr, icp)
 }
 
 // =====================================================================
@@ -160,14 +183,33 @@ func calcCSegment(ipStr string) string {
 	return ipnet.String()
 }
 
-// normalizeURL lowercases scheme and host, strips trailing slash from bare roots.
+func lowercaseHostnamePreservingZone(host string) string {
+	if addr, zone, hasZone := strings.Cut(host, "%"); hasZone {
+		return strings.ToLower(addr) + "%" + zone
+	}
+	return strings.ToLower(host)
+}
+
+// normalizeURL lowercases scheme and host (preserving IPv6 zone ID case),
+// strips trailing slash from bare roots.
 func normalizeURL(raw string) string {
 	u, err := url.Parse(raw)
 	if err != nil {
 		return raw
 	}
 	u.Scheme = strings.ToLower(u.Scheme)
-	u.Host = strings.ToLower(u.Host)
+	if rawHost := u.Hostname(); strings.Contains(rawHost, "%") {
+		host := lowercaseHostnamePreservingZone(rawHost)
+		if port := u.Port(); port != "" {
+			u.Host = net.JoinHostPort(host, port)
+		} else if strings.Contains(host, ":") {
+			u.Host = "[" + host + "]"
+		} else {
+			u.Host = host
+		}
+	} else {
+		u.Host = strings.ToLower(u.Host)
+	}
 	s := u.String()
 	if strings.HasSuffix(s, "/") && u.Path == "/" && u.RawQuery == "" {
 		s = strings.TrimSuffix(s, "/")
@@ -181,7 +223,7 @@ func parseURL(raw string) (domain string, port int, serviceName string) {
 	if err != nil {
 		return "", 0, ""
 	}
-	domain = strings.ToLower(u.Hostname())
+	domain = lowercaseHostnamePreservingZone(u.Hostname())
 	port = defaultPort(strings.ToLower(u.Scheme), u.Port())
 	switch strings.ToLower(u.Scheme) {
 	case "https":
@@ -280,7 +322,7 @@ func (s *AssetStore) UpsertRootDomain(req UpsertRootDomainReq) (int64, error) {
 	}
 
 	var id int64
-	err = s.tx.QueryRow(`
+	err = s.tx.QueryRowContext(s.opCtx(), `
 INSERT INTO assets(type, domain, root_domain, icp, company_id, company_source, task_ids)
 VALUES ('root_domain', $1, $1, $2, $3, 'scope', $4::bigint[])
 ON CONFLICT (domain) WHERE type = 'root_domain' DO UPDATE SET
@@ -372,7 +414,7 @@ func (s *AssetStore) UpsertIP(req UpsertIPReq) (int64, error) {
 	}
 
 	var id int64
-	err = s.tx.QueryRow(`
+	err = s.tx.QueryRowContext(s.opCtx(), `
 INSERT INTO assets(type, ip, c_segment, bound_domains, open_ports, company_id, company_source, task_ids)
 VALUES ('ip', $1, $2::cidr, $3::text[], $4::jsonb[], $5, 'scope', $6::bigint[])
 ON CONFLICT (ip) WHERE type = 'ip' DO UPDATE SET
@@ -525,7 +567,7 @@ func (s *AssetStore) UpsertSubdomain(req UpsertSubdomainReq) (id int64, err erro
 	recordType := req.RecordType
 	recordValueArr := marshalStringArray(req.RecordValue)
 
-	err = s.tx.QueryRow(`
+	err = s.tx.QueryRowContext(s.opCtx(), `
 INSERT INTO assets(type, domain, root_domain, record_type, record_value, ip, c_segment, icp, company_id, company_source, task_ids)
 VALUES ('subdomain', $1, $2, $3, $4::text[], $5, $6::cidr, $7, $8, 'scope', $9::bigint[])
 ON CONFLICT (domain, COALESCE(record_type,'')) WHERE type = 'subdomain' DO UPDATE SET
@@ -613,7 +655,7 @@ func (s *AssetStore) UpsertApp(req UpsertAppReq) (int64, error) {
 	var err error
 
 	if req.BundleID != "" {
-		err = s.tx.QueryRow(`
+		err = s.tx.QueryRowContext(s.opCtx(), `
 INSERT INTO assets(type, bundle_id, app_name, category, app_description, app_icp, company_id, company_source, task_ids)
 VALUES ('app', $1, $2, $3, $4, $5, $6, $7, $8::bigint[])
 ON CONFLICT (bundle_id) WHERE type = 'app' AND bundle_id IS NOT NULL DO UPDATE SET
@@ -636,7 +678,7 @@ ON CONFLICT (bundle_id) WHERE type = 'app' AND bundle_id IS NOT NULL DO UPDATE S
     last_seen       = now()
 RETURNING id`, bundleVal, req.Name, catVal, descVal, icpVal, companyIDVal, companySource, taskIDs).Scan(&id)
 	} else {
-		err = s.tx.QueryRow(`
+		err = s.tx.QueryRowContext(s.opCtx(), `
 INSERT INTO assets(type, bundle_id, app_name, category, app_description, app_icp, company_id, company_source, task_ids)
 VALUES ('app', NULL, $1, $2, $3, $4, $5, $6, $7::bigint[])
 ON CONFLICT (app_name) WHERE type = 'app' AND bundle_id IS NULL DO UPDATE SET
@@ -681,8 +723,9 @@ type UpsertHTTPServiceReq struct {
 // UpsertHTTPService inserts or merges an HTTP service asset. Domain, port,
 // service_name, and root_domain are auto-extracted from URL.
 func (s *AssetStore) UpsertHTTPService(req UpsertHTTPServiceReq) (int64, error) {
-	if req.URL == "" {
-		return 0, fmt.Errorf("url is required")
+	normURL, _, err := NormalizeAssetWriteURL(req.URL)
+	if err != nil {
+		return 0, err
 	}
 	if err := ValidateAssetIP(req.IP); err != nil {
 		return 0, err
@@ -692,7 +735,6 @@ func (s *AssetStore) UpsertHTTPService(req UpsertHTTPServiceReq) (int64, error) 
 			return scoped.UpsertHTTPService(req)
 		})
 	}
-	normURL := normalizeURL(req.URL)
 	domain, port, serviceName := parseURL(normURL)
 	rootDomain, _ := RootDomain(domain)
 	if rootDomain == "" {
@@ -736,7 +778,7 @@ func (s *AssetStore) UpsertHTTPService(req UpsertHTTPServiceReq) (int64, error) 
 	}
 
 	var id int64
-	err = s.tx.QueryRow(`
+	err = s.tx.QueryRowContext(s.opCtx(), `
 INSERT INTO assets(
     type, url, service_type, service_name, domain, ip, port, root_domain,
     c_segment, favicon_mmh3, technologies, status_code, content_length, page_title,
@@ -881,7 +923,7 @@ func (s *AssetStore) UpsertOtherService(req UpsertOtherServiceReq) (int64, error
 	}
 
 	var id int64
-	err = s.tx.QueryRow(`
+	err = s.tx.QueryRowContext(s.opCtx(), `
 INSERT INTO assets(
     type, service_type, service_name, domain, ip, port, root_domain,
     c_segment, auth, company_id, company_source, task_ids
@@ -940,6 +982,9 @@ func (s *AssetStore) linkHostAssets(domain, rootDomain string, taskID int64) {
 	if rootDomain != "" {
 		_, _ = s.UpsertRootDomain(UpsertRootDomainReq{Domain: rootDomain, TaskID: taskID})
 	}
+	if _, err := netip.ParseAddr(strings.TrimSpace(domain)); err == nil {
+		return
+	}
 	if domain != "" && domain != rootDomain && net.ParseIP(domain) == nil {
 		_, _ = s.UpsertSubdomain(UpsertSubdomainReq{Domain: domain, TaskID: taskID})
 	}
@@ -961,8 +1006,9 @@ type UpsertEndpointReq struct {
 // UpsertEndpoint inserts or merges an endpoint asset. Domain, port, root_domain
 // are auto-extracted from the URL.
 func (s *AssetStore) UpsertEndpoint(req UpsertEndpointReq) (int64, error) {
-	if req.URL == "" {
-		return 0, fmt.Errorf("url is required")
+	normURL, _, err := NormalizeAssetWriteURL(req.URL)
+	if err != nil {
+		return 0, err
 	}
 	if req.Method == "" {
 		return 0, fmt.Errorf("method is required")
@@ -976,7 +1022,6 @@ func (s *AssetStore) UpsertEndpoint(req UpsertEndpointReq) (int64, error) {
 		})
 	}
 	method := strings.ToUpper(req.Method)
-	normURL := normalizeURL(req.URL)
 	domain, port, _ := parseURL(normURL)
 	rootDomain, _ := RootDomain(domain)
 	if rootDomain == "" {
@@ -1016,7 +1061,7 @@ func (s *AssetStore) UpsertEndpoint(req UpsertEndpointReq) (int64, error) {
 	}
 
 	var id int64
-	err = s.tx.QueryRow(`
+	err = s.tx.QueryRowContext(s.opCtx(), `
 INSERT INTO assets(
     type, url, method, domain, ip, port, root_domain,
     params, company_id, company_source, task_ids, c_segment

@@ -20,6 +20,7 @@ import (
 const (
 	settleDrainGrace     = 90 * time.Second // 等在跑 worker 优雅收尾的上限;超过则硬 cancel
 	deadlinePollInterval = 2 * time.Second  // deadline 未盖章/LLM 未就绪时的轮询间隔
+	finalPlannerWait     = 15 * time.Second // 上限仅用于等待可用的终局 Planner
 	deadlineMaxSleep     = 30 * time.Second // 单次最长睡眠(便于周期复查终态)
 )
 
@@ -50,14 +51,35 @@ func (e *Engine) inflightCounter(taskID string) *int64 {
 func (e *Engine) beginTaskOperation(taskID string) bool {
 	e.deleteMu.RLock()
 	defer e.deleteMu.RUnlock()
-	if e.IsDeleting(taskID) {
+	if e.closing.Load() || e.IsDeleting(taskID) {
 		return false
 	}
+	e.operationWG.Add(1)
 	atomic.AddInt64(e.inflightCounter(taskID), 1)
 	return true
 }
 
-func (e *Engine) decInflight(taskID string) { atomic.AddInt64(e.inflightCounter(taskID), -1) }
+// Hold the delete barrier while checking the registered handle. An archived task
+// can later be restored with the same ID and a different in-memory handle.
+func (e *Engine) beginLiveTaskOperation(t *Task) bool {
+	e.deleteMu.RLock()
+	defer e.deleteMu.RUnlock()
+	if e.closing.Load() {
+		return false
+	}
+	current, ok := e.m.Task(t.ID)
+	if !ok || current != t || e.IsDeleting(t.ID) {
+		return false
+	}
+	e.operationWG.Add(1)
+	atomic.AddInt64(e.inflightCounter(t.ID), 1)
+	return true
+}
+
+func (e *Engine) decInflight(taskID string) {
+	atomic.AddInt64(e.inflightCounter(taskID), -1)
+	e.operationWG.Done()
+}
 func (e *Engine) inflightCount(taskID string) int64 {
 	return atomic.LoadInt64(e.inflightCounter(taskID))
 }
@@ -133,7 +155,7 @@ func (e *Engine) startDeadlineCoordinator(ctx context.Context, t *Task) {
 		return
 	}
 	e.deleteMu.RLock()
-	if e.IsDeleting(t.ID) {
+	if e.closing.Load() || ctx.Err() != nil || e.IsDeleting(t.ID) {
 		e.deleteMu.RUnlock()
 		return
 	}
@@ -203,52 +225,68 @@ func (e *Engine) settleTask(ctx context.Context, t *Task) {
 	}
 
 	// ⑤ 终局一轮 planner(任务超时词,最后目标判定,不产新意图)。
-	met := e.runFinalPlannerRound(ctx, t)
-	if !e.beginTaskOperation(t.ID) {
-		return
+	// The canceled run may be waiting on a provider or tool that has not returned.
+	// Its planner transcript is still in use until the operation actually drains.
+	met := false
+	if e.inflightCount(t.ID) == 0 && ctx.Err() == nil &&
+		!isTerminalStatus(e.m.TaskStatus(t.ID)) {
+		met = e.runFinalPlannerRound(ctx, t)
 	}
-	defer e.decInflight(t.ID)
-
 	// ⑥ 定终态(带守卫):met → done(completed);否则 timeout。若常规路径已先落 done,
 	// 守卫(SetTaskStatusGuarded)会拒绝覆盖,保留 completed 语义。
 	status := "timeout"
 	if met {
 		status = "done"
 	}
-	won, err := e.m.SetTaskStatusGuarded(t.ID, status)
-	switch {
-	case err != nil:
+	for ctx.Err() == nil {
+		if !e.beginTaskOperation(t.ID) {
+			// A rolled-back delete keeps this coordinator responsible for the
+			// terminal write. A committed delete cancels its runtime context.
+			if sleepCtx(ctx, deadlinePollInterval) {
+				return
+			}
+			continue
+		}
+		won, err := e.m.SetTaskStatusGuarded(t.ID, status)
+		e.decInflight(t.ID)
+		if err == nil {
+			if won {
+				log.Printf("[deadline] task %s 收尾完成,终态=%s", t.ID, status)
+			} else {
+				log.Printf("[deadline] task %s 收尾时已是终态,保留原状态", t.ID)
+			}
+			return
+		}
 		log.Printf("[deadline] task %s 落终态失败: %v", t.ID, err)
-	case won:
-		log.Printf("[deadline] task %s 收尾完成,终态=%s", t.ID, status)
-	default:
-		log.Printf("[deadline] task %s 收尾时已是终态,保留原状态", t.ID)
+		if sleepCtx(ctx, deadlinePollInterval) {
+			return
+		}
 	}
 }
 
 // runFinalPlannerRound drives exactly ONE terminal planner round with the
-// task-timeout planner words (final goal judgment; no new intents). Waits for the
-// LLM to be ready (bounded by ctx) so a completable task isn't mis-judged timeout.
+// task-timeout planner words (final goal judgment; no new intents).
 func (e *Engine) runFinalPlannerRound(ctx context.Context, t *Task) (met bool) {
-	if e.IsDeleting(t.ID) {
+	if ctx.Err() != nil || e.IsDeleting(t.ID) {
 		return false
 	}
 	planner, _ := e.snapshotFor(t)
-	for planner == nil {
-		if sleepCtx(ctx, deadlinePollInterval) {
+	if planner == nil {
+		waitCtx, cancel := context.WithTimeout(ctx, finalPlannerWait)
+		defer cancel()
+		for planner == nil && t.llmStateSnapshot().FailoverState != "chain_exhausted" {
+			if sleepCtx(waitCtx, deadlinePollInterval) || isTerminalStatus(e.m.TaskStatus(t.ID)) || e.IsDeleting(t.ID) {
+				return false
+			}
+			planner, _ = e.snapshotFor(t)
+		}
+		if planner == nil {
 			return false
 		}
-		if isTerminalStatus(e.m.TaskStatus(t.ID)) {
-			return false
-		}
-		if e.IsDeleting(t.ID) {
-			return false
-		}
-		planner, _ = e.snapshotFor(t)
 	}
 	// 独立 ctx(不挂 execCancel,避免 pause/硬 cancel 打断这最后一轮),带 Final 注入任务超时词。
 	fctx := e.clockCtx(ctx, t, true)
-	if !e.beginTaskOperation(t.ID) {
+	if fctx.Err() != nil || !e.beginTaskOperation(t.ID) {
 		return false
 	}
 	defer e.decInflight(t.ID)
@@ -257,7 +295,7 @@ func (e *Engine) runFinalPlannerRound(ctx context.Context, t *Task) (met bool) {
 		Summary: fmt.Sprintf("任务超时收尾·终局判定(第 %d 轮)", e.nextPlannerRound(t.ID))})
 	tTaskID, _ := strconv.ParseInt(t.ID, 10, 64)
 	e.BeginLLMCall(t.ID)
-	met, reason, err := planner.Plan(fctx, tTaskID, e.m.assets, t.Store, t.Goal, t.drainTriggers(), emit)
+	met, reason, err := planner.Plan(fctx, tTaskID, e.m.assets, t.Store, t.Goal, t.drainTriggers(), t.Guard.Hooks(), emit)
 	e.EndLLMCall(t.ID)
 	if err != nil {
 		log.Printf("[deadline] task %s 终局规划出错: %v", t.ID, err)

@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -42,6 +43,16 @@ type Server struct {
 	m      *Manager
 	engine *Engine
 	ctx    context.Context
+	cancel context.CancelCauseFunc
+
+	workMu           sync.Mutex
+	closing          bool
+	workWG           sync.WaitGroup
+	closeOnce        sync.Once
+	detachLog        func()
+	agentHooks       *agent.Hooks
+	detachAgentHooks func()
+	detachReviewer   func()
 
 	skillDir string // root directory for skill subdirectories
 	jwtKey   []byte // HS256 signing key loaded from / generated into dataDir/jwt.key
@@ -141,17 +152,33 @@ type triggeredRun struct {
 }
 
 func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDir string) *Server {
+	return newServer(ctx, m, skillDir, dataDir, keyDir, true)
+}
+
+func newServer(ctx context.Context, m *Manager, skillDir, dataDir, keyDir string, startBackground bool) *Server {
+	m.serversMu.Lock()
+	defer m.serversMu.Unlock()
+	if m.closing {
+		panic("cannot start a server on a closed manager")
+	}
 	key, err := loadOrCreateJWTKey(keyDir, dataDir)
 	if err != nil {
 		log.Fatalf("[auth] JWT key: %v", err)
 	}
-	s := &Server{m: m, engine: NewEngine(m), ctx: ctx, skillDir: skillDir, jwtKey: key, chatBusy: map[string]bool{},
+	ctx, cancel := context.WithCancelCause(ctx)
+	s := &Server{m: m, engine: NewEngine(m), ctx: ctx, cancel: cancel, skillDir: skillDir, jwtKey: key, chatBusy: map[string]bool{},
 		chatCancel: map[string]context.CancelCauseFunc{}, triggerQ: map[string][]triggeredRun{},
 		triggerActive: map[string]int{}, triggerCfg: map[string]triggerBehavior{},
 		profChatAgents: map[int64]*agent.ChatAgent{},
-		provByProfile:  map[int64]*provEntry{}, llmHealth: newLLMHealthRegistry(m.pg),
-		taskAgents: map[string]*taskAgentBundle{}, archiveWake: make(chan struct{}, 1)}
-	s.initSideQuestions()
+		provByProfile:  map[int64]*provEntry{},
+		taskAgents:     map[string]*taskAgentBundle{}, archiveWake: make(chan struct{}, 1)}
+	// Complete the server context before starting background workers.
+	if m.pg != nil {
+		s.agentHooks = s.buildAgentHooks()
+		s.ctx = agent.WithHooks(s.ctx, s.agentHooks)
+	}
+	s.initSideQuestionState(startBackground)
+	s.llmHealth = newLLMHealthRegistry(s.ctx, m.pg, s.startBackground)
 	// 熔断阈值/冷却是失败路径上的热参数，启动时把全局重试策略推给 Registry 一次；
 	// 之后每次保存策略再推一次（saveLLMRetryPolicy）。
 	s.applyRetryPolicy()
@@ -175,66 +202,25 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	// Wire DB-stored prompt templates into the agents (新版方案 §3.3 / §5a). With no
 	// override row, agents keep their built-in defaults — behavior is unchanged.
 	if m.pg != nil {
-		agent.PromptOverride = func(key string) (string, bool) {
-			a, err := m.pg.GetAgentByKey(key)
-			if err != nil || a == nil {
-				return "", false
-			}
-			t, err := m.pg.CurrentPrompt(a.ID)
-			if err != nil || t == "" {
-				return "", false
-			}
-			return t, true
-		}
-		// Wire DB-stored wrap-up (settlement) prompts. Empty column → built-in default.
-		agent.WrapupOverride = func(key string) (string, bool) {
-			a, err := m.pg.GetAgentByKey(key)
-			if err != nil || a == nil || a.WrapupPrompt == "" {
-				return "", false
-			}
-			return a.WrapupPrompt, true
-		}
-		// Wire DB-stored wrap-up turn budgets. 0 / missing → built-in per-agent default.
-		agent.WrapupMaxTurnsOverride = func(key string) (int, bool) {
-			a, err := m.pg.GetAgentByKey(key)
-			if err != nil || a == nil || a.WrapupMaxTurns <= 0 {
-				return 0, false
-			}
-			return a.WrapupMaxTurns, true
-		}
-		// Wire DB-stored TASK-TIMEOUT wrap-up prompt/turns (worker/planner). Empty/0 → default.
-		agent.WrapupTaskTimeoutOverride = func(key string) (string, bool) {
-			a, err := m.pg.GetAgentByKey(key)
-			if err != nil || a == nil || a.TaskTimeoutWrapupPrompt == "" {
-				return "", false
-			}
-			return a.TaskTimeoutWrapupPrompt, true
-		}
-		agent.WrapupTaskTimeoutTurnsOverride = func(key string) (int, bool) {
-			a, err := m.pg.GetAgentByKey(key)
-			if err != nil || a == nil || a.TaskTimeoutWrapupMaxTurns <= 0 {
-				return 0, false
-			}
-			return a.TaskTimeoutWrapupMaxTurns, true
-		}
-		wireAgentAugment(m.pg, s.skillDir, s.hostTools) // 可见 skills/MCP + 流量/编排 host 工具装配进 agent 工具集
-		domainReg := buildDomainReg(m.Assets())
-		wireTools(m.pg, domainReg) // 内置工具表：按 agent 过滤 + 覆盖描述/schema + 注入默认值
+		s.detachAgentHooks = agent.BindGlobalHooks(s.agentHooks)
+		seedTools(m.pg)
 		seedPrompts(m.pg)          // 内置 agent 默认提示词正文播种进 agent_prompts(仅空时)
 		s.seedOrchestrationTools() // P2 跨任务编排工具 seed 进 tools 表(可按 agent 绑定)
 		if err := s.seedFindingRetester(); err != nil {
 			log.Printf("[retester] seed: %v", err)
 		}
-		go s.evidenceStore().RunGC(s.ctx)
-		s.seedPythonInterpreter()     // 自定义脚本工具:开机检测 python 解释器入库(仅空时)
-		go newScheduler(s).Run(s.ctx) // P3 触发器调度(定时/finding/目标事件),仅自定义 agent
-		// 漏洞 IM 推送投递引擎。与 Scheduler 并列但独立：推送的实时性要求(3s)
-		// 与触发器的业务节奏不同，且两者失败互不牵连——推送卡住不该影响 agent 触发。
-		go newNotifier(s).Run(s.ctx)
-		// Fill the tool cache for any enabled MCP that has none yet (notably the
-		// seeded browser MCP on first run). Async so it never blocks startup.
-		go s.discoverEmptyMCPsOnStartup()
-		logSink.SetDB(ctx, m.pg) // restore last 100 log rows and enable async persistence
+		s.seedPythonInterpreter()
+		if startBackground {
+			s.startBackground(func() { s.evidenceStore().RunGC(s.ctx) })
+			s.startBackground(func() { newScheduler(s).Run(s.ctx) })
+			// 漏洞 IM 推送投递引擎。与 Scheduler 并列但独立：推送的实时性要求(3s)
+			// 与触发器的业务节奏不同，且两者失败互不牵连——推送卡住不该影响 agent 触发。
+			s.startBackground(func() { newNotifier(s).Run(s.ctx) })
+			// Fill the tool cache for any enabled MCP that has none yet (notably the
+			// seeded browser MCP on first run). Async so it never blocks startup.
+			s.startBackground(s.discoverEmptyMCPsOnStartup)
+			s.detachLog = logSink.SetDB(s.ctx, m.pg)
+		}
 	}
 	// precedence: persisted DB config > env.
 	if cfg, ok := s.loadLLMConfig(); ok {
@@ -252,11 +238,65 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	} else {
 		log.Printf("[engine] no LLM provider configured — engine idle until set via /api/llm or env")
 	}
-	s.restoreTaskRuntimes()
-	go s.reconcileConcurrency()
-	s.startTaskArchiveWorker()
-	s.wireInterceptReviewer() // LLM 兜底审批:未命中拦截规则的命令交给模型判定
+	if startBackground && s.ctx.Err() == nil {
+		s.restoreTaskRuntimes()
+		s.startBackground(s.reconcileConcurrency)
+		s.startTaskArchiveWorker()
+	}
+	s.detachReviewer = s.wireInterceptReviewer() // LLM 兜底审批:未命中拦截规则的命令交给模型判定
+	if m.servers == nil {
+		m.servers = make(map[*Server]struct{})
+	}
+	m.servers[s] = struct{}{}
 	return s
+}
+
+func (s *Server) buildAgentHooks() *agent.Hooks {
+	pg := s.m.pg
+	return &agent.Hooks{
+		PromptOverride: func(key string) (string, bool) {
+			a, err := pg.GetAgentByKey(key)
+			if err != nil || a == nil {
+				return "", false
+			}
+			t, err := pg.CurrentPrompt(a.ID)
+			if err != nil || t == "" {
+				return "", false
+			}
+			return t, true
+		},
+		WrapupOverride: func(key string) (string, bool) {
+			a, err := pg.GetAgentByKey(key)
+			if err != nil || a == nil || a.WrapupPrompt == "" {
+				return "", false
+			}
+			return a.WrapupPrompt, true
+		},
+		WrapupMaxTurnsOverride: func(key string) (int, bool) {
+			a, err := pg.GetAgentByKey(key)
+			if err != nil || a == nil || a.WrapupMaxTurns <= 0 {
+				return 0, false
+			}
+			return a.WrapupMaxTurns, true
+		},
+		WrapupTaskTimeoutOverride: func(key string) (string, bool) {
+			a, err := pg.GetAgentByKey(key)
+			if err != nil || a == nil || a.TaskTimeoutWrapupPrompt == "" {
+				return "", false
+			}
+			return a.TaskTimeoutWrapupPrompt, true
+		},
+		WrapupTaskTimeoutTurnsOverride: func(key string) (int, bool) {
+			a, err := pg.GetAgentByKey(key)
+			if err != nil || a == nil || a.TaskTimeoutWrapupMaxTurns <= 0 {
+				return 0, false
+			}
+			return a.TaskTimeoutWrapupMaxTurns, true
+		},
+		ToolAugment:                  buildToolAugment(pg, s.skillDir, s.hostTools),
+		FindingTrafficBindingEnabled: buildFindingTrafficBindingEnabled(pg),
+		ToolResolve:                  buildToolResolve(pg, s.m.Assets()),
+	}
 }
 
 // Restored deadline and worker loops must inherit the same context as new tasks,
@@ -266,6 +306,9 @@ func (s *Server) restoreTaskRuntimes() {
 	// reload tasks persisted on disk so the task list survives a restart, and
 	// restore persisted paused state (so a task paused before restart stays paused).
 	for _, t := range m.LoadExisting() {
+		if s.ctx.Err() != nil {
+			return
+		}
 		lifecycle := t.lifecycleSnapshot()
 		// clear stale 'running' intents from a prior crash/restart (no live worker
 		// owns them) so they re-claim instead of spinning forever in the UI.
@@ -287,9 +330,16 @@ func (s *Server) restoreTaskRuntimes() {
 	// FIFO. Paused loops remain idle; queued tasks are admitted below as slots allow.
 	for _, t := range m.List() {
 		lifecycle := t.lifecycleSnapshot()
-		if !lifecycle.Queued && !isTerminalStatus(lifecycle.Status) {
-			s.engine.Run(s.ctx, t)
+		if lifecycle.Queued || isTerminalStatus(lifecycle.Status) {
+			continue
 		}
+		if lifecycle.QueueMode == "bootstrap" {
+			if !lifecycle.Paused {
+				s.startTaskBootstrap(t, false)
+			}
+			continue
+		}
+		s.engine.Run(s.ctx, t)
 	}
 }
 
@@ -470,6 +520,7 @@ func (s *Server) applyLLM(cfg agent.Config) error {
 	// chat agent serves MANY custom agents by key → it holds the GLOBAL opts
 	// (backend/key) and gates Enabled per-conversation-agent at Chat time. 对话始终用激活配置。
 	s.chatAgent = agent.NewChatAgent(prov, cfg.Model, s.m.dir, tx, win) // chat page runner
+	s.chatAgent.SetHooks(s.agentHooks)
 	s.chatAgent.SetProxy(s.m.ProxyAddr(), s.m.ProxyCACert())
 	s.chatAgent.SetWebSearch(s.m.WebSearchOpts())
 	s.chatAgent.SetGuard(s.chatGuard())
@@ -611,6 +662,7 @@ func (s *Server) chatAgentForProfile(id int64) *agent.ChatAgent {
 	}
 	tx := transcript.NewStore(filepath.Join(s.m.dir, "transcripts"))
 	ca := agent.NewChatAgent(s.poolForBinding(id, prov, cfg), cfg.Model, s.m.dir, tx, cfg.CompactionWindow())
+	ca.SetHooks(s.agentHooks)
 	ca.SetProxy(s.m.ProxyAddr(), s.m.ProxyCACert())
 	ca.SetWebSearch(s.m.WebSearchOpts())
 	ca.SetGuard(s.chatGuard())
@@ -939,7 +991,7 @@ func (s *Server) Handler() http.Handler {
 	root := http.NewServeMux()
 	root.Handle("/api/", api)
 	root.Handle("/", s.webuiHandler())
-	return root
+	return s.withLifetime(root)
 }
 
 // --- handlers ---
@@ -1102,10 +1154,13 @@ func (s *Server) setActive(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "task not found")
 		return
 	}
-	// resume the engine for the opened task (idempotent — no-op if already running).
-	// 排队中的任务:仅设为活跃可查看,不启动引擎(维持并发上限,由 reconcile 补位)。
-	if t, ok := s.m.Task(req.ID); ok && !t.lifecycleSnapshot().Queued {
-		s.engine.Run(s.ctx, t)
+	// 目标初始化由任务准入负责；切换查看任务时不抢先启动。
+	if t, ok := s.m.Task(req.ID); ok {
+		state := t.lifecycleSnapshot()
+		if !state.Paused && !state.Queued && !isTerminalStatus(state.Status) &&
+			!s.engine.IsDeleting(t.ID) && s.resumeAdmissionMode(t) != "bootstrap" {
+			s.engine.Run(s.ctx, t)
+		}
 	}
 	writeJSON(w, 200, map[string]any{"active": req.ID})
 }
@@ -1583,7 +1638,7 @@ func (s *Server) updateTaskLLMProfiles(w http.ResponseWriter, r *http.Request) {
 	// live slot and postpones an unavailable task's pause/queue transition until
 	// the call returns; a nudge lets an idle running task resume promptly.
 	t.Notify()
-	go s.reconcileConcurrency()
+	s.startBackground(s.reconcileConcurrency)
 	llmState := t.llmStateSnapshot()
 	result := map[string]any{
 		"id": t.ID, "llm_profile_ids": llmState.ProfileIDs,
@@ -2428,19 +2483,45 @@ func inheritedIntentResult(state string) bool {
 	}
 }
 
+const graphEdgeLimit = 5000
+
 // inheritedGraphSnapshot exposes immutable source-task history without leaking
 // work that is still open or running. Edges are filtered with the nodes so the
 // response cannot contain dangling ids that reveal hidden live intent topology.
 func inheritedGraphSnapshot(nodes []*db.Node, edges []db.Edge, sourceTaskID int64) ([]*db.Node, []db.Edge) {
-	visible := make(map[int64]struct{}, len(nodes))
+	visible := make(map[int64]*db.Node, len(nodes))
+	for _, node := range nodes {
+		if node.VisibleToLinkedTask() {
+			visible[node.ID] = node
+		}
+	}
+	// A truncated edge page cannot establish that all covers match the body's
+	// recorded members. Omit its digests and their incident edges.
+	allEdges := len(edges) <= graphEdgeLimit
+	if !allEdges {
+		edges = edges[:graphEdgeLimit]
+	}
+	covers := make(map[int64][]int64)
+	for _, edge := range edges {
+		if edge.Rel == db.RelCovers {
+			covers[edge.From] = append(covers[edge.From], edge.To)
+		}
+	}
+	for id, node := range visible {
+		if node.Kind == db.KindDigest {
+			slices.Sort(covers[id])
+			if !allEdges || !agent.LinkedDigestVisible(node, covers[id], visible) {
+				delete(visible, id)
+			}
+		}
+	}
 	filteredNodes := make([]*db.Node, 0, len(nodes))
 	for _, node := range nodes {
-		if node == nil || (node.Kind == db.KindIntent && !inheritedIntentResult(node.State)) {
+		if node == nil || visible[node.ID] == nil {
 			continue
 		}
 		node.SourceTaskID = sourceTaskID
 		node.Inherited = true
-		visible[node.ID] = struct{}{}
 		filteredNodes = append(filteredNodes, node)
 	}
 	filteredEdges := make([]db.Edge, 0, len(edges))
@@ -2501,7 +2582,7 @@ func (s *Server) explorationGraph(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	edges, err := t.Store.Edges(5000)
+	edges, err := t.Store.Edges(graphEdgeLimit)
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -2512,14 +2593,9 @@ func (s *Server) explorationGraph(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	for _, source := range sources {
-		sourceNodes, nodeErr := source.Store.Nodes(2000)
-		if nodeErr != nil {
-			writeErr(w, 500, nodeErr.Error())
-			return
-		}
-		sourceEdges, edgeErr := source.Store.Edges(5000)
-		if edgeErr != nil {
-			writeErr(w, 500, edgeErr.Error())
+		sourceNodes, sourceEdges, err := t.Store.DirectSourceGraphPage(r.Context(), source.Task.TaskID, 2000, graphEdgeLimit+1)
+		if err != nil {
+			writeErr(w, 500, err.Error())
 			return
 		}
 		sourceNodes, sourceEdges = inheritedGraphSnapshot(sourceNodes, sourceEdges, source.Task.TaskID)
@@ -2946,6 +3022,9 @@ func (s *Server) streamLogs(w http.ResponseWriter, r *http.Request) {
 	}
 	lines, cursor := logSink.recent(since, 1000)
 	for _, l := range lines {
+		if r.Context().Err() != nil || s.ctx.Err() != nil {
+			return
+		}
 		send(l)
 	}
 	if cursor > since {
@@ -2959,6 +3038,8 @@ func (s *Server) streamLogs(w http.ResponseWriter, r *http.Request) {
 	for {
 		select {
 		case <-ctx.Done():
+			return
+		case <-s.ctx.Done():
 			return
 		case l, ok := <-ch:
 			if !ok {
@@ -3004,15 +3085,36 @@ func (s *Server) streamActivity(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// Subscribe BEFORE replaying history so events in between aren't lost; dedup the
+	// overlap by skipping channel events whose id was already replayed.
+	s.engine.deleteMu.RLock()
+	current, exists := s.m.Task(t.ID)
+	if !exists || current != t {
+		s.engine.deleteMu.RUnlock()
+		writeErr(w, 404, "task not found")
+		return
+	}
+	if s.engine.IsDeleting(t.ID) {
+		s.engine.deleteMu.RUnlock()
+		// A delete barrier can roll back if draining or storage fails; returning
+		// 404 would permanently fail the browser's EventSource (HTML SSE spec).
+		// Return a valid SSE retry directive so the client backs off and retries
+		// until deletion either aborts or commits (which then returns 404).
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Header().Set("Cache-Control", "no-cache")
+		w.Header().Set("X-Accel-Buffering", "no")
+		fmt.Fprint(w, "retry: 1000\n\n")
+		flusher.Flush()
+		return
+	}
+	ch, unsub := s.engine.Broadcaster().Subscribe(t.ID)
+	s.engine.deleteMu.RUnlock()
+	defer unsub()
+
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
 	w.Header().Set("X-Accel-Buffering", "no") // disable proxy buffering
-
-	// Subscribe BEFORE replaying history so events in between aren't lost; dedup the
-	// overlap by skipping channel events whose id was already replayed.
-	ch, unsub := s.engine.Broadcaster().Subscribe(t.ID)
-	defer unsub()
 
 	// Emit a standard SSE id: line so the browser echoes it as Last-Event-ID on
 	// auto-reconnect (see cursor precedence above).
@@ -3031,6 +3133,14 @@ func (s *Server) streamActivity(w http.ResponseWriter, r *http.Request) {
 	// the id<=since skip below drops any that this replay already covered.
 	const replayBatch = 500
 	for {
+		if r.Context().Err() != nil || s.ctx.Err() != nil {
+			return
+		}
+		if s.engine.IsDeleting(t.ID) {
+			fmt.Fprint(w, "retry: 1000\n\n")
+			flusher.Flush()
+			return
+		}
 		items, cursor, err := t.Store.ActivityList(intentPtr, since, replayBatch)
 		if err != nil {
 			log.Printf("[activity/stream] task=%s replay since=%d: %v", t.ID, since, err)
@@ -3054,6 +3164,8 @@ func (s *Server) streamActivity(w http.ResponseWriter, r *http.Request) {
 	for {
 		select {
 		case <-ctx.Done():
+			return
+		case <-s.ctx.Done():
 			return
 		case a, ok := <-ch:
 			if !ok {
@@ -3469,7 +3581,7 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		// 立即协调一次:关闭时放行全部排队,调高上限时补位启动,不必等下一个 tick。
-		go s.reconcileConcurrency()
+		s.startBackground(s.reconcileConcurrency)
 	}
 	if req.PythonInterp != nil {
 		if err := s.m.pg.SetSetting(settingPythonInterp, strings.TrimSpace(*req.PythonInterp)); err != nil {
@@ -3731,7 +3843,7 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 		// a page reload / proxy timeout cancelled it mid-run ("context canceled"). The
 		// steps + final answer stream back live via SSE (worker="mainagent"), so the
 		// handler returns immediately and the browser never needs to hold the request.
-		go func() {
+		if !s.startBackground(func() {
 			defer func() {
 				s.finishTaskChat(t.ID, cancel)
 			}()
@@ -3749,12 +3861,16 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 			taskDir := filepath.Join(s.m.dir, "tasks", t.ID)
 			agentMsg := composeAgentMessage(agentMessage, req.Attachments, taskDir)
 			s.engine.BeginLLMCall(t.ID)
-			_, err := ma.Chat(ctx, maTaskID, mainSeg, s.m.Assets(), t.Store, t.Goal, agentMsg, emit, t.Notify, resume, t.NotifyGoal, t.NotifyHint)
+			_, err := ma.Chat(ctx, maTaskID, mainSeg, s.m.Assets(), t.Store, t.Goal, agentMsg, t.Guard.Hooks(), emit, t.Notify, resume, t.NotifyGoal, t.NotifyHint)
 			s.engine.EndLLMCall(t.ID)
 			if err != nil && ctx.Err() == nil {
 				s.engine.emitActivity(t, db.Activity{Worker: "mainagent", Kind: "text", IsError: true, Summary: "（主 Agent 出错：" + err.Error() + "）", MainSeg: segPtr})
 			}
-		}()
+		}) {
+			s.finishTaskChat(t.ID, cancel)
+			writeErr(w, http.StatusServiceUnavailable, "服务正在停止")
+			return
+		}
 		writeJSON(w, 202, map[string]any{"status": "accepted", "mode": "llm"})
 		return
 	}

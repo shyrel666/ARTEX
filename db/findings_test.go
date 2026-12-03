@@ -58,6 +58,42 @@ func TestDeleteFinding(t *testing.T) {
 	}
 }
 
+func TestSetFindingReportForTaskChecksOwnership(t *testing.T) {
+	d, err := Open(testDSN(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	task, err := d.CreateTask("report ownership", "fixture", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.DeleteTask(task.ID)
+	store := d.Exploration(task.ExplorationID)
+	nodeID, err := store.AddNode(KindFinding, map[string]any{"summary": "fixture"}, 0, "confirmed", "test", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := d.AddFinding(task.ID, nodeID, "fixture", "ownership test", "low", "", "", "test", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.DeleteFinding(id)
+
+	n, err := d.SetFindingReportVersionByNodeIDForTask(t.Context(), nodeID, task.ID, "owner report", nil)
+	if err != nil || n != 1 {
+		t.Fatalf("owner update = %d, %v", n, err)
+	}
+	n, err = d.SetFindingReportVersionByNodeIDForTask(t.Context(), nodeID, task.ID+1, "another task", nil)
+	if err != nil || n != 0 {
+		t.Fatalf("unrelated update = %d, %v", n, err)
+	}
+	f, err := d.GetFinding(id)
+	if err != nil || f == nil || f.Report != "owner report" {
+		t.Fatalf("report after unrelated update: %+v (%v)", f, err)
+	}
+}
+
 // TestFindingsPageAndStats exercises ListFindingsPage (filter/sort/paging) and
 // FindingStats against the live dev PG. It tags its rows with a unique vulnclass
 // so assertions are isolated from any pre-existing data, and cleans up after.

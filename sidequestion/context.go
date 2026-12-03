@@ -91,13 +91,16 @@ func (b *contextBuilder) summarize(ctx context.Context, prior, text string) (str
 			return "", errors.New("旁路上下文整理已达到本次处理上限，请缩小问题范围后重试")
 		}
 		overhead := EstimateInputTokens(llm.CompletionRequest{System: []string{summaryInstruction}, Messages: []llm.Message{llm.UserText("[此前摘要]\n" + prior + "\n[新材料片段]\n")}})
-		chunkBytes := min(32000, b.window-2048-overhead-512) * 3
+		chunkBytes := min(32000, b.window-2048-overhead-512-1) * 3
 		if chunkBytes < 1024 {
 			return "", ErrContextBudget
 		}
 		n := min(len(text), chunkBytes)
-		for n < len(text) && !utf8.RuneStart(text[n]) {
+		for n > 0 && n < len(text) && !utf8.RuneStart(text[n]) {
 			n--
+		}
+		if n == 0 {
+			return "", errors.New("旁路上下文包含无效 UTF-8")
 		}
 		part := text[:n]
 		req := llm.CompletionRequest{
@@ -260,7 +263,11 @@ func (b *contextBuilder) prepare(ctx context.Context, snapshot Snapshot, questio
 	base := llm.MessagesForAPI(req.Messages)
 	limit := inputBudget(snapshot, req.MaxTokens)
 	if force {
-		limit /= 2
+		fixed := EstimateInputTokens(assemble(req, nil, "", nil, question))
+		if fixed > limit {
+			return req, ErrContextBudget
+		}
+		limit = fixed + (limit-fixed)/2
 	}
 	b.info.InputBudget, b.info.OutputTokens = limit, req.MaxTokens
 	// Reserve a bounded history allowance, so long side conversations cannot

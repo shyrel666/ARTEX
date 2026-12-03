@@ -1,17 +1,39 @@
 package db
 
 import (
+	"database/sql"
+	"errors"
 	"fmt"
 	"testing"
 	"time"
 )
+
+func TestCreateTriggeredConversationRequiresExistingAgent(t *testing.T) {
+	d, err := Open(testDSN(t))
+	if err != nil {
+		t.Skipf("postgres unavailable (%v) — skipping", err)
+	}
+	defer d.Close()
+	missing := fmt.Sprintf("no-agent-%d", time.Now().UnixNano())
+	if _, err := d.CreateTriggeredConversation(missing, "stale queued event"); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("missing agent produced conversation: %v", err)
+	}
+	c, err := d.CreateTriggeredConversation("auto", "queued event test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.DeleteConversation(c.ID)
+	if c.AgentKey != "auto" {
+		t.Fatalf("conversation agent=%q; want auto", c.AgentKey)
+	}
+}
 
 func TestConversationPinOrderingAndPatch(t *testing.T) {
 	d, err := Open(testDSN(t))
 	if err != nil {
 		t.Skipf("postgres unavailable (%v) — skipping", err)
 	}
-	defer d.Close()
+	t.Cleanup(func() { checkDBCleanup(t, d.Close()) })
 
 	suffix := time.Now().UnixNano()
 	first, err := d.CreateConversation("mainagent", fmt.Sprintf("pin-first-%d", suffix), nil)
@@ -24,8 +46,8 @@ func TestConversationPinOrderingAndPatch(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		_ = d.DeleteConversation(first.ID)
-		_ = d.DeleteConversation(second.ID)
+		checkDBCleanup(t, d.DeleteConversation(first.ID))
+		checkDBCleanup(t, d.DeleteConversation(second.ID))
 	})
 
 	pinned := true

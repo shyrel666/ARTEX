@@ -30,20 +30,28 @@ func (b *Broadcaster) Subscribe(task string) (<-chan db.Activity, func()) {
 	b.subs[task][ch] = struct{}{}
 	b.mu.Unlock()
 
-	var once sync.Once
 	return ch, func() {
-		once.Do(func() {
-			b.mu.Lock()
-			if m := b.subs[task]; m != nil {
-				delete(m, ch)
-				if len(m) == 0 {
-					delete(b.subs, task)
-				}
-			}
-			b.mu.Unlock()
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		subscribers := b.subs[task]
+		if _, subscribed := subscribers[ch]; subscribed {
+			delete(subscribers, ch)
 			close(ch)
-		})
+		}
+		if len(subscribers) == 0 {
+			delete(b.subs, task)
+		}
 	}
+}
+
+// CloseTask releases all live subscriptions for a deleted task.
+func (b *Broadcaster) CloseTask(task string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for ch := range b.subs[task] {
+		close(ch)
+	}
+	delete(b.subs, task)
 }
 
 // Publish fans an activity out to all subscribers of a task. Non-blocking: if a

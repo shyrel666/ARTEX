@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"gopkg.in/yaml.v3"
 )
 
 // TestSkillTools functionally exercises create_skill + update_skill_file against a
@@ -29,6 +31,22 @@ func TestSkillTools(t *testing.T) {
 	}
 	if !strings.Contains(string(md), "name: my-skill") || !strings.Contains(string(md), "description: does X") || !strings.Contains(string(md), "1. a") {
 		t.Fatalf("SKILL.md content:\n%s", md)
+	}
+
+	description := "第一行：冒号与 # 字符\n第二行：引号"
+	special, _ := json.Marshal(map[string]string{"name": "multi-line", "description": description})
+	if result, err := s.toolCreateSkill().Call(t.Context(), special, nil); err != nil || result.IsError {
+		t.Fatalf("multiline create_skill: %v %+v", err, result)
+	}
+	specialMD, err := os.ReadFile(filepath.Join(dir, "multi-line", "SKILL.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	header := strings.SplitN(string(specialMD), "---", 3)
+	var fields map[string]string
+	if len(header) != 3 || yaml.Unmarshal([]byte(header[1]), &fields) != nil ||
+		len(fields) != 2 || fields["description"] != description {
+		t.Fatalf("unexpected frontmatter: %q", specialMD)
 	}
 
 	// creating the same skill again fails.

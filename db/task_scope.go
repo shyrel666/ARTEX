@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"fmt"
 	"net"
+	"net/netip"
 	"strconv"
 	"strings"
 )
@@ -40,17 +41,44 @@ func stripHostPort(v string) string {
 	return v
 }
 
-// ipToHostCIDR turns a bare IP into its single-host CIDR (/32 or /128). "" if invalid.
+// ipToHostCIDR turns a bare IP (stripping any IPv6 %zone and unmapping
+// IPv4-mapped IPv6 addresses to IPv4 so scope storage matches task_scope_inet) into
+// its single-host CIDR (/32 or /128). "" if invalid.
 func ipToHostCIDR(ip string) string {
-	ip = strings.TrimSpace(ip)
-	p := net.ParseIP(ip)
-	if p == nil {
+	addr, err := netip.ParseAddr(strings.TrimSpace(ip))
+	if err != nil {
 		return ""
 	}
-	if p.To4() != nil {
-		return ip + "/32"
+	addr = addr.WithZone("").Unmap()
+	if addr.Is4() {
+		return addr.String() + "/32"
 	}
-	return ip + "/128"
+	return addr.String() + "/128"
+}
+
+func taskScopeNetwork(value string, maskHostBits bool) (string, error) {
+	prefix, err := netip.ParsePrefix(value)
+	if err != nil {
+		return "", fmt.Errorf("无效 ip/cidr: %s", value)
+	}
+	if prefix.Addr().Is4In6() {
+		if prefix.Bits() < 96 {
+			return "", fmt.Errorf("映射 IPv4 的前缀长度不能小于 96")
+		}
+		prefix = netip.PrefixFrom(prefix.Addr().Unmap(), prefix.Bits()-96)
+	}
+	network := prefix.Masked()
+	if prefix != network {
+		if !maskHostBits {
+			return "", fmt.Errorf("CIDR 网络地址的主机位须为零")
+		}
+		// Normalizing a manually entered host+prefix follows the same network
+		// size limits as the structured manual scope editor.
+		if _, err := ParseScopeLine(network.String()); err != nil {
+			return "", err
+		}
+	}
+	return network.String(), nil
 }
 
 // upsertTaskScope inserts one scope row idempotently (uq_task_scope). A duplicate is
@@ -119,15 +147,22 @@ func (s *AssetStore) AddAutoScope(taskID int64, assetType, domain, rawURL, ip st
 			return s.upsertTaskScope(TaskScope{TaskID: taskID, Kind: "subdomain", Domain: d})
 		}
 	case "service", "endpoint":
-		host := domain
-		if host == "" && rawURL != "" {
-			host, _, _ = parseURL(normalizeURL(rawURL))
+		var host string
+		if rawURL != "" {
+			if _, h, err := ParseAssetGateURL(rawURL); err == nil {
+				host = h
+			}
 		}
-		host = DomainKey(host)
-		if host != "" && net.ParseIP(host) == nil {
+		if host == "" {
+			host = strings.TrimSpace(domain)
+		}
+		if c := ipToHostCIDR(host); c != "" {
+			return s.upsertTaskScope(TaskScope{TaskID: taskID, Kind: "ip", Net: c})
+		}
+		if host = DomainKey(host); host != "" {
 			return s.upsertTaskScope(TaskScope{TaskID: taskID, Kind: "subdomain", Domain: host})
 		}
-		// IP-literal host or no host → fall back to ip scope if we have one.
+		// No host → fall back to ip scope if we have one.
 		if c := ipToHostCIDR(ip); c != "" {
 			return s.upsertTaskScope(TaskScope{TaskID: taskID, Kind: "ip", Net: c})
 		}
@@ -194,15 +229,17 @@ func (s *AssetStore) AddAgentScope(taskID int64, kind, value, reason, source str
 		v := value
 		if !strings.Contains(v, "/") {
 			v = ipToHostCIDR(stripHostPort(v))
+			if v == "" {
+				return ts, fmt.Errorf("无效 ip/cidr: %s", value)
+			}
 			ts.Kind = "ip"
 		} else {
+			var err error
+			v, err = taskScopeNetwork(v, kind == "cidr" && source == "manual")
+			if err != nil {
+				return ts, err
+			}
 			ts.Kind = "cidr"
-		}
-		if v == "" {
-			return ts, fmt.Errorf("无效 ip/cidr: %s", value)
-		}
-		if _, _, err := net.ParseCIDR(v); err != nil {
-			return ts, fmt.Errorf("无效 ip/cidr: %s", value)
 		}
 		ts.Net = v
 	case "icp", "keyword":
@@ -299,21 +336,30 @@ func (s *AssetStore) CoverageEnabled(taskID int64) bool {
 	return enabled
 }
 
+// taskScopeAssetMatchPredicate is the shared task_scope→assets match condition
+// reused by coverage, untested-backlog, scope-filtered asset queries, and host
+// lookups. IP/CIDR scopes match both assets.ip and IP-literal URL hosts stored
+// in assets.domain (stripping any IPv6 %zone suffix).
+const taskScopeAssetMatchPredicate = `
+       (ts.kind='company'     AND a.company_id = ts.company_id)
+    OR (ts.kind='root_domain' AND a.root_domain = ts.domain)
+    OR (ts.kind='subdomain'   AND (a.domain = ts.domain OR rtrim(a.domain, '.') = ts.domain))
+    OR (ts.kind IN ('ip','cidr') AND (
+         task_scope_inet(ts.net) >>= task_scope_inet(try_inet(a.ip))
+         OR task_scope_inet(ts.net) >>= task_scope_inet(try_inet(split_part(a.domain, '%', 1)))
+       ))
+    OR (ts.kind='icp' AND (
+         lower(regexp_replace(COALESCE(a.icp,''), '[[:space:]]+', '', 'g')) = ts.value
+         OR lower(regexp_replace(COALESCE(a.app_icp,''), '[[:space:]]+', '', 'g')) = ts.value
+       ))`
+
 // task_scope→assets match predicate, reused by the count / by-type / untested queries. $1=taskID.
 const covTargetCTE = `
 target AS (
   SELECT DISTINCT a.id, a.type,
          COALESCE(a.url, a.domain, a.ip, a.app_name, a.root_domain, '') AS label
   FROM assets a
-  JOIN task_scope ts ON ts.task_id = $1 AND (
-       (ts.kind='company'     AND a.company_id = ts.company_id)
-    OR (ts.kind='root_domain' AND a.root_domain = ts.domain)
-    OR (ts.kind='subdomain'   AND a.domain = ts.domain)
-    OR (ts.kind IN ('ip','cidr') AND ts.net >>= try_inet(a.ip))
-    OR (ts.kind='icp' AND (
-         lower(regexp_replace(COALESCE(a.icp,''), '[[:space:]]+', '', 'g')) = ts.value
-         OR lower(regexp_replace(COALESCE(a.app_icp,''), '[[:space:]]+', '', 'g')) = ts.value
-       ))
+  JOIN task_scope ts ON ts.task_id = $1 AND (` + taskScopeAssetMatchPredicate + `
   )
 ),
 tested AS (

@@ -5,9 +5,9 @@ import (
 	"encoding/json"
 	"testing"
 
-	actool "github.com/Autumn-27/norma/tool"
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
+	actool "github.com/Autumn-27/norma/tool"
 )
 
 func names(tools []actool.CoreTool) map[string]actool.CoreTool {
@@ -30,10 +30,10 @@ func TestWireTools(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable (%v) — skipping", err)
 	}
-	defer pg.Close()
+	t.Cleanup(func() { checkCleanup(t, "close fixture database", pg.Close()) })
 
+	preserveTestAgentHooks(t)
 	wireTools(pg, nil) // nil domainReg: test only covers filter/decoration, not injection
-	t.Cleanup(func() { agent.ToolResolve = nil })
 	// Prevent interactive-shell Bash decoration: if the worker agent has
 	// interactive_shell=true in the DB, ToolResolve would append a note to
 	// Bash's description. Disable that for this test so the undecorated
@@ -72,7 +72,9 @@ func TestWireTools(t *testing.T) {
 
 	// Edit description + add a default to a scalar param, then confirm the resolved
 	// worker tool reflects both. Restore from code default on cleanup.
-	t.Cleanup(func() { _ = pg.UpsertToolForce(rf.Key, rf.Description, rf.Schema, mustJSON(rf.Agents)) })
+	t.Cleanup(func() {
+		checkCleanup(t, "restore fixture tool", pg.UpsertToolForce(rf.Key, rf.Description, rf.Schema, mustJSON(rf.Agents)))
+	})
 	var schema map[string]any
 	_ = json.Unmarshal(rf.Schema, &schema)
 	if props, ok := schema["properties"].(map[string]any); ok {

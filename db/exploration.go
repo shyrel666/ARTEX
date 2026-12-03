@@ -2,6 +2,7 @@ package db
 
 import (
 	"bytes"
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -15,6 +16,17 @@ import (
 // ErrIntentStateConflict marks a failed compare-and-set transition. Callers use
 // it to distinguish an expected control race (HTTP 409) from a storage failure.
 var ErrIntentStateConflict = errors.New("intent state changed concurrently")
+
+// RunningIntentConflict identifies the workers that must stop before deletion.
+type RunningIntentConflict struct {
+	IntentIDs []int64
+}
+
+func (e *RunningIntentConflict) Error() string {
+	return fmt.Sprintf("意图 %v 正在运行，请先停止执行", e.IntentIDs)
+}
+
+func (e *RunningIntentConflict) Unwrap() error { return ErrIntentStateConflict }
 
 // utf8Clean makes a string safe for a PostgreSQL text column. It (1) replaces
 // invalid UTF-8 byte sequences with U+FFFD and (2) strips NUL (0x00) bytes.
@@ -229,6 +241,78 @@ func (s *ExplorationStore) AddGoal(payload map[string]any, origin string) (int64
 	return s.AddNode("goal", payload, 0, "open", origin, nil)
 }
 
+// HasGoalNode reports whether any goal has already been saved for this exploration.
+func (s *ExplorationStore) HasGoalNode(ctx context.Context) (bool, error) {
+	var exists bool
+	err := s.db.QueryRowContext(ctx, `SELECT EXISTS (
+		SELECT 1 FROM exploration_nodes WHERE exploration_id=$1 AND kind='goal')`, s.expID).Scan(&exists)
+	return exists, err
+}
+
+// FinishTaskBootstrap clears the pending marker in the same transaction that
+// records the original goal when no goal has been saved yet. An eligible task
+// whose marker already cleared is also safe to start.
+func (s *ExplorationStore) FinishTaskBootstrap(ctx context.Context, taskID int64, goal string) (finished, seeded bool, err error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, false, err
+	}
+	defer tx.Rollback()
+
+	var mode string
+	err = tx.QueryRowContext(ctx, `SELECT queue_mode FROM tasks WHERE id=$1 AND exploration_id=$2
+		AND status IN ('created','running') AND NOT paused AND NOT queued
+		AND deleted_at IS NULL AND archived_at IS NULL FOR UPDATE`, taskID, s.expID).Scan(&mode)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, false, nil
+	}
+	if err != nil {
+		return false, false, err
+	}
+	if mode != "bootstrap" {
+		return true, false, nil
+	}
+	if goal != "" {
+		seeded, err = s.insertBootstrapGoalIfMissing(ctx, tx, goal)
+		if err != nil {
+			return false, false, err
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE tasks SET queue_mode='' WHERE id=$1`, taskID); err != nil {
+		return false, false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return false, false, err
+	}
+	return true, seeded, nil
+}
+
+func (s *ExplorationStore) insertBootstrapGoalIfMissing(ctx context.Context, tx *sql.Tx, goal string) (bool, error) {
+	// New graph nodes acquire a foreign-key lock on this exploration. Lock it
+	// after the task so no concurrent insert can race the missing-goal check.
+	var expID int64
+	if err := tx.QueryRowContext(ctx, `SELECT id FROM explorations WHERE id=$1 FOR UPDATE`, s.expID).Scan(&expID); err != nil {
+		return false, err
+	}
+	var goalID int64
+	err := tx.QueryRowContext(ctx, `INSERT INTO exploration_nodes(exploration_id, kind, payload, state, origin)
+		SELECT $1, 'goal', jsonb_build_object('text', $2::text), 'open', 'system'
+		WHERE NOT EXISTS (SELECT 1 FROM exploration_nodes WHERE exploration_id=$1 AND kind='goal')
+		RETURNING id`, s.expID, goal).Scan(&goalID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO exploration_edges(exploration_id, src_id, rel, dst_id)
+		SELECT $1, id, $3, $2 FROM exploration_nodes
+		WHERE exploration_id=$1 AND kind='fact' AND state='origin' ORDER BY id LIMIT 1`, s.expID, goalID, RelSpawns); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 // OriginFactID returns this exploration's root fact id — the KindFact node with
 // state='origin' seeded at task creation (the task root). Every intent traces
 // back to it. Returns 0 (no error) when none exists (legacy explorations created
@@ -267,6 +351,52 @@ ON CONFLICT (exploration_id, src_id, rel, dst_id) DO NOTHING`, s.expID, from, re
 // so a folded member's state flip invalidates its digest's cached body (§5.3).
 func (s *ExplorationStore) SetNodeState(id int64, state string) error {
 	_, err := s.db.Exec(`UPDATE exploration_nodes SET state=$1, blocked_reason=NULL, content_version=content_version+1 WHERE id=$2 AND exploration_id=$3`, state, id, s.expID)
+	return err
+}
+
+// MarkGoalProven records the proof and updates goal state in one transaction.
+func (s *ExplorationStore) MarkGoalProven(goal, evidence int64) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := s.lockExplorationForGraphWrite(context.Background(), tx); err != nil {
+		return err
+	}
+
+	result, err := tx.Exec(`UPDATE exploration_nodes SET state='met', blocked_reason=NULL,
+		content_version=content_version+1 WHERE id=$1 AND exploration_id=$2 AND kind='goal'`, goal, s.expID)
+	if err != nil {
+		return err
+	}
+	if n, err := result.RowsAffected(); err != nil {
+		return err
+	} else if n == 0 {
+		return sql.ErrNoRows
+	}
+	if _, err := tx.Exec(`INSERT INTO exploration_edges(exploration_id, src_id, rel, dst_id)
+		VALUES ($1,$2,$3,$4) ON CONFLICT (exploration_id, src_id, rel, dst_id) DO NOTHING`,
+		s.expID, evidence, RelProves, goal); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// Lock the exploration before its graph rows to serialize with cascading deletion.
+func (s *ExplorationStore) lockExplorationForGraphWrite(ctx context.Context, tx *sql.Tx) error {
+	var id int64
+	return tx.QueryRowContext(ctx, `SELECT id FROM explorations WHERE id=$1 FOR KEY SHARE`, s.expID).Scan(&id)
+}
+
+// Intent cleanup may also run on standalone explorations. Serialize with deletion
+// of an owning task before taking graph or side-session locks when one exists.
+func (s *ExplorationStore) lockIntentCleanupTask(ctx context.Context, tx *sql.Tx) error {
+	var taskID int64
+	err := tx.QueryRowContext(ctx, `SELECT id FROM tasks WHERE exploration_id=$1 FOR SHARE`, s.expID).Scan(&taskID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
 	return err
 }
 
@@ -376,10 +506,11 @@ WHERE id=$2 AND exploration_id=$3 AND kind='intent' AND state=$4`, state, id, s.
 // one worker intent. Global assets and traffic are deliberately not part of this
 // operation; exploration anchors disappear only because their owning nodes do.
 type IntentCleanup struct {
-	Intents    int64 `json:"intents"`
-	Facts      int64 `json:"facts"`
-	Findings   int64 `json:"findings"`
-	Activities int64 `json:"activities"`
+	Intents    int64   `json:"intents"`
+	Facts      int64   `json:"facts"`
+	Findings   int64   `json:"findings"`
+	Activities int64   `json:"activities"`
+	IntentIDs  []int64 `json:"-"`
 }
 
 // SoftDeleteIntent 假删除一个待领/运行中/已暂停的意图:置 state='deleted' 并把用户填写的
@@ -387,32 +518,48 @@ type IntentCleanup struct {
 // 另挂一条 fact)。返回删除前意图的 summary,供 planner 通知使用。副会话随删除态一并清理。
 // 调用方须先停掉运行中的 worker,避免其后续写入。
 func (s *ExplorationStore) SoftDeleteIntent(id int64, reason string) (string, error) {
-	tx, err := s.db.Begin()
+	return s.SoftDeleteIntentContext(context.Background(), id, reason)
+}
+
+func (s *ExplorationStore) SoftDeleteIntentContext(ctx context.Context, id int64, reason string) (string, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return "", err
 	}
 	defer tx.Rollback()
 
-	var state string
-	var rawPayload []byte
-	if err := tx.QueryRow(`SELECT state, payload FROM exploration_nodes
-		WHERE id=$1 AND exploration_id=$2 AND kind='intent' FOR UPDATE`, id, s.expID).Scan(&state, &rawPayload); err != nil {
-		if err == sql.ErrNoRows {
-			return "", fmt.Errorf("intent not found")
+	if err := s.lockIntentCleanupTask(ctx, tx); err != nil {
+		return "", err
+	}
+	if err := s.lockExplorationForGraphWrite(ctx, tx); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return "", fmt.Errorf("%w: exploration not found", ErrIntentStateConflict)
 		}
 		return "", err
 	}
-	if state != "running" && state != "paused" && state != "open" {
+	var state string
+	var rawPayload []byte
+	if err := tx.QueryRowContext(ctx, `SELECT state, payload FROM exploration_nodes
+		WHERE id=$1 AND exploration_id=$2 AND kind='intent' FOR UPDATE`, id, s.expID).Scan(&state, &rawPayload); err != nil {
+		if err == sql.ErrNoRows {
+			return "", fmt.Errorf("%w: intent not found", ErrIntentStateConflict)
+		}
+		return "", err
+	}
+	if state == "running" {
+		return "", &RunningIntentConflict{IntentIDs: []int64{id}}
+	}
+	if state != "paused" && state != "open" {
 		return "", fmt.Errorf("%w: intent state %s cannot be deleted", ErrIntentStateConflict, state)
 	}
-	if _, err := tx.Exec(`UPDATE exploration_nodes
+	if _, err := tx.ExecContext(ctx, `UPDATE exploration_nodes
 		SET state='deleted', delete_reason=$3, blocked_reason=NULL,
 		    content_version=content_version+1, completed_at=now()
 		WHERE id=$1 AND exploration_id=$2`, id, s.expID, reason); err != nil {
 		return "", err
 	}
 	// 主意图审计轨迹保留,但副问答会话随删除态原子清理(延迟快照会拒绝它)。
-	if _, err := tx.Exec(`DELETE FROM side_question_sessions WHERE intent_id=$1`, id); err != nil {
+	if _, err := tx.ExecContext(ctx, `DELETE FROM side_question_sessions WHERE intent_id=$1`, id); err != nil {
 		return "", err
 	}
 	var summary string
@@ -432,19 +579,35 @@ func (s *ExplorationStore) SoftDeleteIntent(id int64, reason string) (string, er
 // 与副会话;被删的 finding 先删 findings 表行(node_id FK 为 ON DELETE SET NULL,否则留孤儿)。
 // 边随节点 CASCADE 清理,整个清理保持在一个事务内。调用方须先停掉运行中的 worker 防止其后续写入。
 func (s *ExplorationStore) CancelIntent(id int64) (IntentCleanup, error) {
+	return s.CancelIntentContext(context.Background(), id)
+}
+
+func (s *ExplorationStore) CancelIntentContext(ctx context.Context, id int64) (IntentCleanup, error) {
 	var out IntentCleanup
-	tx, err := s.db.Begin()
+	err := s.db.WithEvidenceTx(ctx, func(tx *sql.Tx) error {
+		var err error
+		out, err = s.cancelIntentTx(ctx, tx, id)
+		return err
+	})
 	if err != nil {
+		return IntentCleanup{}, err
+	}
+	return out, nil
+}
+
+func (s *ExplorationStore) cancelIntentTx(ctx context.Context, tx *sql.Tx, id int64) (IntentCleanup, error) {
+	var out IntentCleanup
+	// Match task deletion and compaction's task-before-exploration order.
+	// Explorations without a task are supported as well.
+	var lockedID int64
+	if err := s.lockIntentCleanupTask(ctx, tx); err != nil {
 		return out, err
 	}
-	defer tx.Rollback()
-
-	// 锁定意图行确认存在(幂等:已删则 not found)。状态不校验——真删除对任何状态成立,
-	// running 的 worker 由调用方先停。
-	if err := tx.QueryRow(`SELECT 1 FROM exploration_nodes
-		WHERE id=$1 AND exploration_id=$2 AND kind='intent' FOR UPDATE`, id, s.expID).Scan(new(int)); err != nil {
+	// The parent row lock blocks new graph rows through the foreign keys. The
+	// node and edge locks keep existing rows stable through commit.
+	if err := tx.QueryRowContext(ctx, `SELECT id FROM explorations WHERE id=$1 FOR UPDATE`, s.expID).Scan(&lockedID); err != nil {
 		if err == sql.ErrNoRows {
-			return out, fmt.Errorf("intent not found")
+			return out, fmt.Errorf("%w: exploration not found", ErrIntentStateConflict)
 		}
 		return out, err
 	}
@@ -452,7 +615,9 @@ func (s *ExplorationStore) CancelIntent(id int64) (IntentCleanup, error) {
 	// 载入全图节点(判 protected)与边(算向下可达 + 父集)。图规模对真实任务很小。
 	kind := map[int64]string{}
 	protected := map[int64]bool{}
-	nrows, err := tx.Query(`SELECT id, kind, state FROM exploration_nodes WHERE exploration_id=$1`, s.expID)
+	intentState := map[int64]string{}
+	nrows, err := tx.QueryContext(ctx, `SELECT id, kind, state FROM exploration_nodes
+		WHERE exploration_id=$1 ORDER BY id FOR UPDATE`, s.expID)
 	if err != nil {
 		return out, err
 	}
@@ -464,6 +629,9 @@ func (s *ExplorationStore) CancelIntent(id int64) (IntentCleanup, error) {
 			return out, err
 		}
 		kind[nid] = k
+		if k == KindIntent {
+			intentState[nid] = st
+		}
 		if k == KindGoal || (k == KindFact && st == StateOrigin) {
 			protected[nid] = true // 目标与任务根事实永不随意图删除
 		}
@@ -472,10 +640,18 @@ func (s *ExplorationStore) CancelIntent(id int64) (IntentCleanup, error) {
 	if err := nrows.Err(); err != nil {
 		return out, err
 	}
+	switch state := intentState[id]; state {
+	case "":
+		return out, fmt.Errorf("%w: intent not found", ErrIntentStateConflict)
+	case "open", "paused", "running":
+	default:
+		return out, fmt.Errorf("%w: intent state %s cannot be deleted", ErrIntentStateConflict, state)
+	}
 
 	parentsOf := map[int64][]int64{} // dst -> 所有指向它的边的 src(任意 rel,含 covers:被 digest 覆盖的成员因此有 digest 父而被保留)
 	downOf := map[int64][]int64{}    // src -> 沿 yields/derived_from 的向下邻居
-	erows, err := tx.Query(`SELECT src_id, rel, dst_id FROM exploration_edges WHERE exploration_id=$1`, s.expID)
+	erows, err := tx.QueryContext(ctx, `SELECT src_id, rel, dst_id FROM exploration_edges
+		WHERE exploration_id=$1 ORDER BY src_id, rel, dst_id FOR SHARE`, s.expID)
 	if err != nil {
 		return out, err
 	}
@@ -537,14 +713,26 @@ func (s *ExplorationStore) CancelIntent(id int64) (IntentCleanup, error) {
 		}
 	}
 
+	sort.Slice(intentIDs, func(i, j int) bool { return intentIDs[i] < intentIDs[j] })
+	var running []int64
+	for _, iid := range intentIDs {
+		if intentState[iid] == "running" {
+			running = append(running, iid)
+		}
+	}
+	if len(running) != 0 {
+		return IntentCleanup{}, &RunningIntentConflict{IntentIDs: running}
+	}
+	out.IntentIDs = intentIDs
+
 	// 每个被删意图:token rollup(保留不可逆计量)后清 activity。rollup 行 node_id 为 NULL,
 	// 不会被下面按 node_id 的删除命中。
 	for _, iid := range intentIDs {
-		tokenBuckets, err := intentTokenRollup(tx, s.expID, iid)
+		tokenBuckets, err := intentTokenRollup(ctx, tx, s.expID, iid)
 		if err != nil {
 			return out, err
 		}
-		res, err := tx.Exec(`DELETE FROM activity WHERE exploration_id=$1 AND node_id=$2`, s.expID, iid)
+		res, err := tx.ExecContext(ctx, `DELETE FROM activity WHERE exploration_id=$1 AND node_id=$2`, s.expID, iid)
 		if err != nil {
 			return out, err
 		}
@@ -557,7 +745,7 @@ func (s *ExplorationStore) CancelIntent(id int64) (IntentCleanup, error) {
 				"token_day":           bucket.Day.Format(time.DateOnly),
 				"token_rollup":        true,
 			})
-			if _, err := tx.Exec(`INSERT INTO activity(
+			if _, err := tx.ExecContext(ctx, `INSERT INTO activity(
 				exploration_id, worker, kind, summary, metadata,
 				input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, created_at)
 				VALUES ($1,'token-ledger','result',$2,$3,$4,$5,$6,$7,$8)`,
@@ -567,14 +755,14 @@ func (s *ExplorationStore) CancelIntent(id int64) (IntentCleanup, error) {
 				return out, err
 			}
 		}
-		if _, err := tx.Exec(`DELETE FROM side_question_sessions WHERE intent_id=$1`, iid); err != nil {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM side_question_sessions WHERE intent_id=$1`, iid); err != nil {
 			return out, err
 		}
 	}
 
 	// finding 节点删除前先删 findings 表行(否则留 node_id=NULL 的孤儿)。
 	for _, fid := range findingIDs {
-		if _, err := tx.Exec(`DELETE FROM findings WHERE node_id=$1`, fid); err != nil {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM findings WHERE node_id=$1`, fid); err != nil {
 			return out, err
 		}
 	}
@@ -582,7 +770,7 @@ func (s *ExplorationStore) CancelIntent(id int64) (IntentCleanup, error) {
 	// 删节点(边随 CASCADE 清理)。逐个删并核对行数,防并发改动。
 	var removed int64
 	for _, nid := range ids {
-		res, err := tx.Exec(`DELETE FROM exploration_nodes WHERE id=$1 AND exploration_id=$2`, nid, s.expID)
+		res, err := tx.ExecContext(ctx, `DELETE FROM exploration_nodes WHERE id=$1 AND exploration_id=$2`, nid, s.expID)
 		if err != nil {
 			return out, err
 		}
@@ -591,9 +779,9 @@ func (s *ExplorationStore) CancelIntent(id int64) (IntentCleanup, error) {
 		}
 	}
 	if removed != int64(len(ids)) {
-		return out, fmt.Errorf("intent cleanup changed concurrently")
+		return out, fmt.Errorf("%w: deletion set changed", ErrIntentStateConflict)
 	}
-	return out, tx.Commit()
+	return out, nil
 }
 
 type tokenUsageBucket struct {
@@ -606,8 +794,8 @@ type tokenUsageBucket struct {
 // older error/cancel result without usage falls back to the latest cumulative
 // usage frame since the previous result. A trailing frame represents a run that
 // was interrupted before its terminal result could be persisted.
-func intentTokenRollup(tx *sql.Tx, explorationID, intentID int64) ([]tokenUsageBucket, error) {
-	rows, err := tx.Query(`SELECT kind, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, created_at
+func intentTokenRollup(ctx context.Context, tx *sql.Tx, explorationID, intentID int64) ([]tokenUsageBucket, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT kind, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, created_at
 		FROM activity
 		WHERE exploration_id=$1 AND node_id=$2 AND kind IN ('usage','result')
 		ORDER BY id`, explorationID, intentID)
@@ -700,10 +888,11 @@ func (u *TokenUsage) add(other TokenUsage) {
 
 const nodeCols = `id, kind, payload, priority, state, COALESCE(origin,''), COALESCE(owner,''), COALESCE(blocked_reason,''), COALESCE(delete_reason,''), created_at`
 
-func scanNode(sc interface{ Scan(...any) error }) (*Node, error) {
+func scanNode(sc interface{ Scan(...any) error }, extra ...any) (*Node, error) {
 	var n Node
 	var payload []byte
-	if err := sc.Scan(&n.ID, &n.Kind, &payload, &n.Priority, &n.State, &n.Origin, &n.Owner, &n.BlockedReason, &n.DeleteReason, &n.CreatedAt); err != nil {
+	cols := []any{&n.ID, &n.Kind, &payload, &n.Priority, &n.State, &n.Origin, &n.Owner, &n.BlockedReason, &n.DeleteReason, &n.CreatedAt}
+	if err := sc.Scan(append(cols, extra...)...); err != nil {
 		return nil, err
 	}
 	n.Payload = json.RawMessage(payload)
@@ -1134,10 +1323,15 @@ func (s *ExplorationStore) FindingIntentsTerminal() (map[int64]int64, error) {
 
 // Frontier returns open intents ordered by priority desc then id (FIFO tiebreak).
 func (s *ExplorationStore) Frontier(limit int) ([]*Node, error) {
+	return s.FrontierContext(context.Background(), limit)
+}
+
+// FrontierContext returns open intents ordered by priority desc then id, honoring ctx.
+func (s *ExplorationStore) FrontierContext(ctx context.Context, limit int) ([]*Node, error) {
 	if limit <= 0 {
 		limit = 50
 	}
-	rows, err := s.db.Query(`SELECT `+nodeCols+` FROM exploration_nodes
+	rows, err := s.db.QueryContext(ctx, `SELECT `+nodeCols+` FROM exploration_nodes
 WHERE exploration_id=$1 AND kind='intent' AND state='open'
 ORDER BY priority DESC, id ASC LIMIT $2`, s.expID, limit)
 	if err != nil {
@@ -1171,7 +1365,13 @@ WHERE exploration_id=$1 AND kind='goal' AND state='open')`, s.expID).Scan(&exist
 
 // ClaimIntent atomically moves an open intent to running. Returns true if claimed.
 func (s *ExplorationStore) ClaimIntent(id int64, owner string) (bool, error) {
-	res, err := s.db.Exec(`UPDATE exploration_nodes SET state='running', owner=$1
+	return s.ClaimIntentContext(context.Background(), id, owner)
+}
+
+// ClaimIntentContext atomically moves an open intent to running, honoring ctx so
+// shutdown or pause can interrupt a row-lock wait on exploration_nodes.
+func (s *ExplorationStore) ClaimIntentContext(ctx context.Context, id int64, owner string) (bool, error) {
+	res, err := s.db.ExecContext(ctx, `UPDATE exploration_nodes SET state='running', owner=$1
 WHERE id=$2 AND exploration_id=$3 AND kind='intent' AND state='open'`, owner, id, s.expID)
 	if err != nil {
 		return false, err

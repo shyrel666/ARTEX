@@ -639,11 +639,7 @@ func TestTaskLLMStreamStopsWhenChainExhausted(t *testing.T) {
 }
 
 func TestProfileDeleteRestoresQuotaBlockedIntentWhenFallbackAvailable(t *testing.T) {
-	m, err := NewManager(t.TempDir(), "")
-	if err != nil {
-		t.Skipf("postgres unavailable (%v) - skipping", err)
-	}
-	defer m.Close()
+	m := openRouteTestManager(t)
 
 	profileID, err := m.pg.SaveProfile(&db.LLMProfile{
 		Name:   fmt.Sprintf("delete-quota-fallback-%d", time.Now().UnixNano()),
@@ -654,16 +650,21 @@ func TestProfileDeleteRestoresQuotaBlockedIntentWhenFallbackAvailable(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() {
+		err := m.pg.DeleteProfile(profileID)
+		if !errors.Is(err, db.ErrLLMProfileNotFound) {
+			checkCleanup(t, "delete fixture profile", err)
+		}
+	})
 	task, err := m.CreateTaskWithOptions("quota fallback", "resume intent", db.TaskCreateOptions{
 		LLMProfileIDs: []int64{profileID},
 	})
 	if err != nil {
-		_ = m.pg.DeleteProfile(profileID)
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		_, _ = m.DeleteTask(task.ID, DeleteTaskOptions{})
-		_ = m.pg.DeleteProfile(profileID)
+		_, err := m.DeleteTask(task.ID, DeleteTaskOptions{})
+		checkCleanup(t, "delete fixture task", err)
 	})
 
 	intentID, err := task.Store.AddIntent(map[string]any{"action": "retry after fallback"}, 1, nil, "planner")

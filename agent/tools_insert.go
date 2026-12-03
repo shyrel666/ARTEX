@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
-	"net/url"
 	"strconv"
 	"strings"
 
@@ -13,33 +12,29 @@ import (
 	actool "github.com/Autumn-27/norma/tool"
 )
 
-// assetInterceptCandidates 提取一条待插入资产输入项的 域名/IP/URL 候选串，用于资产拦截匹配。
-// URL 的 host 会拆出归类，使「只带 URL」的服务/端点资产也能被 域名/IP 规则命中。
-func assetInterceptCandidates(item assetInputItem) (domains, ips, urls []string) {
-	add := func(dst *[]string, s string) {
-		if s = strings.TrimSpace(s); s != "" {
-			*dst = append(*dst, s)
-		}
-	}
-	add(&domains, item.Domain)
-	for _, d := range item.BoundDomains {
-		add(&domains, d)
-	}
-	add(&ips, item.IP)
-	add(&ips, item.ServiceIP)
-	add(&urls, item.URL)
-	if item.URL != "" {
-		if u, err := url.Parse(item.URL); err == nil {
-			if h := u.Hostname(); h != "" {
-				if net.ParseIP(h) != nil {
-					add(&ips, h)
-				} else {
-					add(&domains, h)
-				}
+// interceptAsset exposes only fields used by the selected asset write.
+func (item assetInputItem) interceptAsset() db.Asset {
+	asset := db.Asset{Type: strings.TrimSpace(item.Type)}
+	switch asset.Type {
+	case "root_domain":
+		asset.Domain = item.Domain
+	case "subdomain":
+		asset.Domain, asset.RecordType, asset.RecordValue = item.Domain, item.RecordType, item.RecordValue
+	case "ip":
+		asset.IP, asset.BoundDomains = item.IP, item.BoundDomains
+	case "service":
+		if item.URL == "" {
+			asset.Domain, asset.IP = item.Domain, item.IP
+		} else {
+			asset.URL, asset.IP = item.URL, item.ServiceIP
+			if asset.IP == "" {
+				asset.IP = item.IP
 			}
 		}
+	case "endpoint":
+		asset.URL, asset.IP = item.URL, item.ServiceIP
 	}
-	return domains, ips, urls
+	return asset
 }
 
 // assetInputLabel 返回一条待插入资产的简短标识，用于拦截说明消息。
@@ -227,29 +222,52 @@ func (t *ToolSet) insertAssets() actool.CoreTool {
 			var results []result
 			var errs []errEntry
 
-			// 资产闸门规则一次性载入；读取失败则跳过判定（不阻断插入）。
-			// 拦截规则 = 全局 ∪ 任务级 block；允许规则 = 任务级 allow。
-			blockRules, _ := t.as.ListAssetInterceptRules()
+			blockRules, err := t.as.ListAssetInterceptRules()
+			if err != nil {
+				return actool.Errorf("读取资产拦截规则失败: " + err.Error()), nil
+			}
 			var allowRules []db.AssetInterceptRule
-			if t.taskID > 0 {
-				if tb, ta, err := t.as.TaskInterceptRulesSplit(t.taskID); err == nil {
-					blockRules = append(blockRules, tb...)
-					allowRules = ta
+			if taskID > 0 {
+				tb, ta, err := t.as.TaskInterceptRulesSplit(taskID)
+				if err != nil {
+					return actool.Errorf("读取任务资产规则失败: " + err.Error()), nil
 				}
+				blockRules = append(blockRules, tb...)
+				allowRules = ta
 			}
 
 			for i, item := range a.Assets {
-				// 资产闸门：先拦截后允许，被拒的资产禁止插入（跳过 Upsert 及后续副作用）。
-				domains, ips, urls := assetInterceptCandidates(item)
-				if d := db.EvaluateAssetGate(blockRules, allowRules, domains, ips, urls); !d.Allowed {
+				item.Type = strings.TrimSpace(item.Type)
+				item.URL = strings.TrimSpace(item.URL)
+				if item.Type == "ip" && item.URL != "" {
+					errs = append(errs, errEntry{Index: i, Error: "IP 资产不接受 url 字段，请仅指定 IP 地址"})
+					continue
+				}
+				storedURL := item.URL
+				if (item.Type == "service" && item.URL != "") || item.Type == "endpoint" {
+					normURL, _, err := db.NormalizeAssetWriteURL(item.URL)
+					if err != nil {
+						errs = append(errs, errEntry{
+							Index: i,
+							Error: fmt.Sprintf("资产 %s %s", assetInputLabel(item), err.Error()),
+						})
+						continue
+					}
+					storedURL = normURL
+				}
+				asset := item.interceptAsset()
+				if d := asset.EvaluateAssetRecordGate(blockRules, allowRules); !d.Allowed {
 					errs = append(errs, errEntry{
 						Index: i,
 						Error: fmt.Sprintf("资产 %s %s，已禁止插入", assetInputLabel(item), d.Reason),
 					})
 					continue
 				}
-
-				typ := strings.TrimSpace(item.Type)
+				item.URL = storedURL
+				if asset.URL != "" {
+					asset.URL = storedURL
+				}
+				typ := asset.Type
 				var id int64
 				var err error
 
@@ -356,13 +374,16 @@ func (t *ToolSet) insertAssets() actool.CoreTool {
 				// 类型加保守范围；side-effect 派生的资产不经此处，故范围不盲目扩大。taskID=0 时无操作。
 				// 与覆盖度开关无关：task_scope 是任务的范围边界(list/查询的过滤基准)，
 				// 覆盖度开关只决定要不要把它当分母去算指标，不决定要不要累积范围本身。
-				{
-					svcIP := item.ServiceIP
-					if svcIP == "" {
-						svcIP = item.IP
+				scopeIP := asset.IP
+				if asset.URL != "" {
+					_, host, _ := db.ParseAssetGateURL(asset.URL)
+					if ip := net.ParseIP(host); ip == nil || !ip.Equal(net.ParseIP(scopeIP)) {
+						scopeIP = ""
 					}
-					_ = t.as.AddAutoScope(taskID, typ, item.Domain, item.URL, svcIP)
+				} else if domainIP := net.ParseIP(db.DomainKey(asset.Domain)); domainIP != nil && !domainIP.Equal(net.ParseIP(scopeIP)) {
+					scopeIP = ""
 				}
+				_ = t.as.AddAutoScope(taskID, typ, asset.Domain, asset.URL, scopeIP)
 			}
 
 			return jsonResult(map[string]any{

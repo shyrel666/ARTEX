@@ -127,10 +127,9 @@ func (s *Server) startFindingRetest(w http.ResponseWriter, r *http.Request) {
 	}
 	if created {
 		busyKey := s.convBusyKey(conv.ID)
-		s.chatMu.Lock()
-		s.chatBusy[busyKey] = true
-		s.chatMu.Unlock()
-		s.runConversation(conv, retest.InitialMessage(), busyKey)
+		if ctx, cancel, ok := s.reserveConversationRun(conv.ID, busyKey); ok {
+			go s.runConversationTurn(ctx, cancel, conv, retest.InitialMessage(), busyKey)
+		}
 	}
 	code := http.StatusOK
 	if created {

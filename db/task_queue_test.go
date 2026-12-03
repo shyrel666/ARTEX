@@ -1,9 +1,73 @@
 package db
 
 import (
+	"context"
 	"testing"
 	"time"
 )
+
+func TestCompleteActiveTaskRespectsExecutionBarriers(t *testing.T) {
+	d, err := Open(testDSN(t))
+	if err != nil {
+		t.Skipf("postgres unavailable (%v) - skipping", err)
+	}
+	defer d.Close()
+	task, err := d.CreateTask("completion guard", "preserve stop", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.DeleteTask(task.ID)
+
+	ctx := context.Background()
+	if err := d.SetPaused(task.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	if won, err := d.CompleteActiveTask(ctx, task.ID); err != nil || won {
+		t.Fatalf("normal completion of paused task: won=%v err=%v", won, err)
+	}
+	if err := d.SetPaused(task.ID, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.SetStatus(task.ID, "paused"); err != nil {
+		t.Fatal(err)
+	}
+	if won, err := d.CompleteActiveTask(ctx, task.ID); err != nil || won {
+		t.Fatalf("normal completion with paused status: won=%v err=%v", won, err)
+	}
+	if _, err := d.Exec(`UPDATE tasks SET status='running', archived_at=now() WHERE id=$1`, task.ID); err != nil {
+		t.Fatal(err)
+	}
+	if won, err := d.CompleteActiveTask(ctx, task.ID); err != nil || won {
+		t.Fatalf("normal completion with archive marker: won=%v err=%v", won, err)
+	}
+	if _, err := d.Exec(`UPDATE tasks SET archived_at=NULL WHERE id=$1`, task.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Enqueue(task.ID, "bootstrap"); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Dequeue(task.ID, false); err != nil {
+		t.Fatal(err)
+	}
+	if won, err := d.CompleteActiveTask(ctx, task.ID); err != nil || won {
+		t.Fatalf("normal completion before bootstrap: won=%v err=%v", won, err)
+	}
+	if err := d.Dequeue(task.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Enqueue(task.ID, "resume"); err != nil {
+		t.Fatal(err)
+	}
+	if won, err := d.CompleteActiveTask(ctx, task.ID); err != nil || won {
+		t.Fatalf("normal completion of queued task: won=%v err=%v", won, err)
+	}
+	if won, err := d.SetTerminalStatusGuarded(task.ID, "timeout"); err != nil || !won {
+		t.Fatalf("deadline completion of queued task: won=%v err=%v", won, err)
+	}
+	if won, err := d.CompleteActiveTask(ctx, task.ID); err != nil || won {
+		t.Fatalf("normal completion after timeout: won=%v err=%v", won, err)
+	}
+}
 
 func TestTaskQueuePreservesBootstrapAndFIFOPosition(t *testing.T) {
 	d, err := Open(testDSN(t))

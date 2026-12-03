@@ -1,6 +1,12 @@
 package db
 
-import "testing"
+import (
+	"context"
+	"errors"
+	"slices"
+	"testing"
+	"time"
+)
 
 // mustIntent / mustNode / mustLink are terse builders for the delete-cascade tests.
 func mustIntent(t *testing.T, es *ExplorationStore, summary string) int64 {
@@ -52,6 +58,12 @@ func TestSoftDeleteIntent(t *testing.T) {
 	es := d.Exploration(expID)
 
 	intent := mustIntent(t, es, "待删意图")
+	if claimed, err := es.ClaimIntent(intent, "worker"); err != nil || !claimed {
+		t.Fatalf("claim: claimed=%v err=%v", claimed, err)
+	}
+	if _, err := es.SoftDeleteIntent(intent, "正在执行"); !errors.Is(err, ErrIntentStateConflict) {
+		t.Fatalf("soft delete running intent: %v", err)
+	}
 	if err := es.SetIntentState(intent, "paused"); err != nil {
 		t.Fatal(err)
 	}
@@ -106,6 +118,20 @@ func TestHardDeleteCascadesExclusiveDescendants(t *testing.T) {
 	mustLink(t, es, fact1, RelDerivedFrom, intent2)
 	fact2 := mustNode(t, es, KindFact, "事实2")
 	mustLink(t, es, intent2, RelYields, fact2)
+
+	if claimed, err := es.ClaimIntent(intent2, "worker"); err != nil || !claimed {
+		t.Fatalf("claim descendant: claimed=%v err=%v", claimed, err)
+	}
+	var running *RunningIntentConflict
+	if _, err := es.CancelIntent(intent1); !errors.As(err, &running) || !slices.Equal(running.IntentIDs, []int64{intent2}) {
+		t.Fatalf("hard delete should report running descendant %d: %v", intent2, err)
+	}
+	if gone(t, es, intent1) || gone(t, es, fact2) {
+		t.Fatal("deletion partially committed before descendant stopped")
+	}
+	if err := es.SetIntentState(intent2, "paused"); err != nil {
+		t.Fatal(err)
+	}
 
 	cleanup, err := es.CancelIntent(intent1)
 	if err != nil {
@@ -166,5 +192,258 @@ func TestHardDeletePreservesSharedAndGoal(t *testing.T) {
 		if gone(t, es, id) {
 			t.Fatalf("node %d was wrongly cascaded", id)
 		}
+	}
+}
+
+func TestHardDeleteWaitsForConcurrentIncomingEdge(t *testing.T) {
+	d, err := Open(testDSN(t))
+	if err != nil {
+		t.Skipf("postgres unavailable (%v) — skipping", err)
+	}
+	defer d.Close()
+	expID, err := d.CreateExploration("concurrent cascade", "preserve a newly shared node")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Exec(`DELETE FROM explorations WHERE id=$1`, expID)
+	es := d.Exploration(expID)
+	root := mustIntent(t, es, "root")
+	other := mustIntent(t, es, "shared parent")
+	fact := mustNode(t, es, KindFact, "shared fact")
+	mustLink(t, es, root, RelYields, fact)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	tx, err := d.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	var writerPID int
+	if err := tx.QueryRowContext(ctx, `SELECT pg_backend_pid()`).Scan(&writerPID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO exploration_edges(exploration_id,src_id,rel,dst_id) VALUES ($1,$2,$3,$4)`,
+		expID, other, RelYields, fact); err != nil {
+		t.Fatal(err)
+	}
+	deleted := make(chan error, 1)
+	go func() {
+		_, err := es.CancelIntentContext(ctx, root)
+		deleted <- err
+	}()
+
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		var waiting bool
+		if err := d.QueryRowContext(ctx, `SELECT EXISTS (
+			SELECT 1 FROM pg_stat_activity WHERE datname=current_database()
+			AND $1=ANY(pg_blocking_pids(pid)))`, writerPID).Scan(&waiting); err != nil {
+			t.Fatal(err)
+		}
+		if waiting {
+			break
+		}
+		select {
+		case err := <-deleted:
+			t.Fatalf("deletion completed before link transaction committed: %v", err)
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		case <-ticker.C:
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-deleted:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	if !gone(t, es, root) || gone(t, es, fact) {
+		t.Fatal("deletion should remove the root and preserve the newly shared fact")
+	}
+}
+
+func TestHardDeleteRejectsTerminalRoot(t *testing.T) {
+	d, err := Open(testDSN(t))
+	if err != nil {
+		t.Skipf("postgres unavailable (%v) — skipping", err)
+	}
+	defer d.Close()
+	expID, err := d.CreateExploration("terminal intent", "preserve completed work")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Exec(`DELETE FROM explorations WHERE id=$1`, expID)
+	es := d.Exploration(expID)
+	root := mustIntent(t, es, "completed intent")
+	if err := es.SetIntentState(root, "done"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := es.CancelIntent(root); !errors.Is(err, ErrIntentStateConflict) {
+		t.Fatalf("deletion of completed intent: %v", err)
+	}
+	if gone(t, es, root) {
+		t.Fatal("completed intent was deleted")
+	}
+}
+
+func TestIntentCleanupLocksTaskBeforeIntent(t *testing.T) {
+	dsn := testDSN(t)
+	d, err := Open(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	task, err := d.CreateTask("cleanup lock order", "fixture", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.DeleteTask(task.ID)
+	for _, mode := range []string{"soft", "discard"} {
+		t.Run(mode, func(t *testing.T) {
+			worker, pid := openSingleConnectionTestDB(t, dsn)
+			store := worker.Exploration(task.ExplorationID)
+			intent := mustIntent(t, store, mode)
+			holder, err := d.BeginTx(t.Context(), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer holder.Rollback()
+			var id int64
+			if err := holder.QueryRow(`SELECT id FROM tasks WHERE id=$1 FOR UPDATE`, task.ID).Scan(&id); err != nil {
+				t.Fatal(err)
+			}
+			done := make(chan error, 1)
+			go func() {
+				if mode == "soft" {
+					_, err := store.SoftDeleteIntentContext(t.Context(), intent, "fixture")
+					done <- err
+				} else {
+					done <- store.DiscardOpenIntent(intent)
+				}
+			}()
+			if err := waitForBackendBlock(d, pid, done); err != nil {
+				t.Fatal(err)
+			}
+			if err := holder.QueryRow(`SELECT id FROM exploration_nodes WHERE id=$1 FOR UPDATE NOWAIT`, intent).Scan(&id); err != nil {
+				t.Fatalf("intent locked while waiting for its task: %v", err)
+			}
+			if err := holder.Commit(); err != nil {
+				t.Fatal(err)
+			}
+			if err := waitForMutationResult(done); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestDiscardOpenIntentLockOrderAndAlreadyDeleted(t *testing.T) {
+	d, err := Open(testDSN(t))
+	if err != nil {
+		t.Skipf("postgres unavailable (%v) — skipping", err)
+	}
+	defer d.Close()
+	expID, err := d.CreateExploration("discard lock order", "avoid deadlock with hard delete")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Exec(`DELETE FROM explorations WHERE id=$1`, expID)
+	es := d.Exploration(expID)
+
+	root := mustIntent(t, es, "root")
+	fact := mustNode(t, es, KindFact, "fact")
+	child := mustIntent(t, es, "follow-up")
+	mustLink(t, es, root, RelYields, fact)
+	mustLink(t, es, fact, RelDerivedFrom, child)
+	if _, err := es.AppendActivity(Activity{NodeID: &child, Worker: "system", Kind: "text", Summary: "audit"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate CancelIntent holding FOR UPDATE on exploration_nodes(child)
+	// before deleting activity(node_id=child). DiscardOpenIntent must block on
+	// exploration_nodes first instead of locking activity in reverse order.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	tx, err := d.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	var holderPID int
+	if err := tx.QueryRowContext(ctx, `SELECT pg_backend_pid()`).Scan(&holderPID); err != nil {
+		t.Fatal(err)
+	}
+	var lockedID int64
+	if err := tx.QueryRowContext(ctx, `SELECT id FROM exploration_nodes WHERE id=$1 AND exploration_id=$2 FOR UPDATE`, child, expID).Scan(&lockedID); err != nil {
+		t.Fatal(err)
+	}
+
+	discardErr := make(chan error, 1)
+	go func() {
+		discardErr <- es.DiscardOpenIntent(child)
+	}()
+
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		var waiting bool
+		if err := d.QueryRowContext(ctx, `SELECT EXISTS (
+			SELECT 1 FROM pg_stat_activity WHERE datname=current_database()
+			AND $1=ANY(pg_blocking_pids(pid)))`, holderPID).Scan(&waiting); err != nil {
+			t.Fatal(err)
+		}
+		if waiting {
+			break
+		}
+		select {
+		case err := <-discardErr:
+			t.Fatalf("DiscardOpenIntent finished while exploration_nodes lock was held: %v", err)
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		case <-ticker.C:
+		}
+	}
+
+	// Now delete activity and the node in CancelIntent's order — must not deadlock.
+	if _, err := tx.ExecContext(ctx, `DELETE FROM activity WHERE exploration_id=$1 AND node_id=$2`, expID, child); err != nil {
+		t.Fatalf("activity delete deadlocked or failed: %v", err)
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM exploration_nodes WHERE id=$1 AND exploration_id=$2`, child, expID); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case err := <-discardErr:
+		if err != nil {
+			t.Fatalf("DiscardOpenIntent after concurrent hard delete returned error: %v", err)
+		}
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+
+	// A claimed (non-open) intent must still be rejected without deleting its activity.
+	runningIntent := mustIntent(t, es, "running")
+	if _, err := es.AppendActivity(Activity{NodeID: &runningIntent, Worker: "system", Kind: "text", Summary: "keep"}); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := es.ClaimIntent(runningIntent, "worker"); err != nil || !ok {
+		t.Fatalf("claim runningIntent: %v %v", ok, err)
+	}
+	if err := es.DiscardOpenIntent(runningIntent); err == nil {
+		t.Fatal("DiscardOpenIntent unexpectedly succeeded for running intent")
+	}
+	var actCount int
+	if err := d.QueryRow(`SELECT count(*) FROM activity WHERE exploration_id=$1 AND node_id=$2`, expID, runningIntent).Scan(&actCount); err != nil || actCount != 1 {
+		t.Fatalf("running intent activity count=%d err=%v, want 1", actCount, err)
 	}
 }

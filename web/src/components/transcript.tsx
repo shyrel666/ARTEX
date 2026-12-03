@@ -17,6 +17,7 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import { api } from "@/lib/api";
+import { truncateApprovalPreview } from "@/lib/approval-preview";
 import { Markdown } from "@/components/markdown";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -253,7 +254,7 @@ function InterceptCard({
   }
 
   const inputStr = detail?.input
-    ? JSON.stringify(detail.input).slice(0, 200)
+    ? truncateApprovalPreview(JSON.stringify(detail.input))
     : null;
 
   const row = pending ? { ...pending, status: decided || pending.status, conv_title: "", conv_agent_key: "", rule_name: "" } : null;

@@ -20,6 +20,13 @@ EXCEPTION WHEN others THEN
 END;
 $$ LANGUAGE plpgsql IMMUTABLE STRICT;
 
+-- 任务范围将映射 IPv6 视为 IPv4，保留网段的前缀长度。
+CREATE OR REPLACE FUNCTION task_scope_inet(addr inet) RETURNS inet AS $$
+    SELECT CASE WHEN addr <<= '::ffff:0:0/96'::cidr THEN
+        set_masklen('0.0.0.0'::inet + (host(addr)::inet - '::ffff:0:0'::inet), masklen(addr) - 96)
+    ELSE addr END;
+$$ LANGUAGE sql IMMUTABLE STRICT;
+
 -- =====================================================================
 -- A. 资产层：companies / assets / company_scope
 -- =====================================================================
@@ -944,6 +951,11 @@ CREATE TABLE IF NOT EXISTS tools (
     deferred    BOOLEAN NOT NULL DEFAULT false,
     updated_at  TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+UPDATE tools SET agents='[]'::jsonb WHERE agents='null'::jsonb;
+UPDATE tools SET schema=jsonb_set(schema, '{required}', '["key"]'::jsonb)
+    WHERE system AND key='update_custom_tool' AND schema->'required'='["key","kind"]'::jsonb;
+UPDATE tools SET schema=jsonb_set(schema, '{required}', '["id"]'::jsonb)
+    WHERE system AND key='update_mcp' AND schema->'required'='["id","name","transport"]'::jsonb;
 DROP TRIGGER IF EXISTS trg_tools_upd ON tools;
 CREATE TRIGGER trg_tools_upd BEFORE UPDATE ON tools
     FOR EACH ROW EXECUTE FUNCTION set_updated_at();
@@ -1036,6 +1048,7 @@ CREATE TABLE IF NOT EXISTS intercept_rules (
     enabled         BOOLEAN NOT NULL DEFAULT true,
     priority        INTEGER NOT NULL DEFAULT 0,
     match_target    TEXT NOT NULL CHECK (match_target IN ('tool_name', 'tool_input')),
+    match_fields    JSONB NOT NULL DEFAULT '[]'::jsonb,
     match_type      TEXT NOT NULL CHECK (match_type IN ('string', 'regex')),
     pattern         TEXT NOT NULL,
     action          TEXT NOT NULL CHECK (action IN ('allow', 'deny', 'ask')),
@@ -1046,6 +1059,8 @@ CREATE TABLE IF NOT EXISTS intercept_rules (
     created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+ALTER TABLE intercept_rules ADD COLUMN IF NOT EXISTS match_fields JSONB NOT NULL DEFAULT '[]'::jsonb;
+ALTER TABLE intercept_rules ADD COLUMN IF NOT EXISTS tool_scope TEXT NOT NULL DEFAULT '';
 DROP TRIGGER IF EXISTS trg_intercept_rules_upd ON intercept_rules;
 CREATE TRIGGER trg_intercept_rules_upd BEFORE UPDATE ON intercept_rules
     FOR EACH ROW EXECUTE FUNCTION set_updated_at();

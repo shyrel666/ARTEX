@@ -1,6 +1,7 @@
 package db
 
 import (
+	"context"
 	"database/sql"
 	"sort"
 )
@@ -13,17 +14,19 @@ type DirectSourceStore struct {
 	Store *ExplorationStore
 }
 
+const directSourcesFrom = `
+FROM tasks owner
+JOIN task_relations relation ON relation.task_id=owner.id
+JOIN tasks source ON source.id=relation.source_task_id AND source.deleted_at IS NULL
+WHERE owner.exploration_id=$1 AND owner.deleted_at IS NULL`
+
 // DirectSourceStores resolves the live, direct task relations for this
 // exploration. It deliberately queries on every call: relations disappear when
 // a source task is deleted, and inherited context must not retain stale rows.
 // Sources of a source are never expanded.
 func (s *ExplorationStore) DirectSourceStores() ([]DirectSourceStore, error) {
 	rows, err := s.db.Query(`
-SELECT source.id, source.exploration_id, source.description, source.goal, source.status
-FROM tasks owner
-JOIN task_relations relation ON relation.task_id=owner.id
-JOIN tasks source ON source.id=relation.source_task_id AND source.deleted_at IS NULL
-WHERE owner.exploration_id=$1 AND owner.deleted_at IS NULL
+SELECT source.id, source.exploration_id, source.description, source.goal, source.status`+directSourcesFrom+`
 ORDER BY relation.created_at, source.id`, s.expID)
 	if err != nil {
 		return nil, err
@@ -38,6 +41,45 @@ ORDER BY relation.created_at, source.id`, s.expID)
 		out = append(out, DirectSourceStore{Task: source, Store: s.db.Exploration(source.ExplorationID)})
 	}
 	return out, rows.Err()
+}
+
+// DirectSourceGraphPage reads both bounded slices and the direct source relation
+// in one snapshot so digest references and intent visibility can be checked together.
+func (s *ExplorationStore) DirectSourceGraphPage(ctx context.Context, sourceTaskID int64, nodeLimit, edgeLimit int) ([]*Node, []Edge, error) {
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true, Isolation: sql.LevelRepeatableRead})
+	if err != nil {
+		return nil, nil, err
+	}
+	defer tx.Rollback()
+	const source = `(SELECT source.exploration_id` + directSourcesFrom + ` AND source.id=$2)`
+	rows, err := tx.QueryContext(ctx, `SELECT `+nodeCols+` FROM exploration_nodes
+		WHERE exploration_id=`+source+` ORDER BY id LIMIT $3`, s.expID, sourceTaskID, nodeLimit)
+	if err != nil {
+		return nil, nil, err
+	}
+	nodes, err := scanNodes(rows)
+	rows.Close()
+	if err != nil {
+		return nil, nil, err
+	}
+	rows, err = tx.QueryContext(ctx, `SELECT src_id, rel, dst_id FROM exploration_edges
+		WHERE exploration_id=`+source+` LIMIT $3`, s.expID, sourceTaskID, edgeLimit)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer rows.Close()
+	var edges []Edge
+	for rows.Next() {
+		var edge Edge
+		if err := rows.Scan(&edge.From, &edge.Rel, &edge.To); err != nil {
+			return nil, nil, err
+		}
+		edges = append(edges, edge)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, nil, err
+	}
+	return nodes, edges, tx.Commit()
 }
 
 // TaskID returns the live task bound to this exploration. Explorations created
@@ -78,6 +120,11 @@ func inheritedIntentTerminal(state string) bool {
 	default:
 		return false
 	}
+}
+
+// VisibleToLinkedTask applies the source-task boundary to a node in a read snapshot.
+func (n *Node) VisibleToLinkedTask() bool {
+	return n != nil && (n.Kind != KindIntent || inheritedIntentTerminal(n.State))
 }
 
 // ListByKindWithSources returns local nodes followed by nodes from each direct
@@ -173,7 +220,7 @@ func (s *ExplorationStore) GetNodeWithSources(id int64) (*Node, error) {
 			return nil, err
 		}
 		if node != nil {
-			if node.Kind == KindIntent && !inheritedIntentTerminal(node.State) {
+			if !node.VisibleToLinkedTask() {
 				continue
 			}
 			return markInheritedNode(node, source.Task.TaskID), nil

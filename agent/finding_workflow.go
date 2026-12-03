@@ -16,14 +16,21 @@ const findingIDGuidance = "\n\n**漏洞编号约定**：finding_id 是独立漏�
 var FindingTrafficBindingEnabled func() bool
 
 func findingTrafficBindingEnabled() bool {
-	return FindingTrafficBindingEnabled != nil && FindingTrafficBindingEnabled()
+	globalHooksMu.RLock()
+	fn := FindingTrafficBindingEnabled
+	globalHooksMu.RUnlock()
+	return fn != nil && fn()
 }
 
 // Applied after ToolResolve: user descriptions and prompts remain intact, while
 // all actual reporters (including Planner and custom chat agents) see the same
 // API contract. Disabled/unbound tools are never reintroduced here.
 func findingWorkflowTools(agentKey string, tools []actool.CoreTool) ([]actool.CoreTool, string) {
-	if !findingTrafficBindingEnabled() {
+	return findingWorkflowToolsWith(findingTrafficBindingEnabled, agentKey, tools)
+}
+
+func findingWorkflowToolsWith(enabledFn func() bool, agentKey string, tools []actool.CoreTool) ([]actool.CoreTool, string) {
+	if enabledFn == nil || !enabledFn() {
 		out := make([]actool.CoreTool, 0, len(tools))
 		for _, tool := range tools {
 			if tool.Name() == "bind_finding_traffic" {

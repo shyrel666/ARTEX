@@ -1,7 +1,6 @@
 package server
 
 import (
-	"context"
 	"strings"
 	"testing"
 
@@ -12,35 +11,23 @@ import (
 // to the actual configuration state: nothing configured vs. configured-but-not-
 // activated must read differently so the user knows what to do.
 func TestChatUnavailableReasonDistinguishesStates(t *testing.T) {
-	m, err := NewManager(t.TempDir(), "")
-	if err != nil {
-		t.Skipf("postgres unavailable (%v) — skipping", err)
-	}
-	defer m.Close()
-	td := t.TempDir()
-	s := New(context.Background(), m, td, td, td)
-
-	// Start from a clean profile table; other tests in the shared DB may have left rows.
-	existing, _ := m.pg.ListProfiles()
-	for _, p := range existing {
-		if p.IsDefault {
-			// The active profile cannot be deleted directly; clear the flag first.
-			_, _ = m.pg.Exec(`UPDATE llm_profiles SET is_default=false WHERE id=$1`, p.ID)
-		}
-		_ = m.pg.DeleteProfile(p.ID)
-	}
+	useIsolatedServerSchema(t)
+	m := openRouteTestManager(t)
+	s := newRouteTestServer(t, m)
+	defer s.Close()
 
 	if reason := s.chatUnavailableReason(); !strings.Contains(reason, "尚未配置") {
 		t.Fatalf("no-profile reason=%q, want 尚未配置", reason)
 	}
 
-	id, err := m.pg.SaveProfile(&db.LLMProfile{Name: "p1", Format: "anthropic", Model: "claude-x", APIKey: "sk-test"})
+	id, err := m.pg.SaveProfile(&db.LLMProfile{Name: "p1", Format: "anthropic", Model: "claude-x", APIKey: "sk-test", BaseURL: "http://127.0.0.1:1"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		_, _ = m.pg.Exec(`UPDATE llm_profiles SET is_default=false WHERE id=$1`, id)
-		_ = m.pg.DeleteProfile(id)
+		_, err := m.pg.Exec(`UPDATE llm_profiles SET is_default=false WHERE id=$1`, id)
+		checkCleanup(t, "deactivate fixture profile", err)
+		checkCleanup(t, "delete fixture profile", m.pg.DeleteProfile(id))
 	})
 
 	// Profile exists but is not activated.
@@ -62,13 +49,9 @@ func TestChatUnavailableReasonDistinguishesStates(t *testing.T) {
 // agent even when NO global profile is active, so the send precheck stops
 // rejecting it with "LLM 未配置".
 func TestResolveChatAgentHonoursConversationProfile(t *testing.T) {
-	m, err := NewManager(t.TempDir(), "")
-	if err != nil {
-		t.Skipf("postgres unavailable (%v) — skipping", err)
-	}
-	defer m.Close()
-	td := t.TempDir()
-	s := New(context.Background(), m, td, td, td)
+	m := openRouteTestManager(t)
+	s := newRouteTestServer(t, m)
+	defer s.Close()
 
 	// Force the global fallback to nil so a non-nil result can ONLY come from the
 	// conversation's own profile — this is exactly the situation the user hit
@@ -77,11 +60,11 @@ func TestResolveChatAgentHonoursConversationProfile(t *testing.T) {
 	s.chatAgent = nil
 	s.cfgMu.Unlock()
 
-	id, err := m.pg.SaveProfile(&db.LLMProfile{Name: "conv-pick", Format: "anthropic", Model: "claude-x", APIKey: "sk-test"})
+	id, err := m.pg.SaveProfile(&db.LLMProfile{Name: "conv-pick", Format: "anthropic", Model: "claude-x", APIKey: "sk-test", BaseURL: "http://127.0.0.1:1"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = m.pg.DeleteProfile(id) })
+	t.Cleanup(func() { checkCleanup(t, "delete fixture profile", m.pg.DeleteProfile(id)) })
 
 	// A conversation that pinned this profile resolves a chat agent despite the
 	// nil global fallback; without the fix the send precheck rejected it outright.

@@ -45,9 +45,11 @@ func newRetestServer(t *testing.T) (*Server, int64) {
 		t.Fatal(err)
 	}
 	td := t.TempDir()
-	ctx, cancel := context.WithCancel(context.Background())
-	s := &Server{ctx: ctx, m: &Manager{pg: pg, dir: td, tasks: map[string]*Task{}},
+	t.Cleanup(func() { checkCleanup(t, "close retest database", pg.Close()) })
+	ctx, cancel := context.WithCancelCause(t.Context())
+	s := &Server{ctx: ctx, cancel: cancel, m: &Manager{pg: pg, dir: td, tasks: map[string]*Task{}},
 		chatBusy: map[string]bool{}, chatCancel: map[string]context.CancelCauseFunc{}}
+	t.Cleanup(s.Close)
 	if err := s.seedFindingRetester(); err != nil {
 		t.Fatal(err)
 	}
@@ -55,19 +57,19 @@ func newRetestServer(t *testing.T) (*Server, int64) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	oldAugment, oldResolve, oldPrompt := agent.ToolAugment, agent.ToolResolve, agent.PromptOverride
+	preserveTestAgentHooks(t)
 	agent.ToolAugment = func(context.Context, string) ([]actool.CoreTool, agent.DeferredInfo, func()) {
 		return s.findingRetestTools(), agent.DeferredInfo{}, func() {}
 	}
 	agent.ToolResolve = nil
 	agent.PromptOverride = func(string) (string, bool) { return agent.RetesterDefaultPrompt, true }
 	t.Cleanup(func() {
-		cancel()
+		s.Close()
 		waitRetestIdle(t, s)
-		agent.ToolAugment, agent.ToolResolve, agent.PromptOverride = oldAugment, oldResolve, oldPrompt
-		_, _ = pg.Exec(`DELETE FROM conversations WHERE id IN (SELECT conversation_id FROM finding_retests WHERE finding_id=$1)`, fid)
-		_, _ = pg.DeleteFinding(fid)
-		pg.Close()
+		_, err := pg.Exec(`DELETE FROM conversations WHERE id IN (SELECT conversation_id FROM finding_retests WHERE finding_id=$1)`, fid)
+		checkCleanup(t, "delete retest conversations", err)
+		_, err = pg.DeleteFinding(fid)
+		checkCleanup(t, "delete retest finding", err)
 	})
 	return s, fid
 }

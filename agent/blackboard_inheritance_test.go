@@ -12,6 +12,13 @@ import (
 	actool "github.com/Autumn-27/norma/tool"
 )
 
+func checkBlackboardCleanup(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Errorf("clean up blackboard test: %v", err)
+	}
+}
+
 func callReadJSON(t *testing.T, tool actool.CoreTool, input string) any {
 	t.Helper()
 	result, err := tool.Call(context.Background(), json.RawMessage(input), nil)
@@ -27,14 +34,14 @@ func callReadJSON(t *testing.T, tool actool.CoreTool, input string) any {
 
 func TestGraphOverviewExpandsAssociatedCompanyScope(t *testing.T) {
 	d := testDB(t)
-	defer d.Close()
+	t.Cleanup(func() { checkBlackboardCleanup(t, d.Close()) })
 
 	companies := d.Companies()
 	companyID, _, err := companies.UpsertCompany(fmt.Sprintf("overview-scope-%d", time.Now().UnixNano()), "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = companies.DeleteCompany(companyID) })
+	t.Cleanup(func() { checkBlackboardCleanup(t, companies.DeleteCompany(companyID)) })
 
 	domain := fmt.Sprintf("overview-scope-%d.invalid", companyID)
 	ip := fmt.Sprintf("2001:db8:%x::42", companyID%0xffff)
@@ -57,7 +64,10 @@ func TestGraphOverviewExpandsAssociatedCompanyScope(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _, _ = assets.DeleteByIDs([]int64{assetID}) })
+	t.Cleanup(func() {
+		_, err := assets.DeleteByIDs([]int64{assetID})
+		checkBlackboardCleanup(t, err)
+	})
 
 	task, err := d.CreateTaskWithOptions("company context", "read configured scope", db.TaskCreateOptions{
 		CompanyIDs: []int64{companyID},
@@ -65,7 +75,7 @@ func TestGraphOverviewExpandsAssociatedCompanyScope(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = d.DeleteTask(task.ID) })
+	t.Cleanup(func() { checkBlackboardCleanup(t, d.DeleteTask(task.ID)) })
 
 	tools := NewToolSet(d.Exploration(task.ExplorationID), "planner")
 	tools.SetTaskID(task.ID)
@@ -142,7 +152,7 @@ func TestGraphOverviewExpandsAssociatedCompanyScope(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = d.DeleteTask(disabledTask.ID) })
+	t.Cleanup(func() { checkBlackboardCleanup(t, d.DeleteTask(disabledTask.ID)) })
 	disabledTools := NewToolSet(d.Exploration(disabledTask.ExplorationID), "planner")
 	disabledTools.SetTaskID(disabledTask.ID)
 	disabledTools.SetCoverageEnabled(false)
@@ -185,25 +195,23 @@ func companiesName(t *testing.T, companies *db.CompanyStore, companyID int64) st
 
 func TestBlackboardToolsReadDirectSources(t *testing.T) {
 	d := testDB(t)
-	defer d.Close()
+	t.Cleanup(func() { checkBlackboardCleanup(t, d.Close()) })
 
 	grand, err := d.CreateTask("grand", "grand goal", nil, 0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { checkBlackboardCleanup(t, d.DeleteTask(grand.ID)) })
 	source, err := d.CreateTaskWithOptions("source", "source goal", db.TaskCreateOptions{SourceTaskIDs: []int64{grand.ID}})
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { checkBlackboardCleanup(t, d.DeleteTask(source.ID)) })
 	current, err := d.CreateTaskWithOptions("current", "current goal", db.TaskCreateOptions{SourceTaskIDs: []int64{source.ID}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() {
-		_ = d.DeleteTask(current.ID)
-		_ = d.DeleteTask(source.ID)
-		_ = d.DeleteTask(grand.ID)
-	})
+	t.Cleanup(func() { checkBlackboardCleanup(t, d.DeleteTask(current.ID)) })
 
 	grandStore := d.Exploration(grand.ExplorationID)
 	sourceStore := d.Exploration(source.ExplorationID)
@@ -250,7 +258,10 @@ func TestBlackboardToolsReadDirectSources(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _, _ = assets.DeleteByIDs([]int64{assetID}) })
+	t.Cleanup(func() {
+		_, err := assets.DeleteByIDs([]int64{assetID})
+		checkBlackboardCleanup(t, err)
+	})
 	if _, err := sourceStore.AddNode(db.KindFact, map[string]any{"summary": "source host anchor"}, 0, "confirmed", "worker", []int64{assetID}); err != nil {
 		t.Fatal(err)
 	}
@@ -369,13 +380,13 @@ func TestBlackboardToolsReadDirectSources(t *testing.T) {
 // model which ids it deferred, after de-duplicating and dropping invalid ids.
 func TestGetWorkerTraceStepIDsDegradeGracefully(t *testing.T) {
 	d := testDB(t)
-	defer d.Close()
+	t.Cleanup(func() { checkBlackboardCleanup(t, d.Close()) })
 
 	task, err := d.CreateTask("trace-cap", "goal", nil, 0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = d.DeleteTask(task.ID) })
+	t.Cleanup(func() { checkBlackboardCleanup(t, d.DeleteTask(task.ID)) })
 	store := d.Exploration(task.ExplorationID)
 	intent, err := store.AddIntent(map[string]any{"summary": "cap work"}, 1, nil, "planner")
 	if err != nil {

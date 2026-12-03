@@ -112,6 +112,29 @@ func TestInterceptDetails(t *testing.T) {
 			t.Fatal("timeout action lost")
 		}
 	})
+	t.Run("confirmed pre-dispatch cancellation wins against a synthetic result", func(t *testing.T) {
+		for _, early := range []bool{true, false} {
+			id := create(t, &InterceptAudit{RunID: "r", ToolUseID: "c", Correlation: "exact"})
+			if _, err := d.ResolveIntercept(id, "allowed", "allow", "fixture"); err != nil {
+				t.Fatal(err)
+			}
+			if early {
+				if err := d.CompleteIntercept(id, "r", "c", "unknown", "fixture", false); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := d.MarkInterceptNotExecuted(id); err != nil {
+				t.Fatal(err)
+			}
+			if err := d.CompleteIntercept(id, "r", "c", "failed", "fixture", false); err != nil {
+				t.Fatal(err)
+			}
+			got, err := d.GetInterceptDetail(id)
+			if err != nil || got.Audit.ExecutionStatus != "not_executed" {
+				t.Fatalf("%+v %v", got, err)
+			}
+		}
+	})
 	t.Run("archive compatibility", func(t *testing.T) {
 		for _, legacy := range []bool{true, false} {
 			id := create(t, &InterceptAudit{InitialAction: "ask", ExecutionStatus: "not_started"})

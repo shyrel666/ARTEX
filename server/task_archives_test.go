@@ -1,7 +1,6 @@
 package server
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -12,11 +11,7 @@ import (
 )
 
 func TestTaskArchiveAPIQueueListAndLimits(t *testing.T) {
-	m, err := NewManager(t.TempDir(), "")
-	if err != nil {
-		t.Skipf("postgres unavailable (%v) - skipping", err)
-	}
-	defer m.Close()
+	m := openRouteTestManager(t)
 	task, err := m.CreateTask("archive api", "verify 202", nil, 0, 0)
 	if err != nil {
 		t.Fatal(err)
@@ -25,18 +20,13 @@ func TestTaskArchiveAPIQueueListAndLimits(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() {
-		_, _ = m.pg.Exec(`DELETE FROM task_archives WHERE task_id=$1`, taskID)
-		_ = m.pg.DeleteTask(taskID)
-	}()
-
-	// Start with an already-cancelled context so the background archive worker
-	// exits before these route-contract assertions enqueue work.
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	dataDir := t.TempDir()
-	s := New(ctx, m, dataDir, dataDir, dataDir)
-	s.archiveWG.Wait()
+	t.Cleanup(func() {
+		_, err := m.pg.Exec(`DELETE FROM task_archives WHERE task_id=$1`, taskID)
+		checkCleanup(t, "delete fixture archives", err)
+		checkCleanup(t, "delete archive fixture task", m.pg.DeleteTask(taskID))
+	})
+	s := newRouteTestServer(t, m)
+	defer s.Close()
 	token, err := signJWT(s.jwtKey)
 	if err != nil {
 		t.Fatal(err)

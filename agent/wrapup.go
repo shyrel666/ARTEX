@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"context"
 	"strings"
 
 	"github.com/Autumn-27/norma/harness"
@@ -68,8 +69,12 @@ func WrapupTurnsDefault(agentKey string) int {
 // resolveWrapup returns the effective wrap-up prompt: the DB override (if set and
 // non-empty) over the built-in default.
 func resolveWrapup(agentKey string) string {
-	if WrapupOverride != nil {
-		if t, ok := WrapupOverride(agentKey); ok && strings.TrimSpace(t) != "" {
+	return resolveWrapupCtx(context.Background(), agentKey)
+}
+
+func resolveWrapupCtx(ctx context.Context, agentKey string) string {
+	if fn := effectiveHooks(ctx).WrapupOverride; fn != nil {
+		if t, ok := fn(agentKey); ok && strings.TrimSpace(t) != "" {
 			return t
 		}
 	}
@@ -79,8 +84,12 @@ func resolveWrapup(agentKey string) string {
 // resolveWrapupTurns returns the effective wrap-up turn budget: a positive DB
 // override over the built-in per-agent default.
 func resolveWrapupTurns(agentKey string) int {
-	if WrapupMaxTurnsOverride != nil {
-		if v, ok := WrapupMaxTurnsOverride(agentKey); ok && v > 0 {
+	return resolveWrapupTurnsCtx(context.Background(), agentKey)
+}
+
+func resolveWrapupTurnsCtx(ctx context.Context, agentKey string) int {
+	if fn := effectiveHooks(ctx).WrapupMaxTurnsOverride; fn != nil {
+		if v, ok := fn(agentKey); ok && v > 0 {
 			return v
 		}
 	}
@@ -92,10 +101,14 @@ func resolveWrapupTurns(agentKey string) int {
 // a user can't edit away the "stop probing" guardrail. Resolved fresh each run
 // (reads DB live), so edits apply on the next run without a restart.
 func wrapupSettlement(agentKey string, disabledTools []string) *harness.Settlement {
+	return wrapupSettlementCtx(context.Background(), agentKey, disabledTools)
+}
+
+func wrapupSettlementCtx(ctx context.Context, agentKey string, disabledTools []string) *harness.Settlement {
 	return &harness.Settlement{
-		Prompt:        resolveWrapup(agentKey),
+		Prompt:        resolveWrapupCtx(ctx, agentKey),
 		DisabledTools: disabledTools,
-		MaxTurns:      resolveWrapupTurns(agentKey),
+		MaxTurns:      resolveWrapupTurnsCtx(ctx, agentKey),
 	}
 }
 
@@ -129,8 +142,12 @@ func TaskTimeoutWrapupDefault(agentKey string) string {
 // resolveTaskTimeoutWrapup：DB 覆盖(非空) > 内置默认。空串表示该 agent 无任务超时词
 // （非 worker/planner），此时调用方应回退 per-run 词。
 func resolveTaskTimeoutWrapup(agentKey string) string {
-	if WrapupTaskTimeoutOverride != nil {
-		if t, ok := WrapupTaskTimeoutOverride(agentKey); ok && strings.TrimSpace(t) != "" {
+	return resolveTaskTimeoutWrapupCtx(context.Background(), agentKey)
+}
+
+func resolveTaskTimeoutWrapupCtx(ctx context.Context, agentKey string) string {
+	if fn := effectiveHooks(ctx).WrapupTaskTimeoutOverride; fn != nil {
+		if t, ok := fn(agentKey); ok && strings.TrimSpace(t) != "" {
 			return t
 		}
 	}
@@ -138,12 +155,16 @@ func resolveTaskTimeoutWrapup(agentKey string) string {
 }
 
 func resolveTaskTimeoutTurns(agentKey string) int {
-	if WrapupTaskTimeoutTurnsOverride != nil {
-		if v, ok := WrapupTaskTimeoutTurnsOverride(agentKey); ok && v > 0 {
+	return resolveTaskTimeoutTurnsCtx(context.Background(), agentKey)
+}
+
+func resolveTaskTimeoutTurnsCtx(ctx context.Context, agentKey string) int {
+	if fn := effectiveHooks(ctx).WrapupTaskTimeoutTurnsOverride; fn != nil {
+		if v, ok := fn(agentKey); ok && v > 0 {
 			return v
 		}
 	}
-	return resolveWrapupTurns(agentKey) // 默认沿用 per-run 轮数
+	return resolveWrapupTurnsCtx(ctx, agentKey) // 默认沿用 per-run 轮数
 }
 
 // wrapupSettlementForTask builds settlement for a worker/planner run that is aware
@@ -154,19 +175,23 @@ func resolveTaskTimeoutTurns(agentKey string) int {
 //
 // 交给 harness 的 PromptByReason 在收尾时按【实际】reason 现场挑，无 build 时错配。
 func wrapupSettlementForTask(agentKey string, disabledTools []string, clamped bool) *harness.Settlement {
-	perRun := resolveWrapup(agentKey)
+	return wrapupSettlementForTaskCtx(context.Background(), agentKey, disabledTools, clamped)
+}
+
+func wrapupSettlementForTaskCtx(ctx context.Context, agentKey string, disabledTools []string, clamped bool) *harness.Settlement {
+	perRun := resolveWrapupCtx(ctx, agentKey)
 	st := &harness.Settlement{
 		Prompt:        perRun, // 兜底(也是非 clamped 时两种 reason 的取值)
 		DisabledTools: disabledTools,
-		MaxTurns:      resolveWrapupTurns(agentKey),
+		MaxTurns:      resolveWrapupTurnsCtx(ctx, agentKey),
 	}
 	if clamped {
-		if tt := resolveTaskTimeoutWrapup(agentKey); tt != "" {
+		if tt := resolveTaskTimeoutWrapupCtx(ctx, agentKey); tt != "" {
 			st.PromptByReason = map[harness.TerminalReason]string{
 				harness.ReasonTimeout:  tt,     // 任务到点
 				harness.ReasonMaxTurns: perRun, // 步数先耗尽、任务还剩时间
 			}
-			st.MaxTurns = resolveTaskTimeoutTurns(agentKey)
+			st.MaxTurns = resolveTaskTimeoutTurnsCtx(ctx, agentKey)
 		}
 	}
 	return st

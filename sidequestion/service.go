@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 
+	"github.com/Autumn-27/artex/internal/llmusage"
 	"github.com/Autumn-27/norma/llm"
 )
 
@@ -19,10 +20,17 @@ type Answer struct {
 	ToolUse bool
 }
 
+// streamCompleted accepts providers that announce completion in a delta.
+func streamCompleted(ev llm.StreamEvent) bool {
+	return ev.Type == llm.SEMessageStop || (ev.Type == llm.SEMessageDelta && ev.StopReason != "")
+}
+
 func (s SideQuestionService) Answer(ctx context.Context, req llm.CompletionRequest, streaming bool, update func(Answer)) (out Answer, err error) {
 	if streaming {
+		streamCtx, meter := llmusage.WithStream(ctx)
+		var usage llm.Usage
 		complete := false
-		for ev, streamErr := range s.Provider.Stream(ctx, req) {
+		for ev, streamErr := range s.Provider.Stream(streamCtx, req) {
 			if streamErr != nil {
 				err = streamErr
 				break
@@ -32,11 +40,14 @@ func (s SideQuestionService) Answer(ctx context.Context, req llm.CompletionReque
 				out.Text += ev.Text
 			case llm.SEToolUseStart:
 				out.ToolUse = true
-			case llm.SEMessageStart, llm.SEMessageDelta:
-				out.Usage.Add(ev.Usage)
-			case llm.SEMessageStop:
-				complete = true
+			case llm.SEMessageStart:
+				meter.Add(&usage, ev.Usage)
+				out.Usage = usage
+			case llm.SEMessageDelta:
+				meter.Add(&usage, ev.Usage)
+				out.Usage = meter.Total(usage)
 			}
+			complete = complete || streamCompleted(ev)
 			if update != nil {
 				update(out)
 			}
@@ -45,6 +56,7 @@ func (s SideQuestionService) Answer(ctx context.Context, req llm.CompletionReque
 				break
 			}
 		}
+		out.Usage = meter.Total(usage)
 		if err == nil && !complete {
 			err = errors.New("模型响应中断，请重新提问")
 		}

@@ -139,3 +139,35 @@ func TestInterceptApprovalFilters(t *testing.T) {
 		}
 	}
 }
+
+func TestInterceptRuleMatchFieldsPersistence(t *testing.T) {
+	d, err := Open(testDSN(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = d.Close() })
+
+	rule, err := d.CreateInterceptRule("field fixture", "tool_input", "regex", `^git status$`, "allow", "fixture", 10, true, false, 60, "deny", "command", "options.tag")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = d.DeleteInterceptRule(rule.ID) })
+	if !slices.Equal(rule.MatchFields, []string{"command", "options.tag"}) {
+		t.Fatalf("created match_fields=%v", rule.MatchFields)
+	}
+	rule.ToolScope = "Catalog"
+	rule, err = d.SaveInterceptRule(rule)
+	if err != nil || rule.ToolScope != "Catalog" {
+		t.Fatalf("saved scoped rule: %+v %v", rule, err)
+	}
+	updated, err := d.UpdateInterceptRule(rule.ID, rule.Name, rule.MatchTarget, rule.MatchType, rule.Pattern, rule.Action, rule.Message, rule.Priority, rule.Enabled, rule.TimeoutEnabled, rule.TimeoutSeconds, rule.TimeoutAction)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(updated.MatchFields) != 0 {
+		t.Fatalf("cleared match_fields=%v", updated.MatchFields)
+	}
+	if updated.ToolScope != "Catalog" {
+		t.Fatal("legacy rule update removed the tool scope")
+	}
+}

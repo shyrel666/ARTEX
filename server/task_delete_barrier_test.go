@@ -64,6 +64,66 @@ func TestAbortDeletePreservesExistingPause(t *testing.T) {
 	}
 }
 
+func TestStaleTaskCannotRegisterAfterDeletion(t *testing.T) {
+	old := &Task{ID: "42"}
+	live := &Task{ID: old.ID}
+	m := &Manager{tasks: map[string]*Task{old.ID: live}}
+	e := NewEngine(m)
+	if e.beginLiveTaskOperation(old) {
+		t.Fatal("stale task registered an operation on the replacement task")
+	}
+	if _, ok := e.inflight.Load(old.ID); ok {
+		t.Fatal("stale admission recreated the in-flight counter")
+	}
+	if !e.beginLiveTaskOperation(live) {
+		t.Fatal("registered task could not acquire its own operation")
+	}
+	e.decInflight(live.ID)
+}
+
+func TestTimeoutPersistsAfterDeleteBarrierRollsBack(t *testing.T) {
+	s, _ := newRetestServer(t)
+	task, err := s.m.CreateTask("timeout rollback", "fixture", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = s.m.DeleteTask(task.ID, DeleteTaskOptions{}) })
+	e := NewEngine(s.m)
+	if !e.BeginDelete(task.ID) {
+		t.Fatal("could not install delete barrier")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		e.settleTask(ctx, task)
+	}()
+	// Keep the barrier through entry to settlement so the first terminal
+	// write cannot be admitted. A committed deletion would cancel ctx.
+	for !e.isSettling(task.ID) {
+		select {
+		case <-ctx.Done():
+			t.Fatal("settlement did not start")
+		case <-time.After(time.Millisecond):
+		}
+	}
+	select {
+	case <-done:
+		t.Fatal("terminal write was abandoned before deletion resolved")
+	case <-time.After(25 * time.Millisecond):
+	}
+	e.AbortDelete(task.ID, false)
+	select {
+	case <-done:
+	case <-ctx.Done():
+		t.Fatal("settlement did not complete after delete rollback")
+	}
+	if got := s.m.TaskStatus(task.ID); got != "timeout" {
+		t.Fatalf("task status after rollback = %q, want timeout", got)
+	}
+}
+
 func TestBeginTaskDeleteSerializesWithLifecycleLock(t *testing.T) {
 	s := &Server{engine: NewEngine(nil)}
 	s.concMu.Lock()
@@ -190,16 +250,27 @@ func TestStopTaskCancelsRuntimeAndClearsLifecycleState(t *testing.T) {
 	e.started.Store(taskID, true)
 	e.lastAct.Store(taskID, int64(1))
 	e.paused.Store(taskID, true)
-	e.plannerRound.Store(taskID, 3)
+	e.nextPlannerRound(taskID)
 	e.coordStarted.Store(taskID, true)
 	e.deleteMu.RUnlock()
 
+	stream, unsubscribe := e.Broadcaster().Subscribe(taskID)
+	defer unsubscribe()
 	done := make(chan struct{})
 	runTaskRoutine(rt, func(ctx context.Context) {
 		<-ctx.Done()
 		close(done)
 	})
 	e.StopTask(taskID)
+
+	select {
+	case _, open := <-stream:
+		if open {
+			t.Fatal("deleted task sent an activity after StopTask")
+		}
+	default:
+		t.Fatal("task activity stream still open after StopTask")
+	}
 
 	select {
 	case <-done:
@@ -360,5 +431,36 @@ func TestCommittedTaskDeleteReturnsSuccessWithCleanupWarning(t *testing.T) {
 	}
 	if got.Deleted != "7" || !got.FilesDeleted || !strings.Contains(got.CleanupWarning, "cleanup incomplete") {
 		t.Fatalf("unexpected response: %+v", got)
+	}
+}
+
+func TestStreamActivitySendsSSERetryWhileDeletingAnd404WhenMissing(t *testing.T) {
+	task := &Task{ID: "7"}
+	m := &Manager{tasks: map[string]*Task{task.ID: task}}
+	s := &Server{ctx: context.Background(), m: m, engine: NewEngine(m)}
+	if !s.engine.BeginDelete(task.ID) {
+		t.Fatal("delete barrier should be installed")
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/api/exploration/activity/stream?task=7", nil)
+	rec := httptest.NewRecorder()
+	s.streamActivity(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("deleting task stream status=%d body=%s, want 200 SSE retry", rec.Code, rec.Body.String())
+	}
+	if ct := rec.Header().Get("Content-Type"); !strings.HasPrefix(ct, "text/event-stream") {
+		t.Fatalf("deleting task stream Content-Type=%q, want text/event-stream", ct)
+	}
+	if !strings.Contains(rec.Body.String(), "retry:") {
+		t.Fatalf("deleting task stream body=%q, want retry directive", rec.Body.String())
+	}
+
+	// Once the task is genuinely removed, streamActivity returns 404 so EventSource stops reconnecting.
+	delete(m.tasks, task.ID)
+	s.engine.AbortDelete(task.ID, false)
+	recGone := httptest.NewRecorder()
+	s.streamActivity(recGone, httptest.NewRequest(http.MethodGet, "/api/exploration/activity/stream?task=7", nil))
+	if recGone.Code != http.StatusNotFound {
+		t.Fatalf("missing task stream status=%d body=%s, want 404", recGone.Code, recGone.Body.String())
 	}
 }

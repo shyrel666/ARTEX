@@ -168,7 +168,17 @@ func (s *Server) delegateToTask(ctx context.Context, in json.RawMessage, pick fu
 	}
 	tsx.SetNotify(t.Notify)         // 通用唤醒（无专用回调的写操作走它；读工具为 no-op）
 	tsx.SetNotifyHint(t.NotifyHint) // add_hint → 记一条「人新增了 N 条战略提示：…」触发并唤醒 planner
-	return pick(tsx).Call(ctx, inner, nil)
+	tool := pick(tsx)
+	if !tool.IsReadOnly(inner) {
+		if !s.engine.beginLiveTaskOperation(t) {
+			return actool.Errorf("任务正在删除"), nil
+		}
+		defer s.engine.decInflight(t.ID)
+		if err := ctx.Err(); err != nil {
+			return actool.Errorf(err.Error()), nil
+		}
+	}
+	return tool.Call(ctx, inner, nil)
 }
 
 // --- tools ---
@@ -442,11 +452,15 @@ func (s *Server) toolUpdateFindingReport() actool.CoreTool {
 			if nodeID <= 0 {
 				return actool.Errorf("finding_id 无效"), nil
 			}
-			n, err := s.m.pg.SetFindingReportVersionByNodeID(ctx, nodeID, a.Report, a.EvidenceVersion)
+			taskID := agent.RunInfoFrom(ctx).TaskID
+			n, err := s.m.pg.SetFindingReportVersionByNodeIDForTask(ctx, nodeID, taskID, a.Report, a.EvidenceVersion)
 			if err != nil {
 				return actool.Errorf(err.Error()), nil
 			}
 			if n == 0 {
+				if taskID > 0 {
+					return actool.Errorf("当前任务只能修改自己登记的漏洞报告"), nil
+				}
 				return actool.Errorf(fmt.Sprintf("未找到 finding_id=%d 对应的漏洞记录(先用 report_finding 登记)", nodeID)), nil
 			}
 			return actool.Text(fmt.Sprintf("finding %d report updated (%d chars)", nodeID, len(a.Report))), nil
@@ -455,16 +469,7 @@ func (s *Server) toolUpdateFindingReport() actool.CoreTool {
 
 // deriveTaskStatus mirrors listTasks' status derivation for the list_tasks tool.
 func (s *Server) deriveTaskStatus(t *Task) string {
-	lifecycle := t.lifecycleSnapshot()
-	switch {
-	case isTerminalStatus(lifecycle.Status):
-		return lifecycle.Status
-	case lifecycle.Paused || s.engine.IsPaused(t.ID):
-		return "paused"
-	case s.engine.ReadyFor(t) && s.engine.Started(t.ID):
-		return "running"
-	}
-	return "created"
+	return s.resolvedTaskStatus(t)
 }
 
 // orchestrationToolSeeds seeds the cross-task tools into the tools table so they

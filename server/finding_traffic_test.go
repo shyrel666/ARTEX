@@ -26,7 +26,7 @@ func trafficEvidenceServer(t *testing.T) (*Server, *db.RecordedFinding, func(str
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { m.Close() })
+	t.Cleanup(func() { checkCleanup(t, "close evidence manager", m.Close()) })
 	m.traffic, err = traffic.Open(filepath.Join(m.dir, "traffic"), ":0")
 	if err != nil {
 		t.Fatal(err)
@@ -36,14 +36,13 @@ func trafficEvidenceServer(t *testing.T) (*Server, *db.RecordedFinding, func(str
 		t.Fatal(err)
 	}
 	tid, _ := strconv.ParseInt(task.ID, 10, 64)
-	t.Cleanup(func() { m.pg.Exec(`DELETE FROM task_archives WHERE task_id=$1`, tid); m.pg.DeleteTask(tid) })
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	s := New(ctx, m, t.TempDir(), t.TempDir(), t.TempDir())
-	s.archiveWG.Wait()
-	// The archive test below replaces the cancelled service context. Wait for
-	// the side-question snapshot writer too before reusing this fixture.
-	<-s.side.done
+	t.Cleanup(func() {
+		_, err := m.pg.Exec(`DELETE FROM task_archives WHERE task_id=$1`, tid)
+		checkCleanup(t, "delete fixture archives", err)
+		checkCleanup(t, "delete evidence fixture task", m.pg.DeleteTask(tid))
+	})
+	s := newRouteTestServer(t, m)
+	t.Cleanup(s.Close)
 	token, err := signJWT(s.jwtKey)
 	if err != nil {
 		t.Fatal(err)
@@ -79,13 +78,17 @@ func seedServerEvidenceFlow(t *testing.T, s *Server, id string, body []byte) {
 
 func TestFindingTrafficToolUpgradePreservesCustomization(t *testing.T) {
 	s, _, _ := trafficEvidenceServer(t)
+	defer s.Close()
 	pg := s.m.pg
 	worker, err := pg.GetAgentByKey("worker")
 	if err != nil || worker == nil {
 		t.Fatal("missing worker", err)
 	}
 	oldPrompt, _ := pg.CurrentPrompt(worker.ID)
-	t.Cleanup(func() { pg.SavePrompt(worker.ID, oldPrompt, "restore test fixture", "test") })
+	t.Cleanup(func() {
+		_, err := pg.SavePrompt(worker.ID, oldPrompt, "restore test fixture", "test")
+		checkCleanup(t, "restore fixture prompt", err)
+	})
 	if _, err := pg.SavePrompt(worker.ID, "USER CUSTOM PROMPT", "test", "test"); err != nil {
 		t.Fatal(err)
 	}
@@ -97,7 +100,7 @@ func TestFindingTrafficToolUpgradePreservesCustomization(t *testing.T) {
 		}
 		t.Cleanup(func() {
 			bindings, _ := json.Marshal(old.Agents)
-			pg.UpdateTool(old.Key, old.Description, old.Schema, bindings, old.Enabled)
+			checkCleanup(t, "restore fixture tool", pg.UpdateTool(old.Key, old.Description, old.Schema, bindings, old.Enabled))
 		})
 		if err := pg.UpdateTool(key, "user description", custom, json.RawMessage(`["worker"]`), false); err != nil {
 			t.Fatal(err)
@@ -142,6 +145,7 @@ func TestFindingTrafficToolUpgradePreservesCustomization(t *testing.T) {
 
 func TestFindingTrafficAPIAndExport(t *testing.T) {
 	s, f, req := trafficEvidenceServer(t)
+	defer s.Close()
 	body := bytes.Repeat([]byte{0, 255, 65, 66}, 5000)
 	for _, id := range []string{"a", "b", "c"} {
 		seedServerEvidenceFlow(t, s, id, body)
@@ -248,8 +252,8 @@ func TestFindingTrafficAPIAndExport(t *testing.T) {
 
 func TestFindingTrafficArchiveV3RoundTripAndRetry(t *testing.T) {
 	s, f, _ := trafficEvidenceServer(t)
-	ctx := context.Background()
-	s.ctx = ctx
+	defer s.Close()
+	ctx := s.ctx
 	body := []byte("evidence without original traffic\x00\xff")
 	seedServerEvidenceFlow(t, s, "original", body)
 	list, err := s.evidenceStore().Bind(ctx, f.FindingID, []db.TrafficRef{{TrafficID: "original", Role: "proof", Note: "keep note"}})
@@ -266,7 +270,7 @@ func TestFindingTrafficArchiveV3RoundTripAndRetry(t *testing.T) {
 		t.Fatal(err)
 	}
 	sid, _ := strconv.ParseInt(sharedTask.ID, 10, 64)
-	defer s.m.pg.DeleteTask(sid)
+	t.Cleanup(func() { checkCleanup(t, "delete shared evidence task", s.m.pg.DeleteTask(sid)) })
 	shared, err := s.evidenceStore().Record(ctx, db.RecordFindingInput{TaskID: sid, ExplorationID: sharedTask.ExpID, Summary: "shared", Severity: "low"}, []db.TrafficRef{{TrafficID: "original"}})
 	if err != nil {
 		t.Fatal(err)
@@ -359,6 +363,7 @@ func TestFindingTrafficArchiveV3RoundTripAndRetry(t *testing.T) {
 
 func TestFindingTrafficFailedReportDoesNotTrigger(t *testing.T) {
 	s, f, _ := trafficEvidenceServer(t)
+	defer s.Close()
 	finding, err := s.m.pg.GetFinding(f.FindingID)
 	if err != nil {
 		t.Fatal(err)
@@ -388,6 +393,7 @@ func TestFindingTrafficFailedReportDoesNotTrigger(t *testing.T) {
 
 func TestFindingTrafficUTF8SegmentsAndInheritedWrites(t *testing.T) {
 	s, f, req := trafficEvidenceServer(t)
+	defer s.Close()
 	ctx := context.Background()
 	text := strings.Repeat("中文证据🙂", 2000)
 	seedServerEvidenceFlow(t, s, "unicode", []byte(text))
@@ -431,7 +437,7 @@ func TestFindingTrafficUTF8SegmentsAndInheritedWrites(t *testing.T) {
 		t.Fatal(err)
 	}
 	cid, _ := strconv.ParseInt(child.ID, 10, 64)
-	defer s.m.pg.DeleteTask(cid)
+	t.Cleanup(func() { checkCleanup(t, "delete evidence task", s.m.pg.DeleteTask(cid)) })
 	base := fmt.Sprintf("/api/exploration/findings/%d/traffic", f.FindingID)
 	suffix := "?context_task=" + child.ID
 	if w := req("GET", base+suffix, ""); w.Code != 200 {

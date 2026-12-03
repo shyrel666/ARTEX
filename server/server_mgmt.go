@@ -320,6 +320,9 @@ func (s *Server) pgDeleteAgent(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
+	s.queueMu.Lock()
+	delete(s.triggerQ, a.Key)
+	s.queueMu.Unlock()
 	if err := pg.RemoveAgentFromToolBindings(a.Key); err != nil {
 		log.Printf("[agents] 清理 %s 工具绑定失败: %v", a.Key, err)
 	}
@@ -1962,12 +1965,14 @@ func (s *Server) pgLLMPoolReset(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err.Error())
 		return
 	}
-	if body.ID > 0 {
-		s.llmHealth.Reset(body.ID)
-	} else {
-		for id := range s.llmHealth.Snapshot() {
-			s.llmHealth.Reset(id)
+	if err := s.llmHealth.ResetPersisted(r.Context(), body.ID, func() error {
+		if body.ID > 0 {
+			return pg.ClearLLMHealthContext(r.Context(), body.ID)
 		}
+		return pg.ClearAllLLMHealthContext(r.Context())
+	}); err != nil {
+		writeErr(w, 500, "清除模型熔断状态失败")
+		return
 	}
 	writeJSON(w, 200, s.llmPoolStatus())
 }

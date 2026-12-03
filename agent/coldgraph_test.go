@@ -133,6 +133,20 @@ func TestGrouping_LoneColdChildStaysSingleton(t *testing.T) {
 	}
 }
 
+func TestGrouping_ExcludedNodesDoNotBridgeOrAnchor(t *testing.T) {
+	nodes := []cgNode{{ID: 1, Kind: db.KindFact, State: db.StateOrigin}, intent(2, db.StateIntentDeleted), fact(3), fact(4), fact(5), fact(6)}
+	edges := []cgEdge{derived(1, 3), derived(1, 5), derived(1, 6), yields(2, 4), yields(2, 5), yields(2, 6), derived(3, 4)}
+	g := newColdGraph(nodes, edges)
+	cold := g.structuralCold(g.hotSet())
+	if cold[1] || cold[2] {
+		t.Fatalf("root or deleted intent is foldable: %v", cold)
+	}
+	blocks := g.group(cold, defaultColdParams())
+	if len(blocks) != 1 || len(blocks[0].Members) != 2 || len(blocks[0].Anchors) != 0 {
+		t.Fatalf("unexpected blocks: %+v", blocks)
+	}
+}
+
 // §5.3: signature is stable under reordering and changes when a member's
 // content_version bumps.
 func TestSignature_StableAndVersionSensitive(t *testing.T) {

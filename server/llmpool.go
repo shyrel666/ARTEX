@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"log"
 	"time"
 
@@ -19,29 +20,34 @@ import (
 // newLLMHealthRegistry builds the process-wide circuit-breaker registry, mirroring
 // state into PG so a cooling-off window survives a restart. Writes are async and
 // best-effort — the in-memory copy is authoritative.
-func newLLMHealthRegistry(pg *db.DB) *llmpool.Registry {
+func newLLMHealthRegistry(ctx context.Context, pg *db.DB, start func(func()) bool) *llmpool.Registry {
 	if pg == nil {
 		return llmpool.NewRegistry(nil, nil)
 	}
+	var reg *llmpool.Registry
 	persist := func(id int64, st llmpool.State) {
 		h := db.LLMHealth{ProfileID: id, Fails: st.Fails, Trips: st.Trips, LastError: st.LastError}
 		if !st.OpenUntil.IsZero() {
 			t := st.OpenUntil
 			h.OpenUntil = &t
 		}
-		go func() {
-			if err := pg.SaveLLMHealth(h); err != nil {
-				log.Printf("[llmpool] 熔断状态落库失败: %v", err)
-			}
-		}()
+		start(func() {
+			reg.PersistIfCurrent(ctx, id, st, func() {
+				if err := pg.SaveLLMHealthContext(ctx, h); err != nil && ctx.Err() == nil {
+					log.Printf("[llmpool] 熔断状态落库失败: %v", err)
+				}
+			})
+		})
 	}
 	forget := func(id int64) {
-		go func() { _ = pg.ClearLLMHealth(id) }()
+		start(func() {
+			reg.PersistIfCurrent(ctx, id, llmpool.State{}, func() { _ = pg.ClearLLMHealthContext(ctx, id) })
+		})
 	}
-	reg := llmpool.NewRegistry(persist, forget)
+	reg = llmpool.NewRegistry(persist, forget)
 	// Restore only windows that haven't expired (LoadLLMHealth filters), so a
 	// profile that finished cooling while we were down comes back healthy.
-	if rows, err := pg.LoadLLMHealth(); err == nil {
+	if rows, err := pg.LoadLLMHealthContext(ctx); err == nil {
 		for _, h := range rows {
 			st := llmpool.State{Fails: h.Fails, Trips: h.Trips, LastError: h.LastError, LastAt: h.LastAt}
 			if h.OpenUntil != nil {

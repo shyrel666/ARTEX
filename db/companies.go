@@ -1,6 +1,7 @@
 package db
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -424,8 +425,19 @@ func ensureCompanyExistsTx(tx *sql.Tx, companyID int64) error {
 }
 
 func lockCompanyScopeMutation(tx *sql.Tx) error {
-	_, err := tx.Exec(`SELECT pg_advisory_xact_lock($1)`, companyScopeMutationLock)
+	return lockCompanyScopeMutationContext(context.Background(), tx)
+}
+
+func lockCompanyScopeMutationContext(ctx context.Context, tx *sql.Tx) error {
+	_, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock($1)`, companyScopeMutationLock)
 	return err
+}
+
+// LockCompanyScopeMutationForTest acquires the transaction-level company-scope
+// advisory lock on tx, allowing cross-package shutdown tests to simulate lock
+// contention without duplicating the lock key.
+func LockCompanyScopeMutationForTest(ctx context.Context, tx *sql.Tx) error {
+	return lockCompanyScopeMutationContext(ctx, tx)
 }
 
 func insertScopeRulesTx(tx *sql.Tx, companyID int64, rules []ParsedScope, reason string) (
@@ -716,17 +728,21 @@ func (s *CompanyStore) ResolveCompany(rootDomain, ipStr string) (*int64, error) 
 // ResolveCompanyWithICP mirrors RecomputeAttribution for insert-time ownership.
 // ICP is consulted only after domain and IP/CIDR fail to match.
 func (s *CompanyStore) ResolveCompanyWithICP(rootDomain, ipStr, icp string) (*int64, error) {
-	return resolveCompanyWithICP(s.db, rootDomain, ipStr, icp)
+	return resolveCompanyWithICPContext(context.Background(), s.db, rootDomain, ipStr, icp)
 }
 
 type companyScopeQueryer interface {
-	QueryRow(query string, args ...any) *sql.Row
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
 }
 
 func resolveCompanyWithICP(q companyScopeQueryer, rootDomain, ipStr, icp string) (*int64, error) {
+	return resolveCompanyWithICPContext(context.Background(), q, rootDomain, ipStr, icp)
+}
+
+func resolveCompanyWithICPContext(ctx context.Context, q companyScopeQueryer, rootDomain, ipStr, icp string) (*int64, error) {
 	if rootDomain != "" {
 		var cid int64
-		err := q.QueryRow(`
+		err := q.QueryRowContext(ctx, `
 SELECT company_id FROM company_scope
 WHERE kind = 'domain'
   AND domain = $1
@@ -742,7 +758,7 @@ LIMIT 1`, rootDomain).Scan(&cid)
 	if ipStr != "" {
 		if net.ParseIP(ipStr) != nil {
 			var cid int64
-			err := q.QueryRow(`
+			err := q.QueryRowContext(ctx, `
 SELECT company_id FROM company_scope
 WHERE kind IN ('ip','cidr')
   AND net >>= $1::inet
@@ -758,7 +774,7 @@ LIMIT 1`, ipStr).Scan(&cid)
 	}
 	if normalized := NormalizeICP(icp); normalized != "" {
 		var cid int64
-		err := q.QueryRow(`
+		err := q.QueryRowContext(ctx, `
 SELECT company_id FROM company_scope
 WHERE kind = 'icp' AND value = $1
 ORDER BY company_id

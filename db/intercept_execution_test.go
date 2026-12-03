@@ -61,6 +61,22 @@ func TestInterceptExecutionNavigation(t *testing.T) {
 			t.Fatal("duplicate call ID selected an arbitrary execution")
 		}
 	})
+	t.Run("forwarded target uses the recorded SDK tool", func(t *testing.T) {
+		c := conv()
+		seq, err := d.AppendConvActivity(c, Activity{Kind: "tool_use", Tool: "ExecuteExtraTool", ToolUseID: "wrapped"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		id, err := d.CreateInterceptPending(0, c, "", "test", "Lookup", []byte("{}"), "review",
+			&InterceptAudit{ToolUseID: "wrapped", ExecutionTool: "ExecuteExtraTool", Correlation: "exact"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := d.GetInterceptExecution(id)
+		if err != nil || got == nil || got.Seq != seq {
+			t.Fatalf("forwarded execution = %+v, %v", got, err)
+		}
+	})
 	t.Run("task sessions and result pairing", func(t *testing.T) {
 		task, err := d.CreateTask("navigation", "fixture", nil, 0, 600)
 		if err != nil {

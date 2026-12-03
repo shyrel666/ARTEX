@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -533,7 +534,10 @@ func (d *DB) AgentBindingCounts() (mcp map[int64]int, skill map[int64]int, tools
 	if err = byID(`SELECT agent_id, count(*) FROM agent_skill_visibility WHERE enabled GROUP BY agent_id`, skill); err != nil {
 		return
 	}
-	rows, e := d.Query(`SELECT elem, count(*) FROM tools, jsonb_array_elements_text(agents) AS elem GROUP BY elem`)
+	rows, e := d.Query(`SELECT elem, count(*) FROM tools
+CROSS JOIN LATERAL jsonb_array_elements_text(
+	CASE WHEN jsonb_typeof(agents) = 'array' THEN agents ELSE '[]'::jsonb END
+) AS elem WHERE elem IS NOT NULL GROUP BY elem`)
 	if e != nil {
 		err = e
 		return
@@ -815,25 +819,35 @@ type MCPServer struct {
 	Env       json.RawMessage `json:"env"`
 	URL       string          `json:"url,omitempty"`
 	Enabled   bool            `json:"enabled"`
-	Insecure  bool            `json:"insecure"` // http: skip TLS cert verification (self-signed servers, issue #108)
+	Insecure  bool            `json:"insecure"`        // http: skip TLS cert verification (self-signed servers, issue #108)
 	Tools     []string        `json:"tools,omitempty"` // cached tool names (mcp_tools_cache)
 }
 
+const mcpCols = `id,name,transport,COALESCE(command,''),args,env,COALESCE(url,''),enabled,insecure`
+
+func scanMCP(row interface{ Scan(...any) error }) (*MCPServer, error) {
+	var m MCPServer
+	var args, env []byte
+	if err := row.Scan(&m.ID, &m.Name, &m.Transport, &m.Command, &args, &env, &m.URL, &m.Enabled, &m.Insecure); err != nil {
+		return nil, err
+	}
+	m.Args, m.Env = json.RawMessage(args), json.RawMessage(env)
+	return &m, nil
+}
+
 func (d *DB) ListMCP() ([]*MCPServer, error) {
-	rows, err := d.Query(`SELECT id,name,transport,COALESCE(command,''),args,env,COALESCE(url,''),enabled,insecure FROM mcp_servers ORDER BY id`)
+	rows, err := d.Query(`SELECT ` + mcpCols + ` FROM mcp_servers ORDER BY id`)
 	if err != nil {
 		return nil, err
 	}
 	var out []*MCPServer
 	for rows.Next() {
-		var m MCPServer
-		var args, env []byte
-		if err := rows.Scan(&m.ID, &m.Name, &m.Transport, &m.Command, &args, &env, &m.URL, &m.Enabled, &m.Insecure); err != nil {
+		m, err := scanMCP(rows)
+		if err != nil {
 			rows.Close()
 			return nil, err
 		}
-		m.Args, m.Env = json.RawMessage(args), json.RawMessage(env)
-		out = append(out, &m)
+		out = append(out, m)
 	}
 	if err := rows.Err(); err != nil {
 		rows.Close()
@@ -908,7 +922,23 @@ ON CONFLICT (server_id, tool_name) DO UPDATE SET description=EXCLUDED.descriptio
 	return tx.Commit()
 }
 
-func (d *DB) SaveMCP(m *MCPServer) (int64, error) {
+type configRowQueryer interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}
+
+func validateMCP(m *MCPServer) error {
+	if strings.TrimSpace(m.Name) == "" {
+		return errors.New("MCP server name is required")
+	}
+	switch m.Transport {
+	case "stdio", "http", "sse":
+		return nil
+	default:
+		return errors.New("MCP server transport must be stdio, http, or sse")
+	}
+}
+
+func mcpArgsEnv(m *MCPServer) (string, string) {
 	args, env := string(m.Args), string(m.Env)
 	if args == "" {
 		args = "[]"
@@ -916,15 +946,56 @@ func (d *DB) SaveMCP(m *MCPServer) (int64, error) {
 	if env == "" {
 		env = "{}"
 	}
-	if m.ID == 0 {
-		var id int64
-		err := d.QueryRow(`INSERT INTO mcp_servers(name,transport,command,args,env,url,enabled,insecure) VALUES ($1,$2,NULLIF($3,''),$4,$5,NULLIF($6,''),$7,$8) RETURNING id`,
-			m.Name, m.Transport, m.Command, args, env, m.URL, m.Enabled, m.Insecure).Scan(&id)
-		return id, err
+	return args, env
+}
+
+func (d *DB) SaveMCP(m *MCPServer) (int64, error) {
+	if m.ID < 0 {
+		return 0, errors.New("MCP server ID must be positive")
 	}
-	_, err := d.Exec(`UPDATE mcp_servers SET name=$1,transport=$2,command=NULLIF($3,''),args=$4,env=$5,url=NULLIF($6,''),enabled=$7,insecure=$8 WHERE id=$9`,
-		m.Name, m.Transport, m.Command, args, env, m.URL, m.Enabled, m.Insecure, m.ID)
-	return m.ID, err
+	if m.ID > 0 {
+		return m.ID, updateMCP(context.Background(), d, m.ID, m)
+	}
+	if err := validateMCP(m); err != nil {
+		return 0, err
+	}
+	args, env := mcpArgsEnv(m)
+	var id int64
+	err := d.QueryRow(`INSERT INTO mcp_servers(name,transport,command,args,env,url,enabled,insecure) VALUES ($1,$2,NULLIF($3,''),$4,$5,NULLIF($6,''),$7,$8) RETURNING id`,
+		m.Name, m.Transport, m.Command, args, env, m.URL, m.Enabled, m.Insecure).Scan(&id)
+	return id, err
+}
+
+func updateMCP(ctx context.Context, q configRowQueryer, id int64, m *MCPServer) error {
+	if err := validateMCP(m); err != nil {
+		return err
+	}
+	args, env := mcpArgsEnv(m)
+	return q.QueryRowContext(ctx, `UPDATE mcp_servers SET name=$1,transport=$2,command=NULLIF($3,''),args=$4,env=$5,url=NULLIF($6,''),enabled=$7,insecure=$8 WHERE id=$9 RETURNING id`,
+		m.Name, m.Transport, m.Command, args, env, m.URL, m.Enabled, m.Insecure, id).Scan(&id)
+}
+
+// PatchMCP reads and updates an existing row under a single row lock.
+func (d *DB) PatchMCP(ctx context.Context, id int64, patch func(*MCPServer) error) error {
+	if id <= 0 {
+		return errors.New("MCP server ID must be positive")
+	}
+	tx, err := d.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	m, err := scanMCP(tx.QueryRowContext(ctx, `SELECT `+mcpCols+` FROM mcp_servers WHERE id=$1 FOR UPDATE`, id))
+	if err != nil {
+		return err
+	}
+	if err := patch(m); err != nil {
+		return err
+	}
+	if err := updateMCP(ctx, tx, id, m); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (d *DB) DeleteMCP(id int64) error {

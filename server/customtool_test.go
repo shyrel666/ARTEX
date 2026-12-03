@@ -3,13 +3,18 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os/exec"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/traffic"
 )
 
 func TestRenderTemplateCommand(t *testing.T) {
@@ -75,8 +80,131 @@ func TestEnsureSchema(t *testing.T) {
 }
 
 func TestShellQuote(t *testing.T) {
-	if got := shellQuote("a'b"); got != `'a'\''b'` {
+	want := `'a'\''b'`
+	if runtime.GOOS == "windows" && localCommandShell != "bash" {
+		want = `'a''b'`
+	}
+	if got := shellQuote("a'b"); got != want {
 		t.Fatalf("shellQuote(a'b) = %q", got)
+	}
+}
+
+func TestRunCommandToolLiteralParams(t *testing.T) {
+	command := `printf '%s' {name}`
+	if runtime.GOOS == "windows" && localCommandShell != "bash" {
+		command = `Write-Output {name}`
+	}
+	spec, err := json.Marshal(commandExec{Command: command})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "O'Brien ‘hello’ {other}"
+	res, err := (&Server{}).runCommandTool(t.Context(), spec,
+		map[string]any{"name": want, "other": "world"}, nil)
+	if err != nil || res.IsError || len(res.Content) == 0 {
+		t.Fatalf("runCommandTool = %+v, %v", res, err)
+	}
+	if got := strings.TrimSpace(res.Content[0].Text); got != want {
+		t.Fatalf("rendered argument = %q, want %q", got, want)
+	}
+}
+
+func TestHTTPToolConfiguredProxy(t *testing.T) {
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Host != "test.invalid" {
+			t.Errorf("proxy request URL = %q", r.URL)
+		}
+		_, _ = io.WriteString(w, "proxied")
+	}))
+	defer proxy.Close()
+	for _, addr := range []string{proxy.URL, strings.TrimPrefix(proxy.URL, "http://")} {
+		spec, err := json.Marshal(httpExec{URL: "http://test.invalid/resource", Proxy: addr})
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := (&Server{}).runHTTPTool(t.Context(), spec, nil, nil)
+		if err != nil || res.IsError || len(res.Content) == 0 || !strings.Contains(res.Content[0].Text, "proxied") {
+			t.Fatalf("runHTTPTool = %+v, %v", res, err)
+		}
+	}
+}
+
+func TestHTTPToolInvalidProxyRefusesFallback(t *testing.T) {
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Error("request bypassed the configured proxy")
+	}))
+	defer origin.Close()
+	for _, spec := range []httpExec{
+		{URL: origin.URL, Proxy: "http://"},
+		{URL: origin.URL, UseRecordingProxy: true},
+	} {
+		raw, err := json.Marshal(spec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := (&Server{}).runHTTPTool(t.Context(), raw, nil, nil)
+		if err != nil || !res.IsError {
+			t.Fatalf("runHTTPTool = %+v, %v", res, err)
+		}
+	}
+}
+
+func TestCustomHTTPErrorOmitsRequestCredentials(t *testing.T) {
+	const marker = "fixture-private-value"
+	for _, spec := range []httpExec{
+		{URL: "http://fixture.invalid/" + marker + "%zz"},
+		{URL: "fixture://example.invalid/request?key=" + marker},
+		{URL: "http://example.invalid/", Proxy: "http://user:" + marker + "@%zz"},
+	} {
+		raw, err := json.Marshal(spec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		result, err := (&Server{}).runHTTPTool(t.Context(), raw, nil, nil)
+		if err != nil || !result.IsError || len(result.Content) == 0 ||
+			strings.Contains(result.Content[0].Text, marker) {
+			t.Fatal("tool failure must report an error without exposing the configured URL")
+		}
+	}
+}
+
+func TestMCPDiscoveryErrorOmitsResponseCredentials(t *testing.T) {
+	const marker = "fixture-private-value"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, r.Header.Get("X-Fixture"), http.StatusUnauthorized)
+	}))
+	defer srv.Close()
+	m := &db.MCPServer{Transport: "http", URL: srv.URL, Env: json.RawMessage(`{"X-Fixture":"fixture-private-value"}`)}
+	if err := (&Server{}).discoverAndCacheMCP(t.Context(), m); err == nil || strings.Contains(err.Error(), marker) {
+		t.Fatal("discovery failure must omit the remote response body")
+	}
+	if err := externalToolError("连接 MCP 失败", context.Canceled); !errors.Is(err, context.Canceled) {
+		t.Fatal("cancellation must remain distinguishable")
+	}
+}
+
+func TestHTTPToolRecordingProxyAddress(t *testing.T) {
+	proxy, err := traffic.Open(t.TempDir(), "127.0.0.1:8788")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer proxy.Close()
+	s := &Server{m: &Manager{traffic: proxy, trafficOn: true}}
+	tr, err := s.httpProxyTransport(httpExec{UseRecordingProxy: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tr.CloseIdleConnections()
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "https://test.invalid/resource", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr, err := tr.Proxy(req)
+	if err != nil || addr == nil || addr.String() != proxy.ProxyAddr() {
+		t.Fatalf("proxy URL = %v, %v; want %q", addr, err, proxy.ProxyAddr())
+	}
+	if tr.TLSClientConfig == nil || tr.TLSClientConfig.RootCAs == nil {
+		t.Fatal("recording proxy CA was not configured")
 	}
 }
 

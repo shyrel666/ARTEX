@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/internal/llmusage"
 	"github.com/Autumn-27/norma/llm"
 	"github.com/Autumn-27/norma/transcript"
 )
@@ -109,6 +110,13 @@ func parseSession(s string) (taskID, worker string) {
 	return taskID, worker
 }
 
+func recordTaskID(ctx context.Context, parsedID string) string {
+	if taskID := TaskIDFrom(ctx); taskID != "" {
+		return taskID
+	}
+	return parsedID
+}
+
 // Stream implements llm.Provider. It delegates to the inner provider, accumulates
 // the streamed events to reconstruct the response, and records the full exchange.
 //
@@ -128,12 +136,7 @@ func (r *Recorder) Stream(ctx context.Context, req llm.CompletionRequest) iter.S
 		worker = ov
 	}
 	expID := db.ParseExpID(parsedID)
-	taskID := TaskIDFrom(ctx)
-	if taskID == "" {
-		// Backward compatibility for non-task callers. For task calls, the task
-		// runtime always supplies the registry id explicitly.
-		taskID = parsedID
-	}
+	taskID := recordTaskID(ctx, parsedID)
 
 	// Serialize the request only when storing bodies (this is the expensive part).
 	// Alongside it, attach a Capture so the HTTP transport can hand back the
@@ -148,6 +151,7 @@ func (r *Recorder) Stream(ctx context.Context, req llm.CompletionRequest) iter.S
 	}
 
 	return func(yield func(llm.StreamEvent, error) bool) {
+		ctx, meter := llmusage.WithStream(ctx)
 		var (
 			textBuf     strings.Builder
 			thinkingBuf strings.Builder
@@ -162,6 +166,7 @@ func (r *Recorder) Stream(ctx context.Context, req llm.CompletionRequest) iter.S
 				return
 			}
 			finished = true
+			usage = meter.Total(usage)
 			status := "ok"
 			if err != nil {
 				status = "error"
@@ -184,12 +189,7 @@ func (r *Recorder) Stream(ctx context.Context, req llm.CompletionRequest) iter.S
 				}
 				return
 			}
-			// Always track usage (cheap); accumulate text/thinking only for bodies.
-			// Anthropic (and the other providers) split token usage across events:
-			// message_start carries ONLY the input side (input + cache), message_delta
-			// ONLY the output. They must be FOLDED with Add — overwriting on delta
-			// would zero out the input already counted at start (mirrors the SDK's own
-			// llm.Accumulator; see norma/llm/accumulate.go).
+			// Always track usage; accumulate text/thinking only for body recording.
 			switch ev.Type {
 			case llm.SETextDelta:
 				if recordBodies {
@@ -200,12 +200,12 @@ func (r *Recorder) Stream(ctx context.Context, req llm.CompletionRequest) iter.S
 					thinkingBuf.WriteString(ev.Text)
 				}
 			case llm.SEMessageStart:
-				usage.Add(ev.Usage)
+				meter.Add(&usage, ev.Usage)
 			case llm.SEMessageDelta:
 				if ev.StopReason != "" {
 					stopReason = ev.StopReason
 				}
-				usage.Add(ev.Usage)
+				meter.Add(&usage, ev.Usage)
 			}
 			if !yield(ev, err) {
 				return
@@ -228,10 +228,7 @@ func (r *Recorder) Complete(ctx context.Context, req llm.CompletionRequest) (llm
 		worker = ov
 	}
 	expID := db.ParseExpID(parsedID)
-	taskID := TaskIDFrom(ctx)
-	if taskID == "" {
-		taskID = parsedID
-	}
+	taskID := recordTaskID(ctx, parsedID)
 
 	reqBody := ""
 	var capt *Capture
@@ -272,6 +269,11 @@ func (r *Recorder) recordUsage(taskID string, expID int64, worker string, usage 
 		usage.CacheReadTokens == 0 && usage.CacheWriteTokens == 0 {
 		return
 	}
+	// Conversation-only exp0 recordings use group "0" in the deletion UI.
+	// Their usage has no owning task.
+	if taskID == "0" {
+		taskID = ""
+	}
 	err := r.pg.InsertLLMUsage(&db.LLMUsage{
 		TaskID:        taskID,
 		ExplorationID: expID,
@@ -294,6 +296,9 @@ func (r *Recorder) recordUsage(taskID string, expID int64, worker string, usage 
 // Keeping the write inside the owning task operation means task deletion can
 // drain calls and then remove records without a late async insert recreating one.
 func (r *Recorder) record(req llm.CompletionRequest, session, taskID, worker, reqBody string, capt *Capture, start time.Time, text, thinking string, usage llm.Usage, stopReason string, streamErr error) {
+	if r.pg == nil {
+		return
+	}
 	latency := int(time.Since(start).Milliseconds())
 	status := "ok"
 	errMsg := ""

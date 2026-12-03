@@ -7,6 +7,7 @@
 package enrich
 
 import (
+	"context"
 	"crypto/tls"
 	"html"
 	"io"
@@ -44,10 +45,12 @@ type Engine struct {
 	resolv *dnsx.DNSX
 	client *http.Client
 
-	jobs   chan job
-	cool   sync.Map // dedup/cooldown: "kind:id" -> time.Time (last run)
-	once   sync.Once
-	closed chan struct{}
+	jobs    chan job
+	cool    sync.Map // dedup/cooldown: "kind:id" -> time.Time (last run)
+	once    sync.Once
+	ctx     context.Context
+	cancel  context.CancelFunc
+	workers sync.WaitGroup
 }
 
 const (
@@ -79,10 +82,10 @@ func New(as *db.AssetStore, proxy func() string, workers int) *Engine {
 		resolv: resolv,
 		client: buildClient(proxy),
 		jobs:   make(chan job, queueSize),
-		closed: make(chan struct{}),
 	}
+	e.ctx, e.cancel = context.WithCancel(context.Background())
 	for i := 0; i < workers; i++ {
-		go e.worker()
+		e.workers.Go(e.worker)
 	}
 	return e
 }
@@ -122,7 +125,7 @@ func (e *Engine) ResolveDomain(id int64, host string) { e.enqueue(job{jobDNS, id
 func (e *Engine) ProbeSite(id int64, rawURL string) { e.enqueue(job{jobHTTP, id, rawURL}) }
 
 func (e *Engine) enqueue(j job) {
-	if e == nil || id0(j.id) || j.arg == "" {
+	if e == nil || id0(j.id) || j.arg == "" || e.ctx.Err() != nil {
 		return
 	}
 	select {
@@ -139,13 +142,17 @@ func (e *Engine) Close() {
 	if e == nil {
 		return
 	}
-	e.once.Do(func() { close(e.closed) })
+	e.once.Do(func() {
+		e.cancel()
+		e.workers.Wait()
+		e.client.CloseIdleConnections()
+	})
 }
 
 func (e *Engine) worker() {
-	for {
+	for e.ctx.Err() == nil {
 		select {
-		case <-e.closed:
+		case <-e.ctx.Done():
 			return
 		case j := <-e.jobs:
 			if e.onCooldown(j) {
@@ -182,34 +189,47 @@ func (e *Engine) doDNS(id int64, host string) {
 		return
 	}
 	data, err := e.resolv.QueryMultiple(host)
-	if err != nil || data == nil {
+	if err != nil || data == nil || e.ctx.Err() != nil {
 		return
 	}
+	as := e.as.WithContext(e.ctx)
 	ips := uniq(append(append([]string{}, data.A...), data.AAAA...))
 	// Upsert resolved IPs into the asset store.
 	for _, ip := range ips {
-		_, _ = e.as.UpsertIP(db.UpsertIPReq{
+		if e.ctx.Err() != nil {
+			return
+		}
+		_, _ = as.UpsertIP(db.UpsertIPReq{
 			IP:           ip,
 			BoundDomains: []string{host},
 		})
 	}
 	// Record A records as subdomains if host looks like a subdomain.
 	for _, a := range data.A {
-		_, _ = e.as.UpsertSubdomain(db.UpsertSubdomainReq{
+		if e.ctx.Err() != nil {
+			return
+		}
+		_, _ = as.UpsertSubdomain(db.UpsertSubdomainReq{
 			Domain:      host,
 			RecordType:  "A",
 			RecordValue: []string{a},
 		})
 	}
 	for _, aaaa := range data.AAAA {
-		_, _ = e.as.UpsertSubdomain(db.UpsertSubdomainReq{
+		if e.ctx.Err() != nil {
+			return
+		}
+		_, _ = as.UpsertSubdomain(db.UpsertSubdomainReq{
 			Domain:      host,
 			RecordType:  "AAAA",
 			RecordValue: []string{aaaa},
 		})
 	}
 	for _, cname := range data.CNAME {
-		_, _ = e.as.UpsertSubdomain(db.UpsertSubdomainReq{
+		if e.ctx.Err() != nil {
+			return
+		}
+		_, _ = as.UpsertSubdomain(db.UpsertSubdomainReq{
 			Domain:      host,
 			RecordType:  "CNAME",
 			RecordValue: []string{cname},
@@ -226,7 +246,7 @@ func (e *Engine) doHTTP(id int64, rawURL string) {
 	if host == "" {
 		return
 	}
-	req, err := http.NewRequest("GET", rawURL, nil)
+	req, err := http.NewRequestWithContext(e.ctx, "GET", rawURL, nil)
 	if err != nil {
 		return
 	}
@@ -237,10 +257,13 @@ func (e *Engine) doHTTP(id int64, rawURL string) {
 	}
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20)) // cap 1 MiB
+	if e.ctx.Err() != nil {
+		return
+	}
 	statusCode := resp.StatusCode
 	bodyLen := int64(len(body))
 	title := extractTitle(body)
-	_, _ = e.as.UpsertHTTPService(db.UpsertHTTPServiceReq{
+	_, _ = e.as.WithContext(e.ctx).UpsertHTTPService(db.UpsertHTTPServiceReq{
 		URL:           rawURL,
 		StatusCode:    &statusCode,
 		ContentLength: &bodyLen,

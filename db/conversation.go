@@ -1,6 +1,7 @@
 package db
 
 import (
+	"context"
 	"database/sql"
 	"time"
 )
@@ -113,6 +114,19 @@ WHERE id=$1 RETURNING `+convCols, c.ID, llmProfileID))
 	return &c, nil
 }
 
+// CreateTriggeredConversation starts a queued run only while its agent exists.
+// The agent row lock orders creation against a concurrent agent deletion.
+func (d *DB) CreateTriggeredConversation(agentKey, title string) (*Conversation, error) {
+	c, err := scanConv(d.QueryRow(`
+INSERT INTO conversations(agent_key, title)
+SELECT key, $2 FROM agents WHERE key=$1 FOR KEY SHARE
+RETURNING `+convCols, agentKey, title))
+	if err != nil {
+		return nil, err
+	}
+	return &c, nil
+}
+
 // UpdateConversationProfile sets (or clears) the LLM profile override for a conversation.
 func (d *DB) UpdateConversationProfile(id int64, llmProfileID *int64) error {
 	tx, err := d.Begin()
@@ -172,7 +186,11 @@ func (d *DB) GetConversation(id int64) (*Conversation, error) {
 // UpdateConversation applies a partial title/pin mutation and returns the updated
 // row. Pinning an already-pinned conversation preserves its original pin order.
 func (d *DB) UpdateConversation(id int64, patch ConversationPatch) (*Conversation, error) {
-	c, err := scanConv(d.QueryRow(`UPDATE conversations SET
+	return d.UpdateConversationContext(context.Background(), id, patch)
+}
+
+func (d *DB) UpdateConversationContext(ctx context.Context, id int64, patch ConversationPatch) (*Conversation, error) {
+	c, err := scanConv(d.QueryRowContext(ctx, `UPDATE conversations SET
 	title = CASE WHEN $2::boolean THEN $3 ELSE title END,
 	pinned_at = CASE
 		WHEN $4::boolean IS NULL THEN pinned_at
@@ -199,8 +217,20 @@ func (d *DB) RenameConversation(id int64, title string) error {
 
 // TouchConversation bumps updated_at so the thread floats to the top of the list.
 func (d *DB) TouchConversation(id int64) error {
-	_, err := d.Exec(`UPDATE conversations SET updated_at=now() WHERE id=$1`, id)
+	return d.TouchConversationContext(context.Background(), id)
+}
+
+func (d *DB) TouchConversationContext(ctx context.Context, id int64) error {
+	_, err := d.ExecContext(ctx, `UPDATE conversations SET updated_at=now() WHERE id=$1`, id)
 	return err
+}
+
+// ConversationHasActiveRetest reports whether the first turn is reserved for a retest.
+func (d *DB) ConversationHasActiveRetest(ctx context.Context, id int64) (bool, error) {
+	var active bool
+	err := d.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM finding_retests
+		WHERE conversation_id=$1 AND status IN ('pending','running'))`, id).Scan(&active)
+	return active, err
 }
 
 // DeleteConversation removes a thread; its activities cascade via FK.
@@ -235,8 +265,12 @@ func (d *DB) DeleteConversations(ids []int64) ([]int64, error) {
 // execution step) and returns its id. Mirrors ExplorationStore.AppendActivity but
 // keyed by conversation_id. Reuses the Activity struct (NodeID is ignored here).
 func (d *DB) AppendConvActivity(convID int64, a Activity) (int64, error) {
+	return d.AppendConvActivityContext(context.Background(), convID, a)
+}
+
+func (d *DB) AppendConvActivityContext(ctx context.Context, convID int64, a Activity) (int64, error) {
 	var id int64
-	err := d.QueryRow(`
+	err := d.QueryRowContext(ctx, `
 INSERT INTO conversation_activities(conversation_id, worker, kind, tool, tool_use_id, is_error, summary, detail, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens)
 VALUES ($1,NULLIF($2,''),NULLIF($3,''),NULLIF($4,''),NULLIF($5,''),$6,NULLIF($7,''),NULLIF($8,''),$9,$10,$11,$12)
 RETURNING id`, convID, utf8Clean(a.Worker), utf8Clean(a.Kind), utf8Clean(a.Tool), utf8Clean(a.ToolUseID), a.IsError,

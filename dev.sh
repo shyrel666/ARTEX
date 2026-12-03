@@ -6,6 +6,10 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
+go_version="$(awk -F '[[:space:]]+' '$1 == "go" {print $2; exit}' go.mod)"
+export GOTOOLCHAIN="go${go_version}"
+go version
+
 # 退出时结束本进程组内的所有子进程（后端 + 前端）。
 cleanup() { kill 0 2>/dev/null || true; }
 trap cleanup EXIT INT TERM

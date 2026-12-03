@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"strings"
 	"testing"
@@ -446,5 +447,206 @@ func TestInsertAssetsRejectsHostnameIPPerItem(t *testing.T) {
 	}
 	if stored != 0 {
 		t.Fatalf("rejected hostname still stored in assets.ip (%d rows)", stored)
+	}
+}
+
+func newInsertAssetsTestTask(t *testing.T, description, goal string) (*db.DB, *db.Task, *ToolSet) {
+	t.Helper()
+	d := testDB(t)
+	t.Cleanup(func() {
+		if err := d.Close(); err != nil {
+			t.Errorf("close test database: %v", err)
+		}
+	})
+
+	task, err := d.CreateTask(description, goal, nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if _, err := d.Exec(`UPDATE assets SET task_ids=array_remove(task_ids, $1) WHERE $1=ANY(task_ids)`, task.ID); err != nil {
+			t.Errorf("detach test task %d from retained assets: %v", task.ID, err)
+		}
+		if err := d.DeleteTask(task.ID); err != nil {
+			t.Errorf("delete test task %d: %v", task.ID, err)
+		}
+	})
+
+	ts := NewToolSet(d.Exploration(task.ExplorationID), "")
+	ts.SetAssetStore(d.Assets(), d.Companies())
+	ts.SetTaskID(task.ID)
+	return d, task, ts
+}
+
+// Refuse to upsert an existing natural key, including keys of derived host assets.
+func trackInsertAssetsTestKeys(t *testing.T, d *db.DB, task *db.Task, domains, urls []string) {
+	t.Helper()
+	const selectIDs = `SELECT id FROM assets WHERE domain=ANY($1::text[]) OR url=ANY($2::text[])`
+	var existing bool
+	if err := d.QueryRow("SELECT EXISTS("+selectIDs+")", domains, urls).Scan(&existing); err != nil {
+		t.Fatal(err)
+	}
+	if existing {
+		t.Fatalf("generated fixture domains or URLs already exist: %v %v", domains, urls)
+	}
+	t.Cleanup(func() {
+		tx, err := d.Begin()
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer tx.Rollback()
+		// Lock just the candidate rows so concurrent task associations or anchors
+		// cannot appear between reading the new IDs and checking their owners.
+		var newIDs string
+		if err := tx.QueryRow("SELECT ARRAY("+selectIDs+" FOR UPDATE)::text", domains, urls).Scan(&newIDs); err != nil {
+			t.Error(err)
+			return
+		}
+		_, err = tx.Exec(`DELETE FROM assets a
+			WHERE a.id=ANY($1::bigint[]) AND a.task_ids=ARRAY[$2::bigint]
+			  AND NOT EXISTS (SELECT 1 FROM exploration_anchors ea JOIN exploration_nodes n ON n.id=ea.node_id
+			                  WHERE ea.asset_id=a.id AND n.exploration_id<>$3)
+			  AND NOT EXISTS (SELECT 1 FROM task_asset_links l WHERE l.asset_id=a.id AND l.task_id<>$2)`,
+			newIDs, task.ID, task.ExplorationID)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		if err := tx.Commit(); err != nil {
+			t.Error(err)
+		}
+	})
+}
+
+func TestInsertAssetsURLNormalizationAndSchemeValidation(t *testing.T) {
+	d, task, ts := newInsertAssetsTestTask(t, "url norm scope", "verify normalized URL and scope")
+	root := "urlnorm-" + strings.ToLower(rand.Text()) + ".example"
+	portalHost, apiHost := "portal."+root, "api."+root
+	serviceURL, endpointURL := "https://"+portalHost+"./app", "https://"+apiHost+".:8443/v1"
+	badService, badEndpoint := portalHost+":8443/app", portalHost+"/api/v1"
+	trackInsertAssetsTestKeys(t, d, task, []string{root, portalHost, apiHost, portalHost + ".", apiHost + "."},
+		[]string{serviceURL, endpointURL, badService, badEndpoint})
+
+	out := callInsertAssets(t, ts, map[string]any{
+		"assets": []any{
+			map[string]any{"type": "service", "url": badService},
+			map[string]any{"type": "endpoint", "url": badEndpoint, "method": "GET"},
+			map[string]any{"type": "service", "url": "  https://" + strings.ToUpper(portalHost) + "./app  "},
+			map[string]any{"type": "endpoint", "url": "  https://" + strings.ToUpper(apiHost) + ".:8443/v1  ", "method": "POST"},
+		},
+	})
+
+	errsRaw, _ := out["errors"].([]any)
+	if len(errsRaw) != 2 {
+		t.Fatalf("errors=%v, want 2 scheme-less URL rejections", out["errors"])
+	}
+	results, _ := out["results"].([]any)
+	if len(results) != 2 {
+		t.Fatalf("results=%v, want 2 normalized URL writes", out["results"])
+	}
+
+	var svcDomain string
+	if err := d.QueryRow(`SELECT COALESCE(domain,'') FROM assets WHERE type='service' AND url=$1`, serviceURL).Scan(&svcDomain); err != nil {
+		t.Fatalf("normalized HTTP service missing: %v", err)
+	}
+	if svcDomain != portalHost+"." {
+		t.Fatalf("service domain=%q, want %q", svcDomain, portalHost+".")
+	}
+	var epDomain string
+	if err := d.QueryRow(`SELECT COALESCE(domain,'') FROM assets WHERE type='endpoint' AND url=$1 AND method='POST'`, endpointURL).Scan(&epDomain); err != nil {
+		t.Fatalf("normalized endpoint missing: %v", err)
+	}
+	if epDomain != apiHost+"." {
+		t.Fatalf("endpoint domain=%q, want %q", epDomain, apiHost+".")
+	}
+
+	for _, wantDomain := range []string{portalHost, apiHost} {
+		var scopeCnt int
+		if err := d.QueryRow(`SELECT count(*) FROM task_scope WHERE task_id=$1 AND kind='subdomain' AND domain=$2`, task.ID, wantDomain).Scan(&scopeCnt); err != nil || scopeCnt != 1 {
+			t.Fatalf("task_scope missing %s: count=%d err=%v", wantDomain, scopeCnt, err)
+		}
+	}
+	var badCnt int
+	if err := d.QueryRow(`SELECT count(*) FROM assets WHERE url IN ($1, $2)`, badService, badEndpoint).Scan(&badCnt); err != nil || badCnt != 0 {
+		t.Fatalf("scheme-less URLs were persisted: count=%d err=%v", badCnt, err)
+	}
+}
+
+func TestInsertAssetsFuzzyURLRuleSeesRawTrailingSlash(t *testing.T) {
+	d, task, ts := newInsertAssetsTestTask(t, "fuzzy url slash", "verify raw trailing slash matches fuzzy_url")
+	suffix := strings.ToLower(rand.Text()) + ".example"
+	blockedHost, allowedHost := "fuzzy-slash-"+suffix, "fuzzy-clean-"+suffix
+	trackInsertAssetsTestKeys(t, d, task, []string{blockedHost, allowedHost},
+		[]string{"https://" + blockedHost, "https://" + allowedHost})
+	_, err := d.Assets().CreateTaskInterceptRule(task.ID, "block", "fuzzy_url", blockedHost+"/", "block root slash", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	out := callInsertAssets(t, ts, map[string]any{
+		"assets": []any{
+			map[string]any{"type": "service", "url": "https://" + blockedHost + "/"},
+			map[string]any{"type": "service", "url": "https://" + allowedHost + "/"},
+		},
+	})
+
+	errsRaw, _ := out["errors"].([]any)
+	if len(errsRaw) != 1 {
+		t.Fatalf("errors=%v, want 1 fuzzy_url block on trailing slash root URL", out["errors"])
+	}
+	entry, _ := errsRaw[0].(map[string]any)
+	if idx, _ := entry["index"].(float64); int(idx) != 0 {
+		t.Fatalf("error index=%v, want 0", entry["index"])
+	}
+	if msg, _ := entry["error"].(string); !strings.Contains(msg, blockedHost+"/") {
+		t.Fatalf("error message %q should mention matched fuzzy_url rule", msg)
+	}
+
+	results, _ := out["results"].([]any)
+	if len(results) != 1 {
+		t.Fatalf("results=%v, want 1 persisted non-matching root URL", out["results"])
+	}
+	res0, _ := results[0].(map[string]any)
+	id, ok := res0["id"].(float64)
+	if !ok || id <= 0 {
+		t.Fatalf("invalid persisted asset ID: %v", res0["id"])
+	}
+
+	var storedURL string
+	if err := d.QueryRow(`SELECT url FROM assets WHERE id=$1`, int64(id)).Scan(&storedURL); err != nil {
+		t.Fatal(err)
+	}
+	if storedURL != "https://"+allowedHost {
+		t.Fatalf("stored url = %q, want canonical %q", storedURL, "https://"+allowedHost)
+	}
+}
+
+func TestInsertIPRejectsURLBeforeRecordingAsset(t *testing.T) {
+	d := testDB(t)
+	defer d.Close()
+	task, err := d.CreateTask("IP record validation", "fixture", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Exec("DELETE FROM explorations WHERE id=$1", task.ExplorationID)
+	defer d.Exec("DELETE FROM tasks WHERE id=$1", task.ID)
+	ts := NewToolSet(nil, "")
+	ts.SetTaskID(task.ID)
+	ts.SetAssetStore(d.Assets(), d.Companies())
+	const ip = "192.0.2.237"
+	out := callInsertAssets(t, ts, map[string]any{"assets": []any{
+		map[string]any{"type": "ip", "ip": ip, "url": "https://unrelated.invalid/"},
+	}})
+	errs, _ := out["errors"].([]any)
+	if len(errs) != 1 || !strings.Contains(errs[0].(map[string]any)["error"].(string), "url") || out["results"] != nil {
+		t.Fatalf("unexpected result: %v", out)
+	}
+	if assets, err := d.Assets().QueryByTask(task.ID, "ip", 10, 0); err != nil || len(assets) != 0 {
+		t.Fatalf("invalid IP record persisted: %+v, %v", assets, err)
+	}
+	var count int
+	if err := d.QueryRow("SELECT COUNT(*) FROM task_scope WHERE task_id=$1", task.ID).Scan(&count); err != nil || count != 0 {
+		t.Fatalf("invalid record added scope: count=%d err=%v", count, err)
 	}
 }

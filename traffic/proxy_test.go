@@ -1,6 +1,9 @@
 package traffic
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestValidateProxyURL(t *testing.T) {
 	ok := []string{
@@ -19,10 +22,19 @@ func TestValidateProxyURL(t *testing.T) {
 		"ftp://host:21",          // unsupported scheme
 		"http://",                // no host
 		"socks4://10.0.0.1:1080", // unsupported scheme
+		"http://http://127.0.0.1:8080",
 	}
 	for _, raw := range bad {
 		if _, err := ValidateProxyURL(raw); err == nil {
 			t.Errorf("ValidateProxyURL(%q) expected error, got nil", raw)
+		}
+	}
+}
+
+func TestValidateProxyURLOmitsCredentialsInError(t *testing.T) {
+	for _, raw := range []string{"http://fixture-user:fixture-pass@%", "http://fixture-user:fixture-pass@", "fixture-user:fixture-pass@proxy.invalid"} {
+		if _, err := ValidateProxyURL(raw); err == nil || strings.Contains(err.Error(), "fixture-user") || strings.Contains(err.Error(), "fixture-pass") {
+			t.Fatalf("proxy validation error = %v", err)
 		}
 	}
 }

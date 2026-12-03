@@ -12,7 +12,7 @@ func TestCustomToolCRUD(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable (%v) — skipping", err)
 	}
-	defer d.Close()
+	t.Cleanup(func() { checkDBCleanup(t, d.Close()) })
 
 	key := "ct_test_tool"
 	_ = d.DeleteCustomTool(key) // clean slate
@@ -30,7 +30,7 @@ func TestCustomToolCRUD(t *testing.T) {
 	if err := d.CreateCustomTool(in); err != nil {
 		t.Fatalf("create: %v", err)
 	}
-	t.Cleanup(func() { _ = d.DeleteCustomTool(key) })
+	t.Cleanup(func() { checkDBCleanup(t, d.DeleteCustomTool(key)) })
 
 	got, err := d.GetTool(key)
 	if err != nil || got == nil {
@@ -70,6 +70,22 @@ func TestCustomToolCRUD(t *testing.T) {
 	got2, _ := d.GetTool(key)
 	if got2.Kind != "command" || got2.Enabled || got2.Deferred || len(got2.Agents) != 2 {
 		t.Fatalf("update not applied: %+v", got2)
+	}
+
+	in.Agents = nil
+	if err := d.UpdateCustomTool(in); err != nil {
+		t.Fatal(err)
+	}
+	var agentsJSON string
+	if err := d.QueryRow("SELECT agents::text FROM tools WHERE key=$1", key).Scan(&agentsJSON); err != nil || agentsJSON != "[]" {
+		t.Fatalf("nil agents stored as %q: %v", agentsJSON, err)
+	}
+	// Legacy nulls should not break counts before migration.
+	if _, err := d.Exec("UPDATE tools SET agents='null'::jsonb WHERE key=$1", key); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := d.AgentBindingCounts(); err != nil {
+		t.Fatalf("legacy null broke agent binding counts: %v", err)
 	}
 
 	// delete only removes non-system rows.

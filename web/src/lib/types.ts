@@ -1260,6 +1260,8 @@ export interface InterceptRule {
   enabled: boolean;
   priority: number;
   match_target: InterceptMatchTarget;
+  match_fields?: string[];
+  tool_scope?: string;
   match_type: InterceptMatchType;
   pattern: string;
   action: InterceptAction;

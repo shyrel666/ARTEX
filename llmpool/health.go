@@ -10,8 +10,12 @@
 package llmpool
 
 import (
+	"context"
+	"math"
 	"sync"
 	"time"
+
+	"golang.org/x/sync/semaphore"
 )
 
 // backoff is the cooling-off ladder, indexed by trip count: the 1st trip cools
@@ -45,6 +49,11 @@ type Registry struct {
 	mu sync.Mutex
 	m  map[int64]*State
 
+	// Each profile holds one unit. A reset of all profiles takes all units;
+	// later single-profile writes wait behind the pending reset.
+	mirrorBarrier  *semaphore.Weighted
+	mirrorProfiles map[int64]*profileMirror // protected by mu
+
 	// persist / forget mirror state to the DB so a cooling-off window survives a
 	// restart. Both may be nil (no DB); both are called off the hot path.
 	persist func(id int64, st State)
@@ -55,6 +64,11 @@ type Registry struct {
 	// Trip runs on the failure path of every request.
 	softTrip int
 	cooldown time.Duration
+}
+
+type profileMirror struct {
+	lock  *semaphore.Weighted
+	users int // owner plus waiters, protected by Registry.mu
 }
 
 // SetPolicy overrides the breaker's two knobs. softTrip: how many consecutive
@@ -90,7 +104,8 @@ func (r *Registry) coolFor(trips int) time.Duration {
 
 // NewRegistry builds an empty registry. persist/forget may be nil.
 func NewRegistry(persist func(id int64, st State), forget func(id int64)) *Registry {
-	return &Registry{m: map[int64]*State{}, persist: persist, forget: forget}
+	return &Registry{m: map[int64]*State{}, mirrorBarrier: semaphore.NewWeighted(math.MaxInt64),
+		mirrorProfiles: make(map[int64]*profileMirror), persist: persist, forget: forget}
 }
 
 // Restore seeds state loaded from the DB at startup (bypasses persistence).
@@ -161,7 +176,7 @@ func (r *Registry) Trip(id int64, errMsg string, hard bool) (tripped bool) {
 	return tripped
 }
 
-// Reset clears one profile's state — the UI's "立即恢复" action.
+// Reset clears one profile's state and schedules the usual best-effort deletion.
 func (r *Registry) Reset(id int64) {
 	r.mu.Lock()
 	delete(r.m, id)
@@ -170,6 +185,75 @@ func (r *Registry) Reset(id int64) {
 	if forget != nil {
 		forget(id)
 	}
+}
+
+// PersistIfCurrent runs a background write only while its snapshot is still
+// relevant. A confirmed reset waits for writes that have already started.
+func (r *Registry) PersistIfCurrent(ctx context.Context, id int64, st State, write func()) {
+	unlock := r.lockMirror(ctx, id)
+	if unlock == nil {
+		return
+	}
+	defer unlock()
+	if r.Get(id) == st {
+		write()
+	}
+}
+
+func (r *Registry) lockMirror(ctx context.Context, id int64) func() {
+	if id <= 0 {
+		if r.mirrorBarrier.Acquire(ctx, math.MaxInt64) != nil {
+			return nil
+		}
+		return func() { r.mirrorBarrier.Release(math.MaxInt64) }
+	}
+	if r.mirrorBarrier.Acquire(ctx, 1) != nil {
+		return nil
+	}
+	r.mu.Lock()
+	p := r.mirrorProfiles[id]
+	if p == nil {
+		p = &profileMirror{lock: semaphore.NewWeighted(1)}
+		r.mirrorProfiles[id] = p
+	}
+	p.users++
+	r.mu.Unlock()
+
+	drop := func() {
+		r.mu.Lock()
+		p.users--
+		if p.users == 0 {
+			delete(r.mirrorProfiles, id)
+		}
+		r.mu.Unlock()
+		r.mirrorBarrier.Release(1)
+	}
+	if p.lock.Acquire(ctx, 1) != nil {
+		drop()
+		return nil
+	}
+	return func() { p.lock.Release(1); drop() }
+}
+
+// ResetPersisted confirms the database deletion before clearing memory.
+// id <= 0 clears all profiles in one operation.
+func (r *Registry) ResetPersisted(ctx context.Context, id int64, remove func() error) error {
+	unlock := r.lockMirror(ctx, id)
+	if unlock == nil {
+		return ctx.Err()
+	}
+	defer unlock()
+	if err := remove(); err != nil {
+		return err
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if id > 0 {
+		delete(r.m, id)
+	} else {
+		clear(r.m)
+	}
+	return nil
 }
 
 // Snapshot returns a copy of all tracked state, for the status API.

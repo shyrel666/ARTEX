@@ -51,11 +51,15 @@ func bindSideProvider(p llm.Provider, cfg agent.Config, id int64, name string) l
 }
 
 func (s *Server) initSideQuestions() {
+	s.initSideQuestionState(true)
+}
+
+func (s *Server) initSideQuestionState(startBackground bool) {
 	s.side = &sideQuestionState{pending: map[string]sidequestion.Snapshot{}, latest: map[string]sidequestion.Snapshot{}, seen: map[string][2]int64{}, runs: map[string]sideRun{}, done: make(chan struct{})}
 	if n, err := strconv.Atoi(os.Getenv("ARTEX_BTW_MAX_OUTPUT_TOKENS")); err == nil && n >= 256 && n <= 32768 {
 		s.side.outputTokens = n
 	}
-	if s.m.pg == nil {
+	if s.m.pg == nil || !startBackground {
 		close(s.side.done)
 		return
 	}
@@ -261,7 +265,7 @@ func (s *Server) sideParent(w http.ResponseWriter, r *http.Request, kind string)
 			writeErr(w, 404, "intent not found")
 			return p, false
 		}
-		if n.State == "stopped" {
+		if n.State == db.StateIntentDeleted {
 			writeErr(w, 409, "Worker 已删除")
 			return p, false
 		}
@@ -400,12 +404,25 @@ func (s *Server) handleSideQuestions(w http.ResponseWriter, r *http.Request, p s
 		return
 	}
 	if err = s.m.pg.SaveSideSnapshot(r.Context(), *snap); err != nil {
-		writeErr(w, 500, err.Error())
+		if errors.Is(err, db.ErrSideParentGone) {
+			writeErr(w, 409, err.Error())
+		} else {
+			writeErr(w, 500, err.Error())
+		}
+		return
+	}
+	if !s.beginWork() {
+		writeErr(w, http.StatusServiceUnavailable, "服务正在停止")
 		return
 	}
 	e, created, err := s.m.pg.StartSideRequest(r.Context(), *snap, in.ClientID, in.Question)
 	if err != nil {
-		writeErr(w, 409, err.Error())
+		s.workWG.Done()
+		if errors.Is(err, db.ErrSideParentGone) || errors.Is(err, db.ErrSideBusy) || errors.Is(err, db.ErrSideClientIDConflict) {
+			writeErr(w, 409, err.Error())
+		} else {
+			writeErr(w, 500, err.Error())
+		}
 		return
 	}
 	if created {
@@ -413,13 +430,17 @@ func (s *Server) handleSideQuestions(w http.ResponseWriter, r *http.Request, p s
 		s.side.mu.Lock()
 		s.side.runs[e.ID] = sideRun{key: key, parent: p, cancel: cancel, done: make(chan struct{})}
 		s.side.mu.Unlock()
-		go s.runSide(ctx, cancel, *e, p, provider, *snap, agentQuestion)
+		go func() {
+			defer s.workWG.Done()
+			s.runSide(ctx, cancel, *e, p, provider, *snap, agentQuestion)
+		}()
+	} else {
+		s.workWG.Done()
 	}
 	writeJSON(w, 202, e)
 }
 
 func (s *Server) runSide(ctx context.Context, cancel context.CancelFunc, e sidequestion.Exchange, parent sidequestion.Parent, provider llm.Provider, snapshot sidequestion.Snapshot, agentQuestion string) {
-	defer cancel()
 	defer func() {
 		s.side.mu.Lock()
 		if run, ok := s.side.runs[e.ID]; ok {
@@ -434,7 +455,9 @@ func (s *Server) runSide(ctx context.Context, cancel context.CancelFunc, e sideq
 	}
 	// Deletions can race between request insertion and registration. Observe the
 	// persisted lifecycle even while a provider is blocked without emitting text.
+	monitorDone := make(chan struct{})
 	go func() {
+		defer close(monitorDone)
 		tick := time.NewTicker(500 * time.Millisecond)
 		defer tick.Stop()
 		for {
@@ -450,6 +473,7 @@ func (s *Server) runSide(ctx context.Context, cancel context.CancelFunc, e sideq
 			}
 		}
 	}()
+	defer func() { cancel(); <-monitorDone }()
 	lastSave := time.Now()
 	persist := func() (bool, error) {
 		e.Sequence++

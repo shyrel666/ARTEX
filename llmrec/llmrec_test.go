@@ -2,6 +2,7 @@ package llmrec
 
 import (
 	"context"
+	"database/sql"
 	"iter"
 	"os"
 	"testing"
@@ -10,6 +11,7 @@ import (
 	"github.com/Autumn-27/norma/llm"
 	"github.com/Autumn-27/norma/transcript"
 	"github.com/google/uuid"
+	_ "modernc.org/sqlite"
 )
 
 type completeProvider struct{}
@@ -79,6 +81,49 @@ func (meteredStreamProvider) Stream(context.Context, llm.CompletionRequest) iter
 			return
 		}
 		yield(llm.StreamEvent{Type: llm.SEMessageStop}, nil)
+	}
+}
+
+func TestConversationRecordingsRemainDeletable(t *testing.T) {
+	conn, err := sql.Open("sqlite", ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	conn.SetMaxOpenConns(1)
+	if _, err := conn.Exec(`
+CREATE TABLE llm_records (id INTEGER PRIMARY KEY, model, profile_name, session_id, task_id, worker,
+ latency_ms, input_tokens, output_tokens, cache_read, cache_write, status, error,
+ request_body, response_body, raw_request, raw_response);
+CREATE TABLE llm_usage (task_id, exploration_id, worker, model, profile_name, latency_ms,
+ input_tokens, output_tokens, cache_read, cache_write, status);`); err != nil {
+		t.Fatal(err)
+	}
+	pg := &db.DB{DB: conn}
+	rec := Wrap(meteredStreamProvider{}, pg, "model", "profile", "", "", nil)
+	ctx := transcript.WithSessionID(t.Context(), "exp0-btw-conversation")
+	req := llm.CompletionRequest{Messages: []llm.Message{llm.UserText("question")}}
+	for _, err := range rec.Stream(ctx, req) {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, _, _, err := rec.Complete(ctx, req); err != nil {
+		t.Fatal(err)
+	}
+	groups, err := pg.LLMTasks()
+	if err != nil || len(groups) != 1 || groups[0] != (db.LLMTask{TaskID: "0", Count: 2}) {
+		t.Fatalf("deletion groups = %+v, error = %v", groups, err)
+	}
+	if n, err := pg.DeleteLLMRecords("0"); err != nil || n != 2 {
+		t.Fatalf("deleted %d recordings, error = %v", n, err)
+	}
+	var calls, assigned int
+	if err := pg.QueryRow("SELECT count(*), count(task_id) FROM llm_usage").Scan(&calls, &assigned); err != nil {
+		t.Fatal(err)
+	}
+	if calls != 2 || assigned != 0 {
+		t.Fatalf("usage ledger has %d calls, %d assigned to a task", calls, assigned)
 	}
 }
 

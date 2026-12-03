@@ -444,3 +444,55 @@ func TestSideTaskArchiveVersions(t *testing.T) {
 		})
 	}
 }
+
+func TestSideWorkerStateLockingAllowsStoppedRejectsDeleted(t *testing.T) {
+	d, err := Open(testDSN(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = d.Close() })
+	task, err := d.CreateTask("side worker states", "lock check", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = d.DeleteTask(task.ID) })
+	es := d.Exploration(task.ExplorationID)
+	stoppedID, err := es.AddNode(KindIntent, map[string]any{"summary": "stopped worker"}, 1, "stopped", "planner", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deletedID, err := es.AddNode(KindIntent, map[string]any{"summary": "deleted worker"}, 1, StateIntentDeleted, "planner", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := t.Context()
+	makeSnap := func(iid int64) sidequestion.Snapshot {
+		return sidequestion.Snapshot{
+			Parent:     sidequestion.Parent{TaskID: task.ID, ExplorationID: task.ExplorationID, IntentID: iid},
+			RunID:      1,
+			Version:    1,
+			CapturedAt: time.Now().UTC(),
+			Model:      sidequestion.Model{Model: "fixture"},
+			Request:    llm.CompletionRequest{Messages: []llm.Message{llm.UserText("worker context")}},
+		}
+	}
+
+	stoppedSnap := makeSnap(stoppedID)
+	if err := d.SaveSideSnapshot(ctx, stoppedSnap); err != nil {
+		t.Fatalf("stopped worker snapshot rejected: %v", err)
+	}
+	if _, created, err := d.StartSideRequest(ctx, stoppedSnap, "req-stopped", "why stopped?"); err != nil || !created {
+		t.Fatalf("stopped worker side request rejected: created=%v err=%v", created, err)
+	}
+
+	deletedSnap := makeSnap(deletedID)
+	if err := d.SaveSideSnapshot(ctx, deletedSnap); !errors.Is(err, ErrSideParentGone) {
+		t.Fatalf("deleted worker snapshot err=%v, want ErrSideParentGone", err)
+	}
+	if got, err := d.SideSnapshot(ctx, deletedSnap.Parent.Key()); err != nil || got != nil {
+		t.Fatalf("deleted worker recreated snapshot: %+v %v", got, err)
+	}
+	if _, _, err := d.StartSideRequest(ctx, deletedSnap, "req-deleted", "should fail"); !errors.Is(err, ErrSideParentGone) {
+		t.Fatalf("deleted worker start err=%v, want ErrSideParentGone", err)
+	}
+}

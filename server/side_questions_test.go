@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"iter"
 	"net/http"
@@ -61,6 +62,7 @@ func TestSideHTTPPreparationCancellationAndClear(t *testing.T) {
 	for _, clear := range []bool{false, true} {
 		t.Run(fmt.Sprint(clear), func(t *testing.T) {
 			f := newSideHTTPFixture(t)
+			defer f.s.Close()
 			p, path := f.conversation(t)
 			snap := f.checkpoint(t, p)
 			for i := 0; i < 21; i++ {
@@ -140,12 +142,11 @@ type sideHTTPFixture struct {
 
 func newSideHTTPFixture(t *testing.T) *sideHTTPFixture {
 	t.Helper()
-	m, err := NewManager(t.TempDir(), "")
-	if err != nil {
-		t.Skipf("postgres unavailable (%v) — skipping", err)
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	s := &Server{m: m, engine: NewEngine(m), ctx: ctx, jwtKey: []byte("btw-test-signing-key-only"), chatBusy: map[string]bool{}}
+	useIsolatedServerSchema(t)
+	m := openRouteTestManager(t)
+	ctx, cancel := context.WithCancelCause(t.Context())
+	s := &Server{m: m, engine: NewEngine(m), ctx: ctx, cancel: cancel, jwtKey: []byte("btw-test-signing-key-only"), chatBusy: map[string]bool{}}
+	t.Cleanup(s.Close)
 	s.initSideQuestions()
 	p := &sideHTTPProvider{started: make(chan llm.CompletionRequest, 16), release: make(chan struct{})}
 	cfg := agent.Config{Format: llm.FormatOpenAI, BaseURL: "http://fixture.invalid", Model: "fixture", Stream: true}
@@ -159,15 +160,6 @@ func newSideHTTPFixture(t *testing.T) *sideHTTPFixture {
 		t.Fatal(err)
 	}
 	f := &sideHTTPFixture{s: s, m: m, provider: p, handler: s.Handler(), token: token}
-	t.Cleanup(func() {
-		cancel()
-		for _, done := range s.cancelSideWhere(func(sidequestion.Parent) bool { return true }) {
-			<-done
-		}
-		<-s.side.done
-		s.flushSideSnapshots()
-		m.Close()
-	})
 	return f
 }
 func (f *sideHTTPFixture) call(t *testing.T, method, path string, body any, want int) *httptest.ResponseRecorder {
@@ -188,7 +180,7 @@ func (f *sideHTTPFixture) conversation(t *testing.T) (sidequestion.Parent, strin
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = f.m.pg.DeleteConversation(c.ID) })
+	t.Cleanup(func() { checkCleanup(t, "delete side fixture conversation", f.m.pg.DeleteConversation(c.ID)) })
 	return sidequestion.Parent{ConversationID: c.ID}, fmt.Sprintf("/api/conversations/%d/side-questions", c.ID)
 }
 func (f *sideHTTPFixture) checkpoint(t *testing.T, p sidequestion.Parent) sidequestion.Snapshot {
@@ -226,6 +218,7 @@ func waitSide(t *testing.T, d *db.DB, id, status string) *sidequestion.Exchange 
 
 func TestSideHTTPBusyIsolationClearAndReconnect(t *testing.T) {
 	f := newSideHTTPFixture(t)
+	defer f.s.Close()
 	p, path := f.conversation(t)
 	f.call(t, "POST", path, map[string]string{"question": "old session", "client_request_id": "old"}, 409)
 	f.checkpoint(t, p)
@@ -305,6 +298,7 @@ func TestSideHTTPBusyIsolationClearAndReconnect(t *testing.T) {
 
 func TestSideHTTPGlobalLimitTaskWorkerAndDeletion(t *testing.T) {
 	f := newSideHTTPFixture(t)
+	defer f.s.Close()
 	var requests []sidequestion.Exchange
 	for i := 0; i < 20; i++ {
 		p, path := f.conversation(t)
@@ -328,7 +322,7 @@ func TestSideHTTPGlobalLimitTaskWorkerAndDeletion(t *testing.T) {
 		t.Fatal(err)
 	}
 	id, _ := strconv.ParseInt(task.ID, 10, 64)
-	t.Cleanup(func() { _ = f.m.pg.DeleteTask(id) })
+	t.Cleanup(func() { checkCleanup(t, "delete side fixture task", f.m.pg.DeleteTask(id)) })
 	iid, err := task.Store.AddNode(db.KindIntent, map[string]any{"summary": "own worker"}, 1, "paused", "planner", nil)
 	if err != nil {
 		t.Fatal(err)
@@ -354,6 +348,7 @@ func TestSideHTTPGlobalLimitTaskWorkerAndDeletion(t *testing.T) {
 
 func TestSideCheckpointPersistsBeforeAdmissionAndRestart(t *testing.T) {
 	f := newSideHTTPFixture(t)
+	defer f.s.Close()
 	p, path := f.conversation(t)
 	bound := bindSideProvider(f.provider, f.s.llmCfg, 0, "fixture")
 	ctx, deps := sidequestion.Attach(f.s.ctx, p, harness.QueryDeps{}, bound)
@@ -388,10 +383,10 @@ func TestSideCheckpointPersistsBeforeAdmissionAndRestart(t *testing.T) {
 	if _, err = f.m.pg.UpdateSideRequest(t.Context(), *orphan); err != nil {
 		t.Fatal(err)
 	}
-	ctx2, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	restarted := &Server{m: f.m, ctx: ctx2, llmCfg: f.s.llmCfg, llmDirect: bound, llmOn: true}
+	ctx2, cancel := context.WithCancelCause(t.Context())
+	restarted := &Server{m: f.m, ctx: ctx2, cancel: cancel, llmCfg: f.s.llmCfg, llmDirect: bound, llmOn: true}
 	restarted.initSideQuestions()
+	defer restarted.Close()
 	if got := waitSide(t, f.m.pg, orphan.ID, "interrupted"); got.Answer != "saved before crash" {
 		t.Fatal("restart discarded partial answer")
 	}
@@ -415,12 +410,18 @@ func TestSideCheckpointPersistsBeforeAdmissionAndRestart(t *testing.T) {
 
 func TestSideRejectsDeletedOrChangedCachedProfile(t *testing.T) {
 	f := newSideHTTPFixture(t)
+	defer f.s.Close()
 	p := &db.LLMProfile{Name: "btw-cached-profile", Format: "openai", BaseURL: "http://fixture.invalid", APIKey: "test-only", Model: "fixture", Streaming: true}
 	id, err := f.m.pg.SaveProfile(p)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = f.m.pg.DeleteProfile(id) })
+	t.Cleanup(func() {
+		err := f.m.pg.DeleteProfile(id)
+		if !errors.Is(err, db.ErrLLMProfileNotFound) {
+			checkCleanup(t, "delete side fixture profile", err)
+		}
+	})
 	cfg, ok := f.s.loadProfileConfig(id)
 	if !ok {
 		t.Fatal("profile unavailable")
@@ -446,12 +447,13 @@ func TestSideRejectsDeletedOrChangedCachedProfile(t *testing.T) {
 
 func TestSideTaskDrainPersistsBeforeArchive(t *testing.T) {
 	f := newSideHTTPFixture(t)
+	defer f.s.Close()
 	task, err := f.m.CreateTask("side archive drain", "context", nil, 0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
 	id, _ := strconv.ParseInt(task.ID, 10, 64)
-	t.Cleanup(func() { _ = f.m.pg.DeleteTask(id) })
+	t.Cleanup(func() { checkCleanup(t, "delete side fixture task", f.m.pg.DeleteTask(id)) })
 	p := sidequestion.Parent{TaskID: id, ExplorationID: task.ExpID}
 	f.checkpoint(t, p)
 	path := "/api/tasks/" + task.ID + "/chat/side-questions"
@@ -491,12 +493,13 @@ func TestSideTaskDrainPersistsBeforeArchive(t *testing.T) {
 
 func TestSideRestoredWorkerRuntimePublishesNewCheckpoint(t *testing.T) {
 	f := newSideHTTPFixture(t)
+	defer f.s.Close()
 	task, err := f.m.CreateTask("restore side publisher", "context", nil, 3600, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
 	id, _ := strconv.ParseInt(task.ID, 10, 64)
-	t.Cleanup(func() { _ = f.m.pg.DeleteTask(id) })
+	t.Cleanup(func() { checkCleanup(t, "delete side fixture task", f.m.pg.DeleteTask(id)) })
 	if err := f.m.pg.SetPaused(id, true); err != nil {
 		t.Fatal(err)
 	}
@@ -507,11 +510,6 @@ func TestSideRestoredWorkerRuntimePublishesNewCheckpoint(t *testing.T) {
 	// Exercise the production startup path, including the deadline coordinator
 	// which registers the shared runtime before the worker loops.
 	f.s.restoreTaskRuntimes()
-	t.Cleanup(func() {
-		for _, task := range f.m.List() {
-			f.s.engine.StopTask(task.ID)
-		}
-	})
 	f.s.engine.runtimeMu.Lock()
 	runtime := f.s.engine.runtimes[task.ID]
 	f.s.engine.runtimeMu.Unlock()
@@ -530,5 +528,156 @@ func TestSideRestoredWorkerRuntimePublishesNewCheckpoint(t *testing.T) {
 	snap, err := f.m.pg.SideSnapshot(t.Context(), p.Key())
 	if err != nil || snap == nil || snap.Request.Messages[0].Text() != "after restart context" {
 		t.Fatalf("restored runtime lost checkpoint publisher: %+v %v", snap, err)
+	}
+}
+
+func TestSideHTTPStoppedWorkerAllowedAndDeletedRaceReturns409(t *testing.T) {
+	f := newSideHTTPFixture(t)
+	defer f.s.Close()
+	close(f.provider.release)
+	task, err := f.m.CreateTask("side stopped vs deleted", "context", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, _ := strconv.ParseInt(task.ID, 10, 64)
+	t.Cleanup(func() { checkCleanup(t, "delete side fixture task", f.m.pg.DeleteTask(id)) })
+
+	// Stopped worker must be accepted end-to-end (HTTP + DB lock).
+	stoppedID, err := task.Store.AddNode(db.KindIntent, map[string]any{"summary": "stopped worker"}, 1, "stopped", "planner", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stoppedParent := sidequestion.Parent{TaskID: id, ExplorationID: task.ExpID, IntentID: stoppedID}
+	f.checkpoint(t, stoppedParent)
+	stoppedPath := fmt.Sprintf("/api/tasks/%s/intents/%d/side-questions", task.ID, stoppedID)
+	e := decodeSide(t, f.call(t, "POST", stoppedPath, map[string]string{"question": "status?", "client_request_id": "stopped-ok"}, 202))
+	waitSide(t, f.m.pg, e.ID, "completed")
+
+	// Simulate a request that passed sideParent just before SoftDeleteIntent committed.
+	deletedID, err := task.Store.AddNode(db.KindIntent, map[string]any{"summary": "soft deleted worker"}, 1, "paused", "planner", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deletedParent := sidequestion.Parent{TaskID: id, ExplorationID: task.ExpID, IntentID: deletedID}
+	snap := f.checkpoint(t, deletedParent)
+	f.s.side.mu.Lock()
+	f.s.side.latest[deletedParent.Key()] = snap
+	f.s.side.mu.Unlock()
+	if _, err := task.Store.SoftDeleteIntent(deletedID, "not needed"); err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodPost, fmt.Sprintf("/api/tasks/%s/intents/%d/side-questions", task.ID, deletedID),
+		strings.NewReader(`{"question":"race after soft delete","client_request_id":"race-del"}`))
+	rec := httptest.NewRecorder()
+	f.s.handleSideQuestions(rec, req, deletedParent)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("soft-delete race status=%d body=%s, want 409", rec.Code, rec.Body.String())
+	}
+	if got, err := f.m.pg.SideSnapshot(t.Context(), deletedParent.Key()); err != nil || got != nil {
+		t.Fatalf("soft-deleted worker session resurrected: %+v %v", got, err)
+	}
+}
+
+func TestHardDeleteRollbackPreservesRunningSideQuestion(t *testing.T) {
+	f := newSideHTTPFixture(t)
+	defer f.s.Close()
+	task, err := f.m.CreateTask("hard delete rollback side", "context", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, _ := strconv.ParseInt(task.ID, 10, 64)
+	t.Cleanup(func() { checkCleanup(t, "delete side fixture task", f.m.pg.DeleteTask(id)) })
+
+	rootID, err := task.Store.AddNode(db.KindIntent, map[string]any{"summary": "root intent"}, 1, "paused", "planner", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	factID, err := task.Store.AddNode(db.KindFact, map[string]any{"summary": "fact"}, 1, "confirmed", "worker", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	childID, err := task.Store.AddNode(db.KindIntent, map[string]any{"summary": "child intent"}, 1, "paused", "planner", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := task.Store.Link(rootID, db.RelYields, factID); err != nil {
+		t.Fatal(err)
+	}
+	if err := task.Store.Link(factID, db.RelDerivedFrom, childID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := task.Store.AppendActivity(db.Activity{NodeID: &childID, Worker: "work#1", Kind: "text", Summary: "child step"}); err != nil {
+		t.Fatal(err)
+	}
+
+	childParent := sidequestion.Parent{TaskID: id, ExplorationID: task.ExpID, IntentID: childID}
+	f.checkpoint(t, childParent)
+	childPath := fmt.Sprintf("/api/tasks/%s/intents/%d/side-questions", task.ID, childID)
+	sideReq := decodeSide(t, f.call(t, "POST", childPath, map[string]string{"question": "still alive?", "client_request_id": "keep-alive"}, 202))
+	select {
+	case <-f.provider.started:
+	case <-time.After(time.Second):
+		t.Fatal("side question did not start")
+	}
+
+	// Block cancelIntentTx on DELETE FROM activity (after node locks & deletion set
+	// calculation) and cancel its context to force a rollback.
+	lockTx, err := f.m.pg.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lockTx.Rollback()
+	var blockerPID int
+	if err := lockTx.QueryRow(`SELECT pg_backend_pid()`).Scan(&blockerPID); err != nil {
+		t.Fatal(err)
+	}
+	var actID int64
+	if err := lockTx.QueryRow(`SELECT id FROM activity WHERE exploration_id=$1 AND node_id=$2 FOR UPDATE`, task.ExpID, childID).Scan(&actID); err != nil {
+		t.Fatal(err)
+	}
+
+	delCtx, cancelDel := context.WithCancel(t.Context())
+	delDone := make(chan error, 1)
+	go func() {
+		_, err := f.s.deleteIntentCascade(delCtx, task, rootID)
+		delDone <- err
+	}()
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		var blocked bool
+		if err := f.m.pg.QueryRow(`SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND $1=ANY(pg_blocking_pids(pid)))`, blockerPID).Scan(&blocked); err != nil {
+			t.Fatal(err)
+		}
+		if blocked {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("hard delete did not reach activity delete lock")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	cancelDel()
+	select {
+	case err := <-delDone:
+		if err == nil {
+			t.Fatal("expected cancelled hard delete to fail")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("cancelled hard delete did not unwind")
+	}
+	_ = lockTx.Rollback()
+
+	// The rolled-back hard delete must not have cancelled the live side question.
+	f.s.side.mu.Lock()
+	_, stillTracked := f.s.side.runs[sideReq.ID]
+	f.s.side.mu.Unlock()
+	if !stillTracked {
+		t.Fatal("side question was cancelled despite hard-delete rollback")
+	}
+	close(f.provider.release)
+	done := waitSide(t, f.m.pg, sideReq.ID, "completed")
+	if done.Answer != "partial answer" {
+		t.Fatalf("unexpected completed side answer after rollback: %+v", done)
 	}
 }

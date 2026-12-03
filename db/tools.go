@@ -1,8 +1,10 @@
 package db
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
+	"strings"
 )
 
 // Tool is one row of the built-in tool catalog. key + handler live in code; this
@@ -24,6 +26,13 @@ type Tool struct {
 
 const toolCols = `key, system, description, schema, agents, enabled, kind, exec, deferred`
 
+func normalizeToolAgents(agents json.RawMessage) json.RawMessage {
+	if value := strings.TrimSpace(string(agents)); value == "" || value == "null" {
+		return json.RawMessage("[]")
+	}
+	return agents
+}
+
 // SeedTool inserts a built-in tool's code-defined defaults ONCE. ON CONFLICT DO
 // NOTHING: an existing row (possibly edited in the UI) is never overwritten on
 // startup — that's what keeps page edits from being wiped every restart. Use
@@ -32,9 +41,7 @@ func (d *DB) SeedTool(key, desc string, schema, agents json.RawMessage) error {
 	if len(schema) == 0 {
 		schema = json.RawMessage("{}")
 	}
-	if len(agents) == 0 {
-		agents = json.RawMessage("[]")
-	}
+	agents = normalizeToolAgents(agents)
 	_, err := d.Exec(`
 INSERT INTO tools(key, system, description, schema, agents, enabled)
 VALUES ($1, true, $2, $3, $4, true)
@@ -77,9 +84,7 @@ func (d *DB) UpsertToolForce(key, desc string, schema, agents json.RawMessage) e
 	if len(schema) == 0 {
 		schema = json.RawMessage("{}")
 	}
-	if len(agents) == 0 {
-		agents = json.RawMessage("[]")
-	}
+	agents = normalizeToolAgents(agents)
 	_, err := d.Exec(`
 INSERT INTO tools(key, system, description, schema, agents, enabled)
 VALUES ($1, true, $2, $3, $4, true)
@@ -159,9 +164,7 @@ func (d *DB) CreateCustomTool(t *Tool) error {
 		exec = json.RawMessage("{}")
 	}
 	agents, _ := json.Marshal(t.Agents)
-	if len(agents) == 0 {
-		agents = json.RawMessage("[]")
-	}
+	agents = normalizeToolAgents(agents)
 	_, err := d.Exec(`
 INSERT INTO tools(key, system, description, schema, agents, enabled, kind, exec, deferred)
 VALUES ($1, false, $2, $3, $4, $5, $6, $7, $8)`,
@@ -172,6 +175,10 @@ VALUES ($1, false, $2, $3, $4, $5, $6, $7, $8)`,
 // UpdateCustomTool updates a custom tool's editable fields (kind/exec/deferred +
 // desc/schema/agents/enabled). Only touches system=false rows.
 func (d *DB) UpdateCustomTool(t *Tool) error {
+	return updateCustomTool(context.Background(), d, t.Key, t)
+}
+
+func updateCustomTool(ctx context.Context, q configRowQueryer, key string, t *Tool) error {
 	schema := t.Schema
 	if len(schema) == 0 {
 		schema = json.RawMessage("{}")
@@ -181,14 +188,31 @@ func (d *DB) UpdateCustomTool(t *Tool) error {
 		exec = json.RawMessage("{}")
 	}
 	agents, _ := json.Marshal(t.Agents)
-	if len(agents) == 0 {
-		agents = json.RawMessage("[]")
-	}
-	_, err := d.Exec(`
+	agents = normalizeToolAgents(agents)
+	return q.QueryRowContext(ctx, `
 UPDATE tools SET description=$2, schema=$3, agents=$4, enabled=$5, kind=$6, exec=$7, deferred=$8
-WHERE key=$1 AND system=false`,
-		t.Key, t.Description, schema, agents, t.Enabled, t.Kind, exec, t.Deferred)
-	return err
+WHERE key=$1 AND system=false RETURNING key`,
+		key, t.Description, schema, agents, t.Enabled, t.Kind, exec, t.Deferred).Scan(&key)
+}
+
+// PatchCustomTool reads and updates an existing custom tool under a row lock.
+func (d *DB) PatchCustomTool(ctx context.Context, key string, patch func(*Tool) error) error {
+	tx, err := d.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	t, err := scanTool(tx.QueryRowContext(ctx, `SELECT `+toolCols+` FROM tools WHERE key=$1 AND system=false FOR UPDATE`, key))
+	if err != nil {
+		return err
+	}
+	if err := patch(t); err != nil {
+		return err
+	}
+	if err := updateCustomTool(ctx, tx, key, t); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // DeleteCustomTool removes a custom tool (system=false only; built-ins protected).
@@ -222,9 +246,7 @@ func (d *DB) UpdateTool(key, desc string, schema, agents json.RawMessage, enable
 	if len(schema) == 0 {
 		schema = json.RawMessage("{}")
 	}
-	if len(agents) == 0 {
-		agents = json.RawMessage("[]")
-	}
+	agents = normalizeToolAgents(agents)
 	_, err := d.Exec(`
 UPDATE tools SET description=$2, schema=$3, agents=$4, enabled=$5 WHERE key=$1`,
 		key, desc, schema, agents, enabled)

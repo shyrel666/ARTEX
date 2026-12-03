@@ -76,7 +76,11 @@ func (d *DB) GetInterceptExecution(id int64) (*InterceptExecution, error) {
 		return nil, ErrInterceptExecutionUnavailable
 	}
 	call := out.Items[0]
-	if call.Kind != "tool_use" || call.Tool != approval.ToolName {
+	executionTool := audit.ExecutionTool
+	if executionTool == "" {
+		executionTool = approval.ToolName
+	}
+	if call.Kind != "tool_use" || call.Tool != executionTool {
 		return nil, ErrInterceptExecutionUnavailable
 	}
 	if len(out.Items) == 2 {

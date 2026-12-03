@@ -40,7 +40,7 @@ func TestReviewCompletionSendsCurrentCallWithoutHistory(t *testing.T) {
 	}
 	p := &reviewCaptureProvider{}
 	prompt := intercept.EffectiveJudgePrompt(intercept.DefaultJudgePrompt)
-	reply, err := reviewCompletion(ctx, p, prompt, input)
+	reply, err := reviewCompletion(ctx, p, true, prompt, input)
 	if err != nil || intercept.ParseVerdict(reply).Action != "ask" {
 		t.Fatalf("%s %v", reply, err)
 	}
@@ -72,5 +72,30 @@ func TestReviewCompletionSendsCurrentCallWithoutHistory(t *testing.T) {
 	}
 	if got.Version != 4 || got.Background == nil || got.Background.Source != intercept.BackgroundUserMessage || got.Background.Text != "清理本次测试文件" || got.WorkingDir != "/tmp/review-fixture" || string(got.Arguments) != string(args) || strings.Contains(body, "worker speculation") || strings.Contains(body, "GLOBAL_OVERVIEW_SENTINEL") {
 		t.Fatalf("wrong model input: %s", body)
+	}
+}
+
+func TestValidateInterceptRuleReqMatchFields(t *testing.T) {
+	req := interceptRuleReq{
+		Name: "allow command", ToolScope: "Bash", MatchTarget: "tool_input", MatchType: "regex",
+		Pattern: `^git status$`, Action: "allow",
+		MatchFields: []string{" command ", "command", "options.tag"},
+	}
+	if err := validateInterceptRuleReq(&req); err != nil {
+		t.Fatalf("valid match_fields rejected: %v", err)
+	}
+	if len(req.MatchFields) != 2 || req.MatchFields[0] != "command" || req.MatchFields[1] != "options.tag" {
+		t.Fatalf("unexpected normalized match_fields: %v", req.MatchFields)
+	}
+	for _, bad := range []interceptRuleReq{
+		{Name: "missing tool", MatchTarget: "tool_input", MatchType: "string", Pattern: "draft", Action: "allow"},
+		{Name: "space in path", MatchTarget: "tool_input", MatchType: "string", Pattern: "draft", Action: "deny", MatchFields: []string{"batch. tag"}},
+		{Name: "wrong target", MatchTarget: "tool_name", MatchType: "string", Pattern: "Bash", Action: "allow", MatchFields: []string{"command"}},
+		{Name: "empty field", ToolScope: "Bash", MatchTarget: "tool_input", MatchType: "string", Pattern: "git", Action: "allow", MatchFields: []string{"  "}},
+		{Name: "empty segment", ToolScope: "Bash", MatchTarget: "tool_input", MatchType: "string", Pattern: "git", Action: "allow", MatchFields: []string{"options..tag"}},
+	} {
+		if err := validateInterceptRuleReq(&bad); err == nil {
+			t.Fatalf("invalid rule accepted: %+v", bad)
+		}
 	}
 }

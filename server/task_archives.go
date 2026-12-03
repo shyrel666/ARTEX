@@ -62,7 +62,7 @@ func (s *Server) startTaskArchiveWorker() {
 		defer s.archiveWG.Done()
 		ticker := time.NewTicker(taskArchivePollInterval)
 		defer ticker.Stop()
-		for {
+		for s.ctx.Err() == nil {
 			if err := s.runOneTaskArchiveJob(); err != nil {
 				log.Printf("[task-archive] worker: %v", err)
 			}
@@ -230,11 +230,11 @@ func (s *Server) archiveTask(job *pgdb.TaskArchive) (runErr error) {
 		log.Printf("[task-archive] task %s: %s", taskID, warning)
 		_ = s.m.pg.AppendTaskArchiveWarning(job.ID, warning)
 	}
+	s.m.forgetTask(taskID, job.TaskID)
 	s.engine.StopTask(taskID)
 	s.taskAgentMu.Lock()
 	delete(s.taskAgents, taskID)
 	s.taskAgentMu.Unlock()
-	s.m.forgetTask(taskID, job.TaskID)
 	return nil
 }
 

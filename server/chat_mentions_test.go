@@ -117,24 +117,18 @@ func TestChatMentionPagination(t *testing.T) {
 }
 
 func TestChatMentionWorkerReceivesServerDetails(t *testing.T) {
-	m, err := NewManager(t.TempDir(), "")
-	if err != nil {
-		t.Skipf("postgres unavailable (%v) — skipping", err)
-	}
-	defer m.Close()
-	ctx, cancel := context.WithCancel(context.Background())
-	s := &Server{ctx: ctx, m: m, engine: NewEngine(m)}
+	m := openRouteTestManager(t)
+	ctx, cancel := context.WithCancelCause(t.Context())
+	s := &Server{ctx: ctx, cancel: cancel, m: m, engine: NewEngine(m)}
+	defer s.Close()
 	task, err := m.CreateTask("Worker mention test", "Read referenced records", nil, 0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() {
-		cancel()
-		drain, stop := context.WithTimeout(context.Background(), 5*time.Second)
-		defer stop()
-		_ = s.waitTaskQuiescent(drain, task.ID)
-		_, _ = m.DeleteTask(task.ID, DeleteTaskOptions{})
-	}()
+	t.Cleanup(func() {
+		_, err := m.DeleteTask(task.ID, DeleteTaskOptions{})
+		checkCleanup(t, "delete worker fixture task", err)
+	})
 	iid, err := task.Store.AddNode(db.KindIntent, map[string]any{"summary": "Read referenced records only"}, 1, "paused", "human", nil)
 	if err != nil {
 		t.Fatal(err)
@@ -143,7 +137,7 @@ func TestChatMentionWorkerReceivesServerDetails(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer m.pg.DeleteFinding(fid)
+	t.Cleanup(func() { _, err := m.pg.DeleteFinding(fid); checkCleanup(t, "delete worker fixture finding", err) })
 	requests := make(chan llm.CompletionRequest, 10)
 	worker := agent.NewWorker(retestProvider{complete: func(_ context.Context, req llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
 		requests <- req

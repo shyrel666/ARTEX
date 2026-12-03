@@ -3,6 +3,7 @@ package db
 import (
 	"fmt"
 	"net"
+	"net/netip"
 	"net/url"
 	"strings"
 )
@@ -49,20 +50,23 @@ func matchOne(r AssetInterceptRule, domains, ips, urls []string) (string, bool) 
 	}
 	switch r.Kind {
 	case "exact_domain":
+		want := DomainKey(p)
 		for _, d := range domains {
-			if strings.EqualFold(strings.TrimSpace(d), p) {
+			if want != "" && DomainKey(d) == want {
 				return d, true
 			}
 		}
 	case "exact_ip":
+		want := parseIPStripZone(p)
 		for _, ip := range ips {
-			if strings.TrimSpace(ip) == p {
+			if want != nil && want.Equal(parseIPStripZone(ip)) {
 				return ip, true
 			}
 		}
 	case "exact_url":
+		want, _, err := ParseAssetGateURL(p)
 		for _, u := range urls {
-			if strings.TrimSpace(u) == p {
+			if got, _, parseErr := ParseAssetGateURL(u); err == nil && parseErr == nil && want == got {
 				return u, true
 			}
 		}
@@ -92,12 +96,19 @@ func matchOne(r AssetInterceptRule, domains, ips, urls []string) (string, bool) 
 			return "", false
 		}
 		for _, ip := range ips {
-			if pip := net.ParseIP(strings.TrimSpace(ip)); pip != nil && ipnet.Contains(pip) {
+			if pip := parseIPStripZone(ip); pip != nil && ipnet.Contains(pip) {
 				return ip, true
 			}
 		}
 	}
 	return "", false
+}
+
+func parseIPStripZone(s string) net.IP {
+	if addr, err := netip.ParseAddr(strings.TrimSpace(s)); err == nil {
+		return net.ParseIP(addr.WithZone("").String())
+	}
+	return nil
 }
 
 // MatchAssetInterceptRules 返回第一条命中给定 域名/IP/URL 候选串的启用规则，及命中的具体值。
@@ -114,33 +125,169 @@ func MatchAssetInterceptRules(rules []AssetInterceptRule, domains, ips, urls []s
 	return AssetInterceptRule{}, "", false
 }
 
-// interceptCandidates 提取一个已落库资产用于拦截匹配的 域名/IP/URL 候选串。
-// URL 的 host 会被拆出并归类，使「只带 URL」的服务类资产也能被 域名/IP 规则命中。
-func (a *Asset) interceptCandidates() (domains, ips, urls []string) {
-	add := func(dst *[]string, s string) {
-		if s = strings.TrimSpace(s); s != "" {
-			*dst = append(*dst, s)
+// NormalizeAssetWriteURL validates a URL for new service/endpoint writes and
+// returns the persistence key (keeping trailing dots and IPv6 zone IDs so
+// legacy assets deduplicate to the same row and distinct link-local interfaces
+// do not collide) together with the normalized policy host.
+func NormalizeAssetWriteURL(raw string) (storedURL, host string, err error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", "", fmt.Errorf("url is required")
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return "", "", fmt.Errorf("资产 URL 格式无效（须包含 http:// 或 https:// 协议与有效主机）")
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if (scheme != "http" && scheme != "https") || u.Host == "" || u.Hostname() == "" {
+		return "", "", fmt.Errorf("资产 URL 须为包含 http:// 或 https:// 协议的完整 URL")
+	}
+	_, host, err = ParseAssetGateURL(trimmed)
+	if err != nil {
+		return "", "", err
+	}
+	return normalizeURL(trimmed), host, nil
+}
+
+// ParseAssetGateURL extracts and normalizes the target used by asset policy.
+// Accept host-only legacy values for matching and require a real host.
+// The URL target preserves the address family and case-sensitive IPv6 zone.
+// The host used by IP and CIDR rules strips the zone and unmaps IPv4.
+func ParseAssetGateURL(raw string) (target, host string, err error) {
+	target, host, _, err = parseAssetGateURL(raw)
+	return
+}
+
+func parseAssetGateURL(raw string) (target, host, rawHost string, err error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", "", "", fmt.Errorf("资产 URL 必须包含有效主机")
+	}
+	if strings.HasPrefix(raw, "//") {
+		raw = "http:" + raw
+	} else if !strings.Contains(raw, "://") {
+		raw = "http://" + raw
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Hostname() == "" {
+		return "", "", "", fmt.Errorf("资产 URL 必须包含有效主机")
+	}
+	rawHost = strings.TrimSpace(u.Hostname())
+	var targetHost string
+	if addr, parseErr := netip.ParseAddr(rawHost); parseErr == nil {
+		host = addr.WithZone("").Unmap().String()
+		targetHost = addr.String()
+	} else {
+		host = DomainKey(rawHost)
+		targetHost = host
+	}
+	if host == "" {
+		return "", "", "", fmt.Errorf("资产 URL 必须包含有效主机")
+	}
+	if port := u.Port(); port != "" {
+		u.Host = net.JoinHostPort(targetHost, port)
+	} else if strings.Contains(targetHost, ":") {
+		u.Host = "[" + targetHost + "]"
+	} else {
+		u.Host = targetHost
+	}
+	return normalizeURL(u.String()), host, rawHost, nil
+}
+
+type assetRuleTargets struct {
+	domains, ips, urls []string
+}
+
+func (t *assetRuleTargets) addHost(host string, keepRaw bool) {
+	trimmed := strings.TrimSpace(host)
+	if trimmed == "" {
+		return
+	}
+	if addr, err := netip.ParseAddr(trimmed); err == nil {
+		normalized := addr.WithZone("").Unmap().String()
+		t.ips = append(t.ips, normalized)
+		if keepRaw && trimmed != normalized {
+			t.ips = append(t.ips, trimmed)
+		}
+		return
+	}
+	host = DomainKey(trimmed)
+	if host == "" {
+		return
+	}
+	t.domains = append(t.domains, host)
+	if keepRaw && trimmed != host {
+		t.domains = append(t.domains, trimmed)
+	}
+}
+
+// EvaluateAssetRecordGate checks block rules against every affected target,
+// while allow rules apply to the asset's own identity.
+func (a *Asset) EvaluateAssetRecordGate(blockRules, allowRules []AssetInterceptRule) AssetGateDecision {
+	var primary, all assetRuleTargets
+	switch {
+	case a.URL != "":
+		target, host, rawHost, err := parseAssetGateURL(a.URL)
+		if err != nil {
+			return AssetGateDecision{Reason: err.Error()}
+		}
+		primary.urls = append(primary.urls, strings.TrimSpace(a.URL), target)
+		primary.addHost(host, false)
+		all.addHost(rawHost, true)
+	case a.Type == "ip":
+		primary.addHost(a.IP, false)
+	default:
+		if strings.TrimSpace(a.Domain) != "" {
+			primary.addHost(a.Domain, false)
+		} else {
+			primary.addHost(a.IP, false)
 		}
 	}
-	add(&domains, a.Domain)
-	add(&domains, a.RootDomain)
-	for _, d := range a.BoundDomains {
-		add(&domains, d)
+
+	all.urls = primary.urls
+	all.domains = append(all.domains, primary.domains...)
+	all.ips = append(all.ips, primary.ips...)
+	// Preserve raw forms for existing fuzzy block rules.
+	if domain := strings.TrimSpace(a.Domain); domain != "" {
+		all.domains = append(all.domains, domain)
 	}
-	add(&ips, a.IP)
-	add(&urls, a.URL)
-	if a.URL != "" {
-		if u, err := url.Parse(a.URL); err == nil {
-			if h := u.Hostname(); h != "" {
-				if net.ParseIP(h) != nil {
-					add(&ips, h)
-				} else {
-					add(&domains, h)
+	if ip := strings.TrimSpace(a.IP); ip != "" {
+		all.ips = append(all.ips, ip)
+	}
+	all.addHost(a.RootDomain, true)
+	all.addHost(a.Domain, true)
+	all.addHost(a.IP, true)
+	for _, host := range primary.domains {
+		root, _ := RootDomain(host)
+		all.addHost(root, true)
+	}
+	for _, domain := range a.BoundDomains {
+		all.addHost(domain, true)
+	}
+	switch strings.ToUpper(strings.TrimSpace(a.RecordType)) {
+	case "A", "AAAA":
+		for _, value := range a.RecordValue {
+			for _, part := range strings.Split(value, ",") {
+				if ip := net.ParseIP(strings.TrimSpace(part)); ip != nil {
+					all.addHost(part, true)
+				}
+			}
+		}
+	case "CNAME", "DNAME", "MX", "NS", "PTR", "SRV":
+		for _, value := range a.RecordValue {
+			for _, part := range strings.Split(value, ",") {
+				fields := strings.Fields(part)
+				if len(fields) > 0 {
+					all.addHost(fields[len(fields)-1], true)
 				}
 			}
 		}
 	}
-	return domains, ips, urls
+
+	if d := EvaluateAssetGate(blockRules, nil, all.domains, all.ips, all.urls); !d.Allowed {
+		return d
+	}
+	return EvaluateAssetGate(nil, allowRules, primary.domains, primary.ips, primary.urls)
 }
 
 // InterceptLabel 返回资产的简短标识，用于给 agent 的说明消息。
@@ -241,8 +388,7 @@ func (s *AssetStore) CheckAssetsIntercept(taskID int64, ids []int64) ([]AssetInt
 	}
 	var hits []AssetInterceptHit
 	for _, a := range assets {
-		domains, ips, urls := a.interceptCandidates()
-		if d := EvaluateAssetGate(blockRules, allowRules, domains, ips, urls); !d.Allowed {
+		if d := a.EvaluateAssetRecordGate(blockRules, allowRules); !d.Allowed {
 			hits = append(hits, AssetInterceptHit{Asset: a, Reason: d.Reason})
 		}
 	}
