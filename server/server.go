@@ -212,6 +212,7 @@ func newServer(ctx context.Context, m *Manager, skillDir, dataDir, keyDir string
 		s.seedPythonInterpreter()
 		if startBackground {
 			s.startBackground(func() { s.evidenceStore().RunGC(s.ctx) })
+			s.startBackground(func() { s.runDraftGC(s.ctx) })
 			s.startBackground(func() { newScheduler(s).Run(s.ctx) })
 			// 漏洞 IM 推送投递引擎。与 Scheduler 并列但独立：推送的实时性要求(3s)
 			// 与触发器的业务节奏不同，且两者失败互不牵连——推送卡住不该影响 agent 触发。
