@@ -13,6 +13,8 @@ New-Item -ItemType Directory -Force -Path $localNorma | Out-Null
 
 # A separate modfile keeps the shared Go module cache and project go.mod unchanged.
 function Replace-Once([string]$Source, [string]$Before, [string]$After) {
+    $Before = $Before.Replace("`r`n", "`n")
+    $After = $After.Replace("`r`n", "`n")
     if ($Source.Split(@($Before), [StringSplitOptions]::None).Count -ne 2) {
         throw 'The Norma source has changed; review the local Bash patch before rebuilding.'
     }
