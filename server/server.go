@@ -209,6 +209,9 @@ func newServer(ctx context.Context, m *Manager, skillDir, dataDir, keyDir string
 		if err := s.seedFindingRetester(); err != nil {
 			log.Printf("[retester] seed: %v", err)
 		}
+		if err := s.seedAppAuditor(); err != nil {
+			log.Printf("[app_auditor] seed: %v", err)
+		}
 		s.seedPythonInterpreter()
 		if startBackground {
 			s.startBackground(func() { s.evidenceStore().RunGC(s.ctx) })
