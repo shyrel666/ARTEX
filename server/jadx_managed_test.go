@@ -170,33 +170,59 @@ func mustWriteFile(t *testing.T, path, content string) {
 	}
 }
 
+func TestManagedJadxManifestAlignment(t *testing.T) {
+	manifestPath := filepath.Join("..", "tools", "mobile", "manifest.json")
+	loaded, err := loadMobileToolchainManifest(manifestPath)
+	if err != nil {
+		t.Fatalf("loadMobileToolchainManifest(%s): %v", manifestPath, err)
+	}
+	def := defaultMobileToolchainManifest()
+	if loaded != def {
+		t.Fatalf("defaultMobileToolchainManifest() = %+v, want manifest.json %+v", def, loaded)
+	}
+}
+
 func TestManagedJadxToolchainDiscovery(t *testing.T) {
 	t.Run("missing_dirs_return_zero", func(t *testing.T) {
-		tc := discoverMobileToolchain(t.TempDir(), t.TempDir())
+		tc := discoverMobileToolchain(t.TempDir())
 		if tc.HasAny() || tc.HasJadxMCP() {
 			t.Fatalf("expected zero toolchain for empty dirs, got %+v", tc)
 		}
 	})
 
-	t.Run("dataDir_takes_precedence_over_cwd_and_prefers_all_jar", func(t *testing.T) {
+	t.Run("loads_pinned_jar_strictly_from_dataDir_and_ignores_cwd_and_arbitrary_jars", func(t *testing.T) {
 		dataDir := t.TempDir()
 		cwd := t.TempDir()
+		t.Chdir(cwd)
 
+		// Populate <cwd>/data/tools/mobile — must NEVER be scanned.
+		cwdJadxBin := filepath.Join(cwd, "data", "tools", "mobile", "jadx", "bin")
+		cwdMCPJar := filepath.Join(cwd, "data", "tools", "mobile", "jadx-headless-mcp", pinnedJadxMCPJarFilename)
+		mustWriteFile(t, filepath.Join(cwdJadxBin, "jadx.bat"), "@echo off")
+		mustWriteFile(t, cwdMCPJar, "cwdjar")
+
+		// Empty dataDir must ignore cwd completely.
+		if tcEmpty := discoverMobileToolchain(dataDir); tcEmpty.HasAny() || tcEmpty.HasJadxMCP() {
+			t.Fatalf("expected cwd tools to be ignored when dataDir is empty, got %+v", tcEmpty)
+		}
+
+		// Populate dataDir with arbitrary/wrong-version jars and lib/ layout — must NOT be loaded.
+		mustWriteFile(t, filepath.Join(dataDir, "tools", "mobile", "jadx-headless-mcp", "evil.jar"), "evil")
+		mustWriteFile(t, filepath.Join(dataDir, "tools", "mobile", "jadx-headless-mcp", "jadx-headless-mcp-0.7.0-all.jar"), "old")
+		mustWriteFile(t, filepath.Join(dataDir, "tools", "mobile", "jadx-headless-mcp", "lib", "jadx-headless-mcp-0.8.0.jar"), "libjar")
+		if tcWrong := discoverMobileToolchain(dataDir); tcWrong.HasJadxMCP() {
+			t.Fatalf("unexpectedly loaded unpinned jar: %+v", tcWrong)
+		}
+
+		// Stage pinned files under <dataDir>/tools/mobile.
 		dataJadxBin := filepath.Join(dataDir, "tools", "mobile", "jadx", "bin")
 		dataJREBin := filepath.Join(dataDir, "tools", "mobile", "jre", "bin")
-		dataMCPAll := filepath.Join(dataDir, "tools", "mobile", "jadx-headless-mcp", "jadx-headless-mcp-0.8.0-all.jar")
-		dataMCPOther := filepath.Join(dataDir, "tools", "mobile", "jadx-headless-mcp", "helper.jar")
+		dataMCPPinned := filepath.Join(dataDir, "tools", "mobile", "jadx-headless-mcp", pinnedJadxMCPJarFilename)
 		mustWriteFile(t, filepath.Join(dataJadxBin, "jadx.bat"), "@echo off")
 		mustWriteFile(t, filepath.Join(dataJREBin, javaExecutableName()), "jre")
-		mustWriteFile(t, dataMCPAll, "fatjar")
-		mustWriteFile(t, dataMCPOther, "other")
+		mustWriteFile(t, dataMCPPinned, "pinnedjar")
 
-		cwdJadxBin := filepath.Join(cwd, "data", "tools", "mobile", "jadx", "bin")
-		cwdMCPJar := filepath.Join(cwd, "data", "tools", "mobile", "jadx-headless-mcp", "jadx-headless-mcp-0.7.0-all.jar")
-		mustWriteFile(t, filepath.Join(cwdJadxBin, "jadx.bat"), "@echo off")
-		mustWriteFile(t, cwdMCPJar, "oldjar")
-
-		tc := discoverMobileToolchain(dataDir, cwd)
+		tc := discoverMobileToolchain(dataDir)
 		if !tc.HasAny() || !tc.HasJadxMCP() {
 			t.Fatalf("expected full toolchain, got %+v", tc)
 		}
@@ -206,78 +232,183 @@ func TestManagedJadxToolchainDiscovery(t *testing.T) {
 		if !samePathEntry(tc.JREBinDir, dataJREBin, runtime.GOOS == "windows") {
 			t.Fatalf("JREBinDir = %q, want %q", tc.JREBinDir, dataJREBin)
 		}
-		if !samePathEntry(tc.JadxMCPJar, dataMCPAll, runtime.GOOS == "windows") {
-			t.Fatalf("JadxMCPJar = %q, want %q", tc.JadxMCPJar, dataMCPAll)
+		if !samePathEntry(tc.JadxMCPJar, dataMCPPinned, runtime.GOOS == "windows") {
+			t.Fatalf("JadxMCPJar = %q, want %q", tc.JadxMCPJar, dataMCPPinned)
+		}
+		if tc.MinJavaMajor != jadxMCPMinJavaMajor {
+			t.Fatalf("MinJavaMajor = %d, want %d", tc.MinJavaMajor, jadxMCPMinJavaMajor)
 		}
 	})
 
-	t.Run("cwd_fallback_and_installDist_lib_layout", func(t *testing.T) {
-		dataDir := t.TempDir()
-		cwd := t.TempDir()
-		libJar := filepath.Join(cwd, "data", "tools", "mobile", "jadx-headless-mcp", "lib", "jadx-headless-mcp-0.8.0.jar")
-		mustWriteFile(t, libJar, "libjar")
+	t.Run("explicit_root_respects_custom_manifest_and_rejects_escaping_links", func(t *testing.T) {
+		root := t.TempDir()
+		outside := t.TempDir()
+		mustWriteFile(t, filepath.Join(outside, "bin", "jadx.bat"), "@echo off")
+		mustWriteFile(t, filepath.Join(outside, "custom-mcp.jar"), "outside-jar")
 
-		tc := discoverMobileToolchain(dataDir, cwd)
-		if !tc.HasJadxMCP() || tc.JadxMCPJar != "" {
-			t.Fatalf("expected lib layout fallback, got %+v", tc)
+		customManifest := mobileToolchainManifest{
+			MinJavaMajor:    21,
+			JadxSubdir:      "jadx",
+			JRESubdir:       "jre",
+			JadxMCPSubdir:   "jadx-headless-mcp",
+			JadxMCPFilename: "custom-mcp.jar",
 		}
-		wantLib := filepath.Dir(libJar)
-		if !samePathEntry(tc.JadxMCPLibDir, wantLib, runtime.GOOS == "windows") {
-			t.Fatalf("JadxMCPLibDir = %q, want %q", tc.JadxMCPLibDir, wantLib)
+		if err := os.MkdirAll(filepath.Join(root, "jadx-headless-mcp"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		// Link jadx directory to outside target (symlink or Windows junction).
+		if tryCreateDirLink(t, outside, filepath.Join(root, "jadx")) {
+			t.Cleanup(func() { _ = os.Remove(filepath.Join(root, "jadx")) })
+			tc := discoverMobileToolchainAtRoot(root, customManifest)
+			if tc.JadxBinDir != "" {
+				t.Fatalf("escaping jadx link must be rejected, got %+v", tc)
+			}
 		}
 
-		cmd, err := buildJadxMCPCommand("/fake/java", tc, 18650)
-		if err != nil {
-			t.Fatalf("buildJadxMCPCommand lib layout: %v", err)
+		// File symlink escaping root for the pinned jar must also be rejected when OS supports symlinks.
+		jarLink := filepath.Join(root, "jadx-headless-mcp", "custom-mcp.jar")
+		if err := os.Symlink(filepath.Join(outside, "custom-mcp.jar"), jarLink); err == nil {
+			t.Cleanup(func() { _ = os.Remove(jarLink) })
+			tc := discoverMobileToolchainAtRoot(root, customManifest)
+			if tc.HasJadxMCP() {
+				t.Fatalf("escaping jar symlink must be rejected, got %+v", tc)
+			}
+			_ = os.Remove(jarLink)
 		}
-		if !slices.Contains(cmd.Args, "-cp") || !slices.Contains(cmd.Args, "com.atxx.jhmcp.MainKt") {
-			t.Fatalf("unexpected lib layout args: %v", cmd.Args)
+
+		// Real regular file matching custom manifest succeeds.
+		realJar := filepath.Join(root, "jadx-headless-mcp", "custom-mcp.jar")
+		mustWriteFile(t, realJar, "pinned-custom")
+		tc := discoverMobileToolchainAtRoot(root, customManifest)
+		if !samePathEntry(tc.JadxMCPJar, realJar, runtime.GOOS == "windows") || tc.MinJavaMajor != 21 {
+			t.Fatalf("explicit root discovery = %+v, want jar=%q minJava=21", tc, realJar)
 		}
 	})
 
-	t.Run("java_resolution_order_portable_then_java_home_then_path", func(t *testing.T) {
+	t.Run("java_version_parsing_and_min_17_resolution_order", func(t *testing.T) {
+		parseCases := []struct {
+			out   string
+			major int
+			ok    bool
+		}{
+			{`java version "1.8.0_391"`, 8, true},
+			{`openjdk version "11.0.22" 2024-01-16`, 11, true},
+			{`openjdk version "17.0.10" 2024-01-16`, 17, true},
+			{`openjdk version "21.0.13.1" 2026-01-20 LTS`, 21, true},
+			{`java version "17-ea"`, 17, true},
+			{`openjdk 21.0.2 2024-01-16`, 21, true},
+			{`not java output`, 0, false},
+		}
+		for _, tc := range parseCases {
+			major, _, ok := parseJavaMajorVersion(tc.out)
+			if ok != tc.ok || major != tc.major {
+				t.Fatalf("parseJavaMajorVersion(%q) = (%d, %v), want (%d, %v)", tc.out, major, ok, tc.major, tc.ok)
+			}
+		}
+
 		root := t.TempDir()
 		portableBin := filepath.Join(root, "portable", "bin")
 		portableJava := filepath.Join(portableBin, javaExecutableName())
 		homeDir := filepath.Join(root, "javahome")
 		homeJava := filepath.Join(homeDir, "bin", javaExecutableName())
-		pathJava := filepath.Join(root, "pathbin", javaExecutableName())
+		pathDirOld := filepath.Join(root, "path_old")
+		pathJavaOld := filepath.Join(pathDirOld, javaExecutableName())
+		pathDirNew := filepath.Join(root, "path_new")
+		pathJavaNew := filepath.Join(pathDirNew, javaExecutableName())
 
-		mustWriteFile(t, portableJava, "p")
-		mustWriteFile(t, homeJava, "h")
-		mustWriteFile(t, pathJava, "x")
+		for _, f := range []string{portableJava, homeJava, pathJavaOld, pathJavaNew} {
+			mustWriteFile(t, f, "fake")
+			if runtime.GOOS != "windows" {
+				_ = os.Chmod(f, 0o755)
+			}
+		}
+		pathEnv := pathDirOld + string(os.PathListSeparator) + pathDirNew
 
-		lookPath := func(string) (string, error) { return pathJava, nil }
-
-		// 1. Portable JRE wins over JAVA_HOME and PATH.
-		got, src, err := resolveJavaExecutable(mobileToolchain{JREBinDir: portableBin}, homeDir, lookPath)
-		if err != nil || src != "portable-jre" || !samePathEntry(got, portableJava, runtime.GOOS == "windows") {
-			t.Fatalf("portable priority = (%q, %q, %v), want (%q, portable-jre, nil)", got, src, err, portableJava)
+		versions := map[string]int{
+			portableJava: 21,
+			homeJava:     17,
+			pathJavaOld:  11,
+			pathJavaNew:  21,
+		}
+		probe := func(_ context.Context, exe string) (int, string, error) {
+			for p, v := range versions {
+				if samePathEntry(p, exe, runtime.GOOS == "windows") {
+					return v, strconv.Itoa(v) + ".0.0", nil
+				}
+			}
+			return 0, "", errors.New("unknown java")
 		}
 
-		// 2. JAVA_HOME wins over PATH when portable JRE is absent.
-		got, src, err = resolveJavaExecutable(mobileToolchain{}, homeDir, lookPath)
-		if err != nil || src != "JAVA_HOME" || !samePathEntry(got, homeJava, runtime.GOOS == "windows") {
-			t.Fatalf("JAVA_HOME priority = (%q, %q, %v), want (%q, JAVA_HOME, nil)", got, src, err, homeJava)
+		// 1. Portable JRE >= 17 wins over JAVA_HOME and PATH.
+		got, src, major, err := resolveJavaExecutable(t.Context(), mobileToolchain{JREBinDir: portableBin}, homeDir, pathEnv, probe)
+		if err != nil || src != "portable-jre" || major != 21 || !samePathEntry(got, portableJava, runtime.GOOS == "windows") {
+			t.Fatalf("portable priority = (%q, %q, %d, %v), want (%q, portable-jre, 21, nil)", got, src, major, err, portableJava)
 		}
 
-		// 3. PATH fallback when neither portable JRE nor JAVA_HOME is present.
-		got, src, err = resolveJavaExecutable(mobileToolchain{}, "", lookPath)
-		if err != nil || src != "PATH" || !samePathEntry(got, pathJava, runtime.GOOS == "windows") {
-			t.Fatalf("PATH fallback = (%q, %q, %v), want (%q, PATH, nil)", got, src, err, pathJava)
+		// 2. JAVA_HOME >= 17 wins over PATH when portable JRE is absent.
+		got, src, major, err = resolveJavaExecutable(t.Context(), mobileToolchain{}, homeDir, pathEnv, probe)
+		if err != nil || src != "JAVA_HOME" || major != 17 || !samePathEntry(got, homeJava, runtime.GOOS == "windows") {
+			t.Fatalf("JAVA_HOME priority = (%q, %q, %d, %v), want (%q, JAVA_HOME, 17, nil)", got, src, major, err, homeJava)
 		}
 
-		// 4. Error when none found.
-		_, _, err = resolveJavaExecutable(mobileToolchain{}, filepath.Join(root, "missing"), func(string) (string, error) {
-			return "", errors.New("not found")
-		})
-		if err == nil {
-			t.Fatal("expected error when no java exists")
+		// 3. Old JAVA_HOME (Java 8) + old PATH[0] (Java 11) are skipped; PATH[1] (Java 21) is selected.
+		versions[homeJava] = 8
+		got, src, major, err = resolveJavaExecutable(t.Context(), mobileToolchain{}, homeDir, pathEnv, probe)
+		if err != nil || src != "PATH" || major != 21 || !samePathEntry(got, pathJavaNew, runtime.GOOS == "windows") {
+			t.Fatalf("skip Java 8/11 fallback = (%q, %q, %d, %v), want (%q, PATH, 21, nil)", got, src, major, err, pathJavaNew)
+		}
+
+		// 4. Error when only Java < 17 exists.
+		versions[pathJavaNew] = 8
+		if _, _, _, err = resolveJavaExecutable(t.Context(), mobileToolchain{}, homeDir, pathEnv, probe); err == nil {
+			t.Fatal("expected error when all available Java runtimes are < 17")
+		}
+	})
+
+	t.Run("resolve_java_skips_relative_path_entries", func(t *testing.T) {
+		cwd := t.TempDir()
+		t.Chdir(cwd)
+
+		cwdJava := filepath.Join(cwd, javaExecutableName())
+		relSubdir := filepath.Join("reljdk", "bin")
+		relJava := filepath.Join(cwd, relSubdir, javaExecutableName())
+		absBin := filepath.Join(t.TempDir(), "absjdk", "bin")
+		absJava := filepath.Join(absBin, javaExecutableName())
+
+		for _, f := range []string{cwdJava, relJava, absJava} {
+			mustWriteFile(t, f, "fake")
+			if runtime.GOOS != "windows" {
+				_ = os.Chmod(f, 0o755)
+			}
+		}
+
+		var probed []string
+		probe := func(_ context.Context, exe string) (int, string, error) {
+			probed = append(probed, exe)
+			return 21, "21.0.1", nil
+		}
+
+		sep := string(os.PathListSeparator)
+		relOnlyPath := strings.Join([]string{".", relSubdir, "." + string(filepath.Separator) + relSubdir}, sep)
+		if got, src, major, err := resolveJavaExecutable(t.Context(), mobileToolchain{}, "", relOnlyPath, probe); err == nil {
+			t.Fatalf("expected relative PATH entries to be skipped, got (%q, %q, %d)", got, src, major)
+		}
+		if len(probed) != 0 {
+			t.Fatalf("relative PATH entries must never be probed, probed=%v", probed)
+		}
+
+		mixedPath := relOnlyPath + sep + absBin
+		got, src, major, err := resolveJavaExecutable(t.Context(), mobileToolchain{}, "", mixedPath, probe)
+		if err != nil || src != "PATH" || major != 21 || !samePathEntry(got, absJava, runtime.GOOS == "windows") {
+			t.Fatalf("mixed PATH resolution = (%q, %q, %d, %v), want (%q, PATH, 21, nil)", got, src, major, err, absJava)
+		}
+		if len(probed) != 1 || !samePathEntry(probed[0], absJava, runtime.GOOS == "windows") {
+			t.Fatalf("probed = %v, want only [%q]", probed, absJava)
 		}
 	})
 
 	t.Run("build_fat_jar_command_flags", func(t *testing.T) {
-		tc := mobileToolchain{JadxMCPJar: filepath.Join(t.TempDir(), "jadx-headless-mcp-0.8.0-all.jar")}
+		tc := mobileToolchain{JadxMCPJar: filepath.Join(t.TempDir(), pinnedJadxMCPJarFilename)}
 		cmd, err := buildJadxMCPCommand("java.exe", tc, 19123)
 		if err != nil {
 			t.Fatalf("buildJadxMCPCommand: %v", err)
@@ -383,7 +514,7 @@ func TestManagedJadxLifecycleCancelReleasesPort(t *testing.T) {
 				readyURL = endpointURL
 				readyPID = pid
 				var row *db.MCPServer
-				row, seedErr = s.seedJadxMCP(endpointURL)
+				row, seedErr = s.seedJadxMCP(readyCtx, endpointURL)
 				if seedErr == nil && row != nil {
 					discoverErr = s.discoverAndCacheMCP(readyCtx, row)
 					if discoverErr == nil {
@@ -535,7 +666,7 @@ func TestManagedJadxSeedFirstRunAndIdempotentRestart(t *testing.T) {
 	s := newRouteTestServer(t, m)
 
 	const endpoint = "http://127.0.0.1:18650/mcp"
-	seeded, err := s.seedJadxMCP(endpoint)
+	seeded, err := s.seedJadxMCP(t.Context(), endpoint)
 	if err != nil {
 		t.Fatalf("first seedJadxMCP: %v", err)
 	}
@@ -558,7 +689,7 @@ func TestManagedJadxSeedFirstRunAndIdempotentRestart(t *testing.T) {
 
 	// Simulate restart with a different port: must be a no-op.
 	s2 := newRouteTestServer(t, m)
-	again, err := s2.seedJadxMCP("http://127.0.0.1:19999/mcp")
+	again, err := s2.seedJadxMCP(t.Context(), "http://127.0.0.1:19999/mcp")
 	if err != nil {
 		t.Fatalf("repeat seedJadxMCP: %v", err)
 	}
@@ -575,7 +706,7 @@ func TestManagedJadxSeedPreservesUserEditsAcrossRestart(t *testing.T) {
 	m := openRouteTestManager(t)
 	s := newRouteTestServer(t, m)
 
-	seeded, err := s.seedJadxMCP("http://127.0.0.1:18650/mcp")
+	seeded, err := s.seedJadxMCP(t.Context(), "http://127.0.0.1:18650/mcp")
 	if err != nil || seeded == nil {
 		t.Fatalf("initial seedJadxMCP: row=%v err=%v", seeded, err)
 	}
@@ -594,7 +725,7 @@ func TestManagedJadxSeedPreservesUserEditsAcrossRestart(t *testing.T) {
 
 	// Simulate server restart.
 	s2 := newRouteTestServer(t, m)
-	if row, err := s2.seedJadxMCP("http://127.0.0.1:18650/mcp"); err != nil || row != nil {
+	if row, err := s2.seedJadxMCP(t.Context(), "http://127.0.0.1:18650/mcp"); err != nil || row != nil {
 		t.Fatalf("seedJadxMCP after edit = (%+v, %v), want (nil, nil)", row, err)
 	}
 
@@ -611,7 +742,7 @@ func TestManagedJadxSeedDoesNotResurrectAfterDeletion(t *testing.T) {
 	m := openRouteTestManager(t)
 	s := newRouteTestServer(t, m)
 
-	seeded, err := s.seedJadxMCP("http://127.0.0.1:18650/mcp")
+	seeded, err := s.seedJadxMCP(t.Context(), "http://127.0.0.1:18650/mcp")
 	if err != nil || seeded == nil {
 		t.Fatalf("initial seedJadxMCP: row=%v err=%v", seeded, err)
 	}
@@ -625,7 +756,7 @@ func TestManagedJadxSeedDoesNotResurrectAfterDeletion(t *testing.T) {
 
 	// Simulate server restart.
 	s2 := newRouteTestServer(t, m)
-	if row, err := s2.seedJadxMCP("http://127.0.0.1:18650/mcp"); err != nil || row != nil {
+	if row, err := s2.seedJadxMCP(t.Context(), "http://127.0.0.1:18650/mcp"); err != nil || row != nil {
 		t.Fatalf("seedJadxMCP after delete = (%+v, %v), want (nil, nil)", row, err)
 	}
 
@@ -657,7 +788,7 @@ func TestManagedJadxSeedProtectsPreexistingMCP(t *testing.T) {
 	}
 
 	s := newRouteTestServer(t, m)
-	seeded, err := s.seedJadxMCP("http://127.0.0.1:18650/mcp")
+	seeded, err := s.seedJadxMCP(t.Context(), "http://127.0.0.1:18650/mcp")
 	if err != nil {
 		t.Fatalf("seedJadxMCP with pre-existing row: %v", err)
 	}
@@ -692,7 +823,7 @@ func TestManagedJadxSeedConcurrentInitializations(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			<-start
-			row, err := s.seedJadxMCP("http://127.0.0.1:18650/mcp")
+			row, err := s.seedJadxMCP(t.Context(), "http://127.0.0.1:18650/mcp")
 			results <- outcome{row: row, err: err}
 		}()
 	}
@@ -806,5 +937,184 @@ func TestManagedJadxServerStartupPrependAndReuseSeed(t *testing.T) {
 	}
 	if !slices.Equal(got.Tools, []string{"mcp__jadx__get_app_info", "mcp__jadx__load_apk"}) {
 		t.Fatalf("cached tools = %v, want [mcp__jadx__get_app_info mcp__jadx__load_apk]", got.Tools)
+	}
+}
+
+func TestManagedJadxProbeRejectsRedirectsAndNonMCP2xx(t *testing.T) {
+	realMCP := httptest.NewServer(http.HandlerFunc(fakeJadxMCPHandler))
+	defer realMCP.Close()
+
+	// 1. Valid Streamable HTTP JSON MCP endpoint -> true
+	if !probeJadxMCPEndpoint(t.Context(), realMCP.URL+"/mcp") {
+		t.Fatal("probeJadxMCPEndpoint rejected valid application/json MCP endpoint")
+	}
+
+	// 2. Valid Streamable HTTP text/event-stream MCP endpoint -> true
+	sseMCP := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodDelete {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Header().Set("Mcp-Session-Id", "sse-probe-session")
+		fmt.Fprint(w, "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"jadx-headless-mcp\",\"version\":\"0.8.0\"}}}\n\n")
+	}))
+	defer sseMCP.Close()
+	if !probeJadxMCPEndpoint(t.Context(), sseMCP.URL+"/mcp") {
+		t.Fatal("probeJadxMCPEndpoint rejected valid text/event-stream MCP endpoint")
+	}
+
+	// 3. HTTP 302 redirect to a real MCP endpoint -> MUST return false
+	redirectSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, realMCP.URL+"/mcp", http.StatusFound)
+	}))
+	defer redirectSrv.Close()
+	if probeJadxMCPEndpoint(t.Context(), redirectSrv.URL+"/mcp") {
+		t.Fatal("probeJadxMCPEndpoint followed HTTP redirect instead of rejecting it")
+	}
+
+	// 4. Plain 200 HTML service -> MUST return false
+	htmlSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = w.Write([]byte("<html><body>unrelated local app</body></html>"))
+	}))
+	defer htmlSrv.Close()
+	if probeJadxMCPEndpoint(t.Context(), htmlSrv.URL+"/mcp") {
+		t.Fatal("probeJadxMCPEndpoint accepted unrelated 200 HTML server")
+	}
+
+	// 5. Plain 200 JSON (non-MCP), JSON-RPC error, wrong id, or empty result -> MUST return false
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{"plain_json", `{"ok":true}`},
+		{"rpc_error", `{"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"method not found"}}`},
+		{"wrong_id", `{"jsonrpc":"2.0","id":2,"result":{"protocolVersion":"2025-06-18","capabilities":{},"serverInfo":{"name":"x"}}}`},
+		{"empty_result", `{"jsonrpc":"2.0","id":1,"result":{}}`},
+	} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(tc.body))
+		}))
+		if probeJadxMCPEndpoint(t.Context(), srv.URL+"/mcp") {
+			srv.Close()
+			t.Fatalf("probeJadxMCPEndpoint accepted invalid MCP body (%s): %s", tc.name, tc.body)
+		}
+		srv.Close()
+	}
+
+	// 6. Loop against an unrelated 200 HTML service must NOT treat it as reusable or invoke OnReady.
+	parsed, err := url.Parse(htmlSrv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	port, err := strconv.Atoi(parsed.Port())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var readyCalled atomic.Bool
+	runManagedJadxLoop(t.Context(), managedJadxOptions{
+		Port:         port,
+		ReadyTimeout: 2 * time.Second,
+		PollInterval: 50 * time.Millisecond,
+		BuildCmd: func(int) (*exec.Cmd, string, error) {
+			return nil, "", errors.New("simulated skip")
+		},
+		Probe: probeJadxMCPEndpoint,
+		OnReady: func(context.Context, string, int) {
+			readyCalled.Store(true)
+		},
+	})
+	if readyCalled.Load() {
+		t.Fatal("OnReady must not be called for unrelated 2xx HTTP server")
+	}
+}
+
+func TestManagedJadxCancelTerminatesDuringBlockedOnReadyAndSetsWaitDelay(t *testing.T) {
+	port := reserveLoopbackPort(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	var observedCmd *exec.Cmd
+	inOnReady := make(chan struct{})
+	releaseOnReady := make(chan struct{})
+	loopDone := make(chan struct{})
+
+	go func() {
+		defer close(loopDone)
+		runManagedJadxLoop(ctx, managedJadxOptions{
+			Port:         port,
+			ReadyTimeout: 10 * time.Second,
+			PollInterval: 50 * time.Millisecond,
+			BuildCmd: func(p int) (*exec.Cmd, string, error) {
+				cmd := buildManagedJadxHelperCmd(t, p, "mcp", 0)
+				observedCmd = cmd
+				return cmd, "test-helper", nil
+			},
+			Probe: probeJadxMCPEndpoint,
+			OnReady: func(_ context.Context, _ string, _ int) {
+				close(inOnReady)
+				<-releaseOnReady
+			},
+		})
+	}()
+
+	select {
+	case <-inOnReady:
+	case <-loopDone:
+		t.Fatal("loop exited before OnReady")
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for OnReady")
+	}
+
+	if observedCmd == nil || observedCmd.WaitDelay <= 0 {
+		close(releaseOnReady)
+		t.Fatalf("expected Cmd.WaitDelay > 0, got %v", observedCmd)
+	}
+
+	// Cancel ctx WHILE OnReady is still blocked: the independent ctx.Done() watcher
+	// must immediately terminate the child and release its port before OnReady returns.
+	cancel()
+	assertPortAvailable(t, port)
+
+	close(releaseOnReady)
+	select {
+	case <-loopDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("runManagedJadxLoop did not exit after OnReady unblocked")
+	}
+}
+
+func TestManagedJadxSeedHonorsContextTimeoutOnAdvisoryLock(t *testing.T) {
+	m := openRouteTestManager(t)
+	s := newRouteTestServer(t, m)
+
+	// Hold jadxMCPSeedLockID on a separate session-pinned connection so seedJadxMCP blocks on pg_advisory_xact_lock.
+	lockConn, err := m.pg.Conn(t.Context())
+	if err != nil {
+		t.Fatalf("acquire lock conn: %v", err)
+	}
+	defer lockConn.Close()
+	if _, err := lockConn.ExecContext(t.Context(), `SELECT pg_advisory_lock($1)`, jadxMCPSeedLockID); err != nil {
+		t.Fatalf("pg_advisory_lock: %v", err)
+	}
+	defer func() {
+		_, _ = lockConn.ExecContext(context.Background(), `SELECT pg_advisory_unlock($1)`, jadxMCPSeedLockID)
+	}()
+
+	shortCtx, cancel := context.WithTimeout(t.Context(), 250*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	row, err := s.seedJadxMCP(shortCtx, "http://127.0.0.1:18650/mcp")
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatalf("expected timeout error while advisory lock is held, got row=%+v", row)
+	}
+	if !errors.Is(err, context.DeadlineExceeded) && !strings.Contains(strings.ToLower(err.Error()), "cancel") && !strings.Contains(strings.ToLower(err.Error()), "deadline") {
+		t.Fatalf("unexpected error from blocked seedJadxMCP: %v", err)
+	}
+	if elapsed > 3*time.Second {
+		t.Fatalf("seedJadxMCP took %v to cancel on held advisory lock", elapsed)
 	}
 }

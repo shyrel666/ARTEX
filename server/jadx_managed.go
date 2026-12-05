@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"database/sql"
@@ -9,13 +10,14 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"mime"
 	"net"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -35,23 +37,147 @@ const (
 	jadxMCPSeedFlag             = "jadx_mcp_seed_v1"
 	jadxMCPSeedLockID     int64 = 7337741012
 
-	jadxMCPReadyTimeout = 30 * time.Second
-	jadxMCPPollInterval = 250 * time.Millisecond
-	jadxMCPProbeTimeout = 2 * time.Second
+	jadxMCPMinJavaMajor      = 17
+	pinnedJadxSubdir         = "jadx"
+	pinnedJRESubdir          = "jre"
+	pinnedJadxMCPSubdir      = "jadx-headless-mcp"
+	pinnedJadxMCPJarFilename = "jadx-headless-mcp-0.8.0-all.jar"
+
+	jadxMCPReadyTimeout     = 30 * time.Second
+	jadxMCPPollInterval     = 250 * time.Millisecond
+	jadxMCPProbeTimeout     = 2 * time.Second
+	jadxMCPSeedTimeout      = 10 * time.Second
+	jadxMCPDiscoverTimeout  = 10 * time.Second
+	jadxMCPWaitDelay        = 3 * time.Second
+	jadxMCPJavaProbeTimeout = 10 * time.Second
+	jadxMCPMaxProbeBody     = 64 << 10
 )
 
 const jadxMCPProbeBody = `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"artex-probe","version":"1.0"}}}`
 
-var processPathMu sync.Mutex
+var (
+	processPathMu       sync.Mutex
+	javaQuotedVersionRe = regexp.MustCompile(`version\s+"(\d+)(?:\.(\d+))?([^"]*)"`)
+	javaBareVersionRe   = regexp.MustCompile(`(?i)(?:openjdk|java)\s+(\d+)(?:\.(\d+))?`)
+)
+
+// mobileToolchainManifest pins the exact subdirectories, JAR filename, and
+// minimum Java major version accepted under <dataDir>/tools/mobile/.
+type mobileToolchainManifest struct {
+	MinJavaMajor    int
+	DefaultPort     int
+	JadxSubdir      string
+	JRESubdir       string
+	JadxMCPSubdir   string
+	JadxMCPFilename string
+}
+
+func defaultMobileToolchainManifest() mobileToolchainManifest {
+	return mobileToolchainManifest{
+		MinJavaMajor:    jadxMCPMinJavaMajor,
+		DefaultPort:     defaultJadxMCPPort,
+		JadxSubdir:      pinnedJadxSubdir,
+		JRESubdir:       pinnedJRESubdir,
+		JadxMCPSubdir:   pinnedJadxMCPSubdir,
+		JadxMCPFilename: pinnedJadxMCPJarFilename,
+	}
+}
+
+func (m mobileToolchainManifest) normalized() (mobileToolchainManifest, error) {
+	if m.MinJavaMajor <= 0 {
+		m.MinJavaMajor = jadxMCPMinJavaMajor
+	}
+	if m.DefaultPort <= 0 || m.DefaultPort > 65535 {
+		m.DefaultPort = defaultJadxMCPPort
+	}
+	if m.JadxSubdir == "" {
+		m.JadxSubdir = pinnedJadxSubdir
+	}
+	if m.JRESubdir == "" {
+		m.JRESubdir = pinnedJRESubdir
+	}
+	if m.JadxMCPSubdir == "" {
+		m.JadxMCPSubdir = pinnedJadxMCPSubdir
+	}
+	if m.JadxMCPFilename == "" {
+		m.JadxMCPFilename = pinnedJadxMCPJarFilename
+	}
+	for _, seg := range []string{m.JadxSubdir, m.JRESubdir, m.JadxMCPSubdir, m.JadxMCPFilename} {
+		if !isSafeSinglePathSegment(seg) {
+			return mobileToolchainManifest{}, fmt.Errorf("invalid mobile manifest path segment: %q", seg)
+		}
+	}
+	if !strings.HasSuffix(strings.ToLower(m.JadxMCPFilename), ".jar") {
+		return mobileToolchainManifest{}, fmt.Errorf("invalid mobile manifest jadx-headless-mcp filename: %q", m.JadxMCPFilename)
+	}
+	return m, nil
+}
+
+func loadMobileToolchainManifest(manifestPath string) (mobileToolchainManifest, error) {
+	raw, err := os.ReadFile(manifestPath)
+	if err != nil {
+		return mobileToolchainManifest{}, err
+	}
+	var doc struct {
+		MinJavaMajor   int `json:"min_java_major"`
+		DefaultMCPPort int `json:"default_mcp_port"`
+		Tools          struct {
+			Jadx struct {
+				InstallSubdir string `json:"install_subdir"`
+			} `json:"jadx"`
+			JadxHeadlessMCP struct {
+				Filename      string `json:"filename"`
+				InstallSubdir string `json:"install_subdir"`
+			} `json:"jadx_headless_mcp"`
+			JREWindowsX64 struct {
+				InstallSubdir string `json:"install_subdir"`
+			} `json:"jre_windows_x64"`
+		} `json:"tools"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		return mobileToolchainManifest{}, err
+	}
+	m := mobileToolchainManifest{
+		MinJavaMajor:    doc.MinJavaMajor,
+		DefaultPort:     doc.DefaultMCPPort,
+		JadxSubdir:      strings.TrimSpace(doc.Tools.Jadx.InstallSubdir),
+		JRESubdir:       strings.TrimSpace(doc.Tools.JREWindowsX64.InstallSubdir),
+		JadxMCPSubdir:   strings.TrimSpace(doc.Tools.JadxHeadlessMCP.InstallSubdir),
+		JadxMCPFilename: strings.TrimSpace(doc.Tools.JadxHeadlessMCP.Filename),
+	}
+	return m.normalized()
+}
+
+func loadMobileManifestNearDataDir(absDataDir string) mobileToolchainManifest {
+	def := defaultMobileToolchainManifest()
+	parentDir := filepath.Dir(absDataDir)
+	if parentDir == "" || parentDir == absDataDir {
+		return def
+	}
+	evalParent, err := filepath.EvalSymlinks(parentDir)
+	if err != nil {
+		return def
+	}
+	manifestPath, info, ok := containedPathUnderRoot(parentDir, evalParent, "tools", "mobile", "manifest.json")
+	if !ok || !info.Mode().IsRegular() {
+		return def
+	}
+	loaded, err := loadMobileToolchainManifest(manifestPath)
+	if err != nil {
+		log.Printf("[mobile-tools] 忽略无效清单 %s，使用内置固定清单: %v", manifestPath, err)
+		return def
+	}
+	return loaded
+}
 
 // mobileToolchain describes optional locally installed mobile decompilation
-// binaries under <dataDir>/tools/mobile/ (or <cwd>/data/tools/mobile/).
+// binaries strictly under <dataDir>/tools/mobile/ (or an explicit root).
 type mobileToolchain struct {
-	RootDir       string
-	JadxBinDir    string
-	JREBinDir     string
-	JadxMCPJar    string
-	JadxMCPLibDir string
+	RootDir      string
+	JadxBinDir   string
+	JREBinDir    string
+	JadxMCPJar   string
+	MinJavaMajor int
 }
 
 func (tc mobileToolchain) HasAny() bool {
@@ -59,127 +185,130 @@ func (tc mobileToolchain) HasAny() bool {
 }
 
 func (tc mobileToolchain) HasJadxMCP() bool {
-	return tc.JadxMCPJar != "" || tc.JadxMCPLibDir != ""
+	return tc.JadxMCPJar != ""
 }
 
-// discoverMobileToolchain inspects <dataDir>/tools/mobile and
-// <cwd>/data/tools/mobile in priority order. When neither directory contains
-// installed tools, it returns the zero value with no side effects.
-func discoverMobileToolchain(dataDir, cwd string) mobileToolchain {
-	candidates := candidateMobileToolDirs(dataDir, cwd)
+// discoverMobileToolchain inspects ONLY <dataDir>/tools/mobile using pinned
+// manifest filenames and strict non-symlink containment checks. It never scans
+// unknown working directories, never follows escaping links, and never picks
+// arbitrary .jar files.
+func discoverMobileToolchain(dataDir string) mobileToolchain {
+	dataDir = strings.TrimSpace(dataDir)
+	if dataDir == "" {
+		return mobileToolchain{}
+	}
+	absDataDir, err := filepath.Abs(dataDir)
+	if err != nil {
+		return mobileToolchain{}
+	}
+	evalDataDir, err := filepath.EvalSymlinks(absDataDir)
+	if err != nil {
+		return mobileToolchain{}
+	}
+	mobileRoot, info, ok := containedPathUnderRoot(absDataDir, evalDataDir, "tools", "mobile")
+	if !ok || !info.IsDir() {
+		return mobileToolchain{}
+	}
+	manifest := loadMobileManifestNearDataDir(absDataDir)
+	return discoverMobileToolchainAtRoot(mobileRoot, manifest)
+}
+
+// discoverMobileToolchainAtRoot discovers pinned mobile tools strictly within
+// an explicit mobileRoot directory without following symlinks/junctions or
+// globbing arbitrary JAR files.
+func discoverMobileToolchainAtRoot(mobileRoot string, manifest mobileToolchainManifest) mobileToolchain {
+	mobileRoot = strings.TrimSpace(mobileRoot)
+	if mobileRoot == "" {
+		return mobileToolchain{}
+	}
+	normManifest, err := manifest.normalized()
+	if err != nil {
+		return mobileToolchain{}
+	}
+	absRoot, err := filepath.Abs(mobileRoot)
+	if err != nil {
+		return mobileToolchain{}
+	}
+	rootInfo, err := os.Lstat(absRoot)
+	if err != nil || !rootInfo.IsDir() || rootInfo.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 {
+		return mobileToolchain{}
+	}
+	evalRoot, err := filepath.EvalSymlinks(absRoot)
+	if err != nil {
+		return mobileToolchain{}
+	}
+
 	var tc mobileToolchain
-	for _, dir := range candidates {
-		if !isExistingDir(dir) {
-			continue
+	if jadxBin, info, ok := containedPathUnderRoot(absRoot, evalRoot, normManifest.JadxSubdir, "bin"); ok && info.IsDir() {
+		tc.JadxBinDir = jadxBin
+	}
+	if jreBin, binInfo, ok := containedPathUnderRoot(absRoot, evalRoot, normManifest.JRESubdir, "bin"); ok && binInfo.IsDir() {
+		if _, exeInfo, exeOK := containedPathUnderRoot(absRoot, evalRoot, normManifest.JRESubdir, "bin", javaExecutableName()); exeOK && exeInfo.Mode().IsRegular() {
+			tc.JREBinDir = jreBin
 		}
-		foundHere := false
-		if tc.JadxBinDir == "" {
-			if p := filepath.Join(dir, "jadx", "bin"); isExistingDir(p) {
-				tc.JadxBinDir = p
-				foundHere = true
-			}
-		}
-		if tc.JREBinDir == "" {
-			if p := filepath.Join(dir, "jre", "bin"); isExistingDir(p) {
-				tc.JREBinDir = p
-				foundHere = true
-			}
-		}
-		if !tc.HasJadxMCP() {
-			jar, libDir := findJadxMCPArtifact(filepath.Join(dir, "jadx-headless-mcp"))
-			if jar != "" || libDir != "" {
-				tc.JadxMCPJar = jar
-				tc.JadxMCPLibDir = libDir
-				foundHere = true
-			}
-		}
-		if foundHere && tc.RootDir == "" {
-			tc.RootDir = dir
-		}
+	}
+	if jarPath, jarInfo, ok := containedPathUnderRoot(absRoot, evalRoot, normManifest.JadxMCPSubdir, normManifest.JadxMCPFilename); ok && jarInfo.Mode().IsRegular() {
+		tc.JadxMCPJar = jarPath
+	}
+
+	if tc.HasAny() {
+		tc.RootDir = absRoot
+		tc.MinJavaMajor = normManifest.MinJavaMajor
 	}
 	return tc
 }
 
-func candidateMobileToolDirs(dataDir, cwd string) []string {
-	var raw []string
-	if d := strings.TrimSpace(dataDir); d != "" {
-		raw = append(raw, filepath.Join(d, "tools", "mobile"))
+func isSafeSinglePathSegment(seg string) bool {
+	if seg == "" || seg == "." || seg == ".." {
+		return false
 	}
-	if c := strings.TrimSpace(cwd); c != "" {
-		raw = append(raw, filepath.Join(c, "data", "tools", "mobile"))
+	if strings.ContainsAny(seg, `/\:`) {
+		return false
 	}
-	var out []string
-	for _, r := range raw {
-		abs, err := filepath.Abs(r)
-		if err != nil {
-			abs = filepath.Clean(r)
-		}
-		dup := false
-		for _, existing := range out {
-			if samePathEntry(existing, abs, runtime.GOOS == "windows") {
-				dup = true
-				break
-			}
-		}
-		if !dup {
-			out = append(out, abs)
-		}
-	}
-	return out
+	return true
 }
 
-func findJadxMCPArtifact(mcpDir string) (jarPath, libDir string) {
-	if !isExistingDir(mcpDir) {
-		return "", ""
+// containedPathUnderRoot validates every path segment under absRoot using
+// os.Lstat (rejecting symlinks and Windows junctions/reparse points) and
+// confirms via filepath.EvalSymlinks that the resolved target stays inside
+// evalRoot at the exact expected relative path.
+func containedPathUnderRoot(absRoot, evalRoot string, segments ...string) (string, os.FileInfo, bool) {
+	if absRoot == "" || evalRoot == "" || len(segments) == 0 {
+		return "", nil, false
 	}
-	entries, err := os.ReadDir(mcpDir)
+	cur := absRoot
+	var lastInfo os.FileInfo
+	for _, seg := range segments {
+		if !isSafeSinglePathSegment(seg) {
+			return "", nil, false
+		}
+		next := filepath.Join(cur, seg)
+		rel, err := filepath.Rel(cur, filepath.Clean(next))
+		if err != nil || rel != seg {
+			return "", nil, false
+		}
+		linfo, err := os.Lstat(next)
+		if err != nil {
+			return "", nil, false
+		}
+		if linfo.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 {
+			return "", nil, false
+		}
+		cur = next
+		lastInfo = linfo
+	}
+	evalTarget, err := filepath.EvalSymlinks(cur)
 	if err != nil {
-		return "", ""
+		return "", nil, false
 	}
-	var allJars, namedJars, otherJars []string
-	for _, entry := range entries {
-		if entry.IsDir() {
-			continue
-		}
-		name := entry.Name()
-		lower := strings.ToLower(name)
-		if !strings.HasSuffix(lower, ".jar") {
-			continue
-		}
-		full := filepath.Join(mcpDir, name)
-		switch {
-		case strings.HasPrefix(lower, "jadx-headless-mcp") && strings.HasSuffix(lower, "-all.jar"):
-			allJars = append(allJars, full)
-		case strings.HasPrefix(lower, "jadx-headless-mcp"):
-			namedJars = append(namedJars, full)
-		default:
-			otherJars = append(otherJars, full)
-		}
+	expectedRel := filepath.Join(segments...)
+	evalRel, err := filepath.Rel(evalRoot, evalTarget)
+	if err != nil || evalRel == "." || evalRel == ".." ||
+		strings.HasPrefix(evalRel, ".."+string(filepath.Separator)) ||
+		!samePathEntry(evalRel, expectedRel, runtime.GOOS == "windows") {
+		return "", nil, false
 	}
-	for _, bucket := range [][]string{allJars, namedJars, otherJars} {
-		if len(bucket) > 0 {
-			sort.Sort(sort.Reverse(sort.StringSlice(bucket)))
-			return bucket[0], ""
-		}
-	}
-
-	// Fallback for Gradle installDist ZIP layout (<mcpDir>/lib/*.jar).
-	candLib := filepath.Join(mcpDir, "lib")
-	if isExistingDir(candLib) {
-		libEntries, err := os.ReadDir(candLib)
-		if err == nil {
-			for _, entry := range libEntries {
-				if entry.IsDir() {
-					continue
-				}
-				lower := strings.ToLower(entry.Name())
-				if strings.HasPrefix(lower, "jadx-headless-mcp") && strings.HasSuffix(lower, ".jar") {
-					return "", candLib
-				}
-			}
-		}
-	}
-	return "", ""
+	return cur, lastInfo, true
 }
 
 func isExistingDir(path string) bool {
@@ -196,6 +325,20 @@ func isExistingFile(path string) bool {
 	}
 	info, err := os.Stat(path)
 	return err == nil && !info.IsDir()
+}
+
+func isExecutableCandidate(path string) bool {
+	if path == "" {
+		return false
+	}
+	info, err := os.Stat(path)
+	if err != nil || info.IsDir() {
+		return false
+	}
+	if runtime.GOOS != "windows" && info.Mode()&0o111 == 0 {
+		return false
+	}
+	return true
 }
 
 func samePathEntry(a, b string, caseInsensitive bool) bool {
@@ -321,45 +464,185 @@ func javaExecutableName() string {
 	return "java"
 }
 
-// resolveJavaExecutable locates java strictly in order:
-//  1. data/tools/mobile/jre
-//  2. JAVA_HOME
-//  3. PATH
-func resolveJavaExecutable(tc mobileToolchain, javaHome string, lookPath func(string) (string, error)) (exePath, source string, err error) {
-	exeName := javaExecutableName()
+// parseJavaMajorVersion mirrors local-bash/setup-mobile.ps1's version parsing:
+// "1.8.0_391" -> 8, "17.0.10" -> 17, "21.0.13.1" -> 21.
+func parseJavaMajorVersion(output string) (major int, rawVersion string, ok bool) {
+	if m := javaQuotedVersionRe.FindStringSubmatch(output); m != nil {
+		first, err := strconv.Atoi(m[1])
+		if err != nil {
+			return 0, "", false
+		}
+		second := 0
+		if m[2] != "" {
+			second, _ = strconv.Atoi(m[2])
+		}
+		major = first
+		if first == 1 {
+			major = second
+		}
+		raw := m[1]
+		if m[2] != "" {
+			raw += "." + m[2]
+		}
+		raw += m[3]
+		return major, raw, major > 0
+	}
+	if m := javaBareVersionRe.FindStringSubmatch(output); m != nil {
+		first, err := strconv.Atoi(m[1])
+		if err != nil {
+			return 0, "", false
+		}
+		second := 0
+		if m[2] != "" {
+			second, _ = strconv.Atoi(m[2])
+		}
+		major = first
+		if first == 1 {
+			major = second
+		}
+		raw := m[1]
+		if m[2] != "" {
+			raw += "." + m[2]
+		}
+		return major, raw, major > 0
+	}
+	return 0, "", false
+}
 
+type javaVersionProbe func(ctx context.Context, exePath string) (major int, rawVersion string, err error)
+
+func probeJavaVersion(ctx context.Context, exePath string) (int, string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, jadxMCPJavaProbeTimeout)
+	defer cancel()
+
+	cmd := exec.CommandContext(probeCtx, exePath, "-version")
+	hideConsoleWindow(cmd)
+	cmd.WaitDelay = 2 * time.Second
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return 0, "", fmt.Errorf("run %s -version: %w", exePath, err)
+	}
+	major, rawVer, ok := parseJavaMajorVersion(string(out))
+	if !ok {
+		return 0, "", fmt.Errorf("unrecognized java -version output from %s", exePath)
+	}
+	return major, rawVer, nil
+}
+
+// resolveJavaExecutable locates a Java >= minMajor (default 17) executable
+// strictly in order, aligned with local-bash/setup-mobile.ps1:
+//  1. <dataDir>/tools/mobile/jre
+//  2. JAVA_HOME
+//  3. PATH (checking every matching entry in order)
+func resolveJavaExecutable(
+	ctx context.Context,
+	tc mobileToolchain,
+	javaHome string,
+	pathEnv string,
+	probe javaVersionProbe,
+) (exePath, source string, major int, err error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if probe == nil {
+		probe = probeJavaVersion
+	}
+	minMajor := tc.MinJavaMajor
+	if minMajor <= 0 {
+		minMajor = jadxMCPMinJavaMajor
+	}
+
+	exeName := javaExecutableName()
+	caseInsensitive := runtime.GOOS == "windows"
+
+	type candidate struct {
+		path   string
+		source string
+	}
+	var candidates []candidate
+	var seen []string
+	addCandidate := func(p, src string) {
+		p = normalizePathEntry(p)
+		if p == "" {
+			return
+		}
+		if abs, absErr := filepath.Abs(p); absErr == nil {
+			p = abs
+		}
+		for _, prev := range seen {
+			if samePathEntry(prev, p, caseInsensitive) {
+				return
+			}
+		}
+		seen = append(seen, p)
+		candidates = append(candidates, candidate{path: p, source: src})
+	}
+
+	// 1. Portable JRE under <dataDir>/tools/mobile/jre (preferring contained non-symlink binary).
 	if tc.JREBinDir != "" {
 		cand := filepath.Join(tc.JREBinDir, exeName)
-		if isExistingFile(cand) {
-			return cand, "portable-jre", nil
+		if linfo, statErr := os.Lstat(cand); statErr == nil &&
+			linfo.Mode()&(os.ModeSymlink|os.ModeIrregular) == 0 &&
+			linfo.Mode().IsRegular() &&
+			(runtime.GOOS == "windows" || linfo.Mode()&0o111 != 0) {
+			addCandidate(cand, "portable-jre")
 		}
 	}
 
+	// 2. JAVA_HOME
 	if h := strings.TrimSpace(javaHome); h != "" {
 		cand := filepath.Join(h, "bin", exeName)
-		if isExistingFile(cand) {
-			return cand, "JAVA_HOME", nil
+		if isExecutableCandidate(cand) {
+			addCandidate(cand, "JAVA_HOME")
 		}
 	}
 
-	if lookPath == nil {
-		lookPath = exec.LookPath
-	}
-	if p, lpErr := lookPath(exeName); lpErr == nil && p != "" {
-		return p, "PATH", nil
-	}
-	if runtime.GOOS == "windows" {
-		if p, lpErr := lookPath("java"); lpErr == nil && p != "" {
-			return p, "PATH", nil
+	// 3. PATH (inspect all absolute entries in order so an older Java early in PATH
+	// does not mask Java 17+, and skip relative entries to prevent CWD hijacking)
+	for _, dir := range filepath.SplitList(pathEnv) {
+		dir = strings.TrimSpace(dir)
+		if dir == "" || !filepath.IsAbs(dir) {
+			continue
+		}
+		cand := filepath.Join(dir, exeName)
+		if isExecutableCandidate(cand) {
+			addCandidate(cand, "PATH")
 		}
 	}
 
-	return "", "", errors.New("未找到可用 java 可执行文件（已依次检查 portable JRE、JAVA_HOME、PATH）")
+	var rejected []string
+	for _, cand := range candidates {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return "", "", 0, ctxErr
+		}
+		verMajor, rawVer, probeErr := probe(ctx, cand.path)
+		if probeErr != nil {
+			rejected = append(rejected, fmt.Sprintf("%s(%s: %v)", cand.source, cand.path, probeErr))
+			continue
+		}
+		if verMajor < minMajor {
+			log.Printf("[jadx-mcp] 跳过低于 Java %d 的运行时: %s (%s, version=%s)", minMajor, cand.source, cand.path, rawVer)
+			rejected = append(rejected, fmt.Sprintf("%s(%s: version %s < %d)", cand.source, cand.path, rawVer, minMajor))
+			continue
+		}
+		return cand.path, cand.source, verMajor, nil
+	}
+
+	if len(rejected) > 0 {
+		return "", "", 0, fmt.Errorf("未找到满足 Java %d+ 的运行时（已跳过: %s）", minMajor, strings.Join(rejected, "; "))
+	}
+	return "", "", 0, fmt.Errorf("未找到满足 Java %d+ 的 java 可执行文件（已依次检查 portable JRE、JAVA_HOME、PATH）", minMajor)
 }
 
 func buildJadxMCPCommand(javaPath string, tc mobileToolchain, port int) (*exec.Cmd, error) {
 	if strings.TrimSpace(javaPath) == "" {
 		return nil, errors.New("java path is empty")
+	}
+	if strings.TrimSpace(tc.JadxMCPJar) == "" {
+		return nil, errors.New("jadx-headless-mcp pinned jar artifact missing")
 	}
 	args := []string{
 		"-Xms128M",
@@ -369,27 +652,124 @@ func buildJadxMCPCommand(javaPath string, tc mobileToolchain, port int) (*exec.C
 		"-Dorg.slf4j.simpleLogger.showDateTime=false",
 		"-Dorg.slf4j.simpleLogger.showThreadName=false",
 		"-Dorg.slf4j.simpleLogger.levelInBrackets=true",
-	}
-	switch {
-	case tc.JadxMCPJar != "":
-		args = append(args, "-jar", tc.JadxMCPJar)
-	case tc.JadxMCPLibDir != "":
-		args = append(args, "-cp", filepath.Join(tc.JadxMCPLibDir, "*"), "com.atxx.jhmcp.MainKt")
-	default:
-		return nil, errors.New("jadx-headless-mcp artifact missing")
-	}
-	args = append(args,
+		"-jar", tc.JadxMCPJar,
 		"--transport", "http",
 		"--host", jadxMCPHost,
 		"--port", strconv.Itoa(port),
 		"--path", jadxMCPPath,
-	)
+	}
 	return exec.Command(javaPath, args...), nil
 }
 
+// isValidMCPInitializeJSON checks that raw is a JSON-RPC 2.0 success response
+// to our id=1 MCP initialize probe, carrying protocolVersion, capabilities, and
+// serverInfo.name so unrelated 2xx HTTP services are rejected.
+func isValidMCPInitializeJSON(raw []byte) bool {
+	var env struct {
+		JSONRPC string          `json:"jsonrpc"`
+		ID      json.RawMessage `json:"id"`
+		Result  json.RawMessage `json:"result"`
+		Error   json.RawMessage `json:"error"`
+	}
+	if err := json.Unmarshal(raw, &env); err != nil {
+		return false
+	}
+	if env.JSONRPC != "2.0" {
+		return false
+	}
+	if errTrim := bytes.TrimSpace(env.Error); len(errTrim) > 0 && !bytes.Equal(errTrim, []byte("null")) {
+		return false
+	}
+	if !bytes.Equal(bytes.TrimSpace(env.ID), []byte("1")) {
+		return false
+	}
+	var res struct {
+		ProtocolVersion string          `json:"protocolVersion"`
+		Capabilities    json.RawMessage `json:"capabilities"`
+		ServerInfo      *struct {
+			Name string `json:"name"`
+		} `json:"serverInfo"`
+	}
+	if err := json.Unmarshal(env.Result, &res); err != nil {
+		return false
+	}
+	if strings.TrimSpace(res.ProtocolVersion) == "" {
+		return false
+	}
+	capTrim := bytes.TrimSpace(res.Capabilities)
+	if len(capTrim) == 0 || capTrim[0] != '{' {
+		return false
+	}
+	if res.ServerInfo == nil || strings.TrimSpace(res.ServerInfo.Name) == "" {
+		return false
+	}
+	return true
+}
+
+func validMCPInitializeResponse(contentType string, body io.Reader) bool {
+	mediaType, _, err := mime.ParseMediaType(contentType)
+	if err != nil {
+		return false
+	}
+	limited := io.LimitReader(body, jadxMCPMaxProbeBody)
+	switch strings.ToLower(mediaType) {
+	case "application/json":
+		raw, err := io.ReadAll(limited)
+		if err != nil {
+			return false
+		}
+		return isValidMCPInitializeJSON(raw)
+	case "text/event-stream":
+		scanner := bufio.NewScanner(limited)
+		scanner.Buffer(make([]byte, 0, 8*1024), jadxMCPMaxProbeBody)
+		var event string
+		var data strings.Builder
+		checkFrame := func() bool {
+			if data.Len() == 0 {
+				return false
+			}
+			if event != "" && event != "message" {
+				return false
+			}
+			return isValidMCPInitializeJSON([]byte(strings.TrimSuffix(data.String(), "\n")))
+		}
+		for scanner.Scan() {
+			line := scanner.Text()
+			if line == "" {
+				if checkFrame() {
+					return true
+				}
+				event = ""
+				data.Reset()
+				continue
+			}
+			field, value, _ := strings.Cut(line, ":")
+			value = strings.TrimPrefix(value, " ")
+			switch field {
+			case "event":
+				event = value
+			case "data":
+				data.WriteString(value)
+				data.WriteByte('\n')
+			}
+		}
+		return checkFrame()
+	default:
+		return false
+	}
+}
+
 // probeJadxMCPEndpoint checks whether a live Streamable HTTP MCP server is
-// serving endpointURL on loopback, bypassing any configured HTTP_PROXY.
+// serving endpointURL on loopback, bypassing any configured HTTP_PROXY,
+// forbidding HTTP redirects, and verifying the response body is a genuine
+// MCP initialize result (not an unrelated 2xx service).
 func probeJadxMCPEndpoint(ctx context.Context, endpointURL string) bool {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		return false
+	}
 	tr := &http.Transport{
 		Proxy:             nil,
 		DisableKeepAlives: true,
@@ -402,6 +782,9 @@ func probeJadxMCPEndpoint(ctx context.Context, endpointURL string) bool {
 	client := &http.Client{
 		Transport: tr,
 		Timeout:   jadxMCPProbeTimeout,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
 	}
 	probeCtx, cancel := context.WithTimeout(ctx, jadxMCPProbeTimeout)
 	defer cancel()
@@ -418,15 +801,19 @@ func probeJadxMCPEndpoint(ctx context.Context, endpointURL string) bool {
 	if err != nil {
 		return false
 	}
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+	valid := false
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		valid = validMCPInitializeResponse(resp.Header.Get("Content-Type"), resp.Body)
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
 	_ = resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+	if !valid {
 		return false
 	}
 
 	// Best-effort close of the probe session so repeated probes never leak state.
-	if sid := strings.TrimSpace(resp.Header.Get("Mcp-Session-Id")); sid != "" {
-		delCtx, delCancel := context.WithTimeout(context.Background(), time.Second)
+	if sid := strings.TrimSpace(resp.Header.Get("Mcp-Session-Id")); sid != "" && ctx.Err() == nil {
+		delCtx, delCancel := context.WithTimeout(ctx, time.Second)
 		defer delCancel()
 		if delReq, err := http.NewRequestWithContext(delCtx, http.MethodDelete, endpointURL, nil); err == nil {
 			delReq.Header.Set("Mcp-Session-Id", sid)
@@ -440,18 +827,18 @@ func probeJadxMCPEndpoint(ctx context.Context, endpointURL string) bool {
 }
 
 // startManagedJadx conditionally enables the local mobile toolchain when
-// installed under <dataDir>/tools/mobile or <cwd>/data/tools/mobile.
-// When no tools are present, it returns immediately with zero overhead.
+// installed under <dataDir>/tools/mobile. Called outside m.serversMu; uses
+// beginWork/workWG so concurrent Close() always drains it cleanly.
 func (s *Server) startManagedJadx(dataDir string) {
-	if s == nil || (s.ctx != nil && s.ctx.Err() != nil) {
+	if s == nil || !s.beginWork() {
 		return
 	}
 	if dataDir == "" && s.m != nil {
 		dataDir = s.m.dir
 	}
-	cwd, _ := os.Getwd()
-	tc := discoverMobileToolchain(dataDir, cwd)
+	tc := discoverMobileToolchain(dataDir)
 	if !tc.HasAny() {
+		s.workWG.Done()
 		return
 	}
 
@@ -460,13 +847,15 @@ func (s *Server) startManagedJadx(dataDir string) {
 	}
 
 	if !tc.HasJadxMCP() {
+		s.workWG.Done()
 		return
 	}
 
 	port := resolveManagedJadxPort()
-	s.startBackground(func() {
+	go func() {
+		defer s.workWG.Done()
 		s.runManagedJadx(s.ctx, tc, port)
-	})
+	}()
 }
 
 func (s *Server) runManagedJadx(ctx context.Context, tc mobileToolchain, port int) {
@@ -475,7 +864,7 @@ func (s *Server) runManagedJadx(ctx context.Context, tc mobileToolchain, port in
 		ReadyTimeout: jadxMCPReadyTimeout,
 		PollInterval: jadxMCPPollInterval,
 		BuildCmd: func(p int) (*exec.Cmd, string, error) {
-			javaPath, source, err := resolveJavaExecutable(tc, os.Getenv("JAVA_HOME"), exec.LookPath)
+			javaPath, source, major, err := resolveJavaExecutable(ctx, tc, os.Getenv("JAVA_HOME"), os.Getenv("PATH"), probeJavaVersion)
 			if err != nil {
 				return nil, "", err
 			}
@@ -483,22 +872,26 @@ func (s *Server) runManagedJadx(ctx context.Context, tc mobileToolchain, port in
 			if err != nil {
 				return nil, "", err
 			}
-			return cmd, fmt.Sprintf("%s (%s)", source, javaPath), nil
+			return cmd, fmt.Sprintf("%s Java %d (%s)", source, major, javaPath), nil
 		},
 		Probe: probeJadxMCPEndpoint,
 		OnReady: func(readyCtx context.Context, endpointURL string, _ int) {
-			seeded, err := s.seedJadxMCP(endpointURL)
+			seeded, err := s.seedJadxMCP(readyCtx, endpointURL)
 			if err != nil {
-				log.Printf("[jadx-mcp] 自动播种 MCP 配置失败: %v", err)
+				if readyCtx.Err() == nil {
+					log.Printf("[jadx-mcp] 自动播种 MCP 配置失败: %v", err)
+				}
 				return
 			}
 			if seeded != nil {
 				log.Printf("[jadx-mcp] 已一次性自动播种 MCP: name=%s transport=%s url=%s timeout_seconds=%d",
 					seeded.Name, seeded.Transport, seeded.URL, seeded.TimeoutSeconds)
-				discoverCtx, cancel := context.WithTimeout(readyCtx, 30*time.Second)
+				discoverCtx, cancel := context.WithTimeout(readyCtx, jadxMCPDiscoverTimeout)
 				defer cancel()
 				if err := s.discoverAndCacheMCP(discoverCtx, seeded); err != nil {
-					log.Printf("[jadx-mcp] 首次工具发现失败: %v", err)
+					if readyCtx.Err() == nil {
+						log.Printf("[jadx-mcp] 首次工具发现失败: %v", err)
+					}
 				}
 			}
 		},
@@ -550,8 +943,12 @@ func (b *boundedTailBuffer) String() string {
 
 // runManagedJadxLoop probes endpointURL, spawns and supervises the child
 // process when not already alive, invokes OnReady once responsive, and tears
-// down the child process (waiting for full exit) when ctx is cancelled.
+// down the child process (reacting independently to ctx.Done() and bounding
+// pipe teardown via Cmd.WaitDelay) when ctx is cancelled.
 func runManagedJadxLoop(ctx context.Context, opts managedJadxOptions) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if ctx.Err() != nil {
 		return
 	}
@@ -574,7 +971,7 @@ func runManagedJadxLoop(ctx context.Context, opts managedJadxOptions) {
 
 	endpointURL := jadxMCPEndpointURL(port)
 
-	// 1. Reuse an already-running local jadx-headless-mcp server if responsive.
+	// 1. Reuse an already-running local jadx-headless-mcp server if verified as a genuine MCP endpoint.
 	if probe(ctx, endpointURL) {
 		log.Printf("[jadx-mcp] 检测到本机服务已存活，直接复用: %s", endpointURL)
 		if opts.OnReady != nil && ctx.Err() == nil {
@@ -594,10 +991,16 @@ func runManagedJadxLoop(ctx context.Context, opts managedJadxOptions) {
 		log.Printf("[jadx-mcp] 跳过托管启动: %v", err)
 		return
 	}
+	if ctx.Err() != nil {
+		return
+	}
 
 	stderrTail := newBoundedTailBuffer(4096)
 	cmd.Stdout = io.Discard
 	cmd.Stderr = stderrTail
+	if cmd.WaitDelay == 0 {
+		cmd.WaitDelay = jadxMCPWaitDelay
+	}
 
 	proc, err := startManagedProcess(cmd)
 	if err != nil {
@@ -617,21 +1020,26 @@ func runManagedJadxLoop(ctx context.Context, opts managedJadxOptions) {
 		close(waitCh)
 	}()
 
-	stopped := false
-	stopChild := func() {
-		if stopped {
-			return
-		}
-		stopped = true
-		select {
-		case <-waitCh:
-			_ = proc.Close()
-			return
-		default:
-		}
+	// Independently react to ctx.Done() so the Windows Job Object / Unix process
+	// group is terminated immediately even if probe() or OnReady() is in flight.
+	stopCtxWatch := context.AfterFunc(ctx, func() {
 		_ = proc.Terminate(waitCh)
-		<-waitCh
-		_ = proc.Close()
+	})
+
+	var stopOnce sync.Once
+	stopChild := func() {
+		stopOnce.Do(func() {
+			stopCtxWatch()
+			select {
+			case <-waitCh:
+				_ = proc.Close()
+				return
+			default:
+			}
+			_ = proc.Terminate(waitCh)
+			<-waitCh
+			_ = proc.Close()
+		})
 	}
 	defer stopChild()
 
@@ -687,7 +1095,7 @@ func runManagedJadxLoop(ctx context.Context, opts managedJadxOptions) {
 		stopChild()
 		log.Printf("[jadx-mcp] 托管服务已退出 (pid=%d)", pid)
 	case <-waitCh:
-		_ = proc.Close()
+		stopChild()
 		detail := stderrTail.String()
 		if detail != "" {
 			log.Printf("[jadx-mcp] 托管服务意外退出 (pid=%d, err=%v): %s", pid, waitErr, detail)
@@ -699,9 +1107,11 @@ func runManagedJadxLoop(ctx context.Context, opts managedJadxOptions) {
 
 // seedJadxMCP seeds the managed `jadx` Streamable HTTP MCP server once in an
 // atomic transaction guarded by an advisory lock and settings flag
-// (`jadx_mcp_seed_v1`). User edits or deletion survive restarts; a pre-existing
-// `jadx` row is kept untouched while recording the one-shot seed flag.
-func (s *Server) seedJadxMCP(endpointURL string) (*db.MCPServer, error) {
+// (`jadx_mcp_seed_v1`). Uses a short-timeout derived context so shutdown never
+// blocks on DB or advisory lock contention. User edits or deletion survive
+// restarts; a pre-existing `jadx` row is kept untouched while recording the
+// one-shot seed flag.
+func (s *Server) seedJadxMCP(ctx context.Context, endpointURL string) (*db.MCPServer, error) {
 	if s == nil || s.m == nil || s.m.pg == nil {
 		return nil, nil
 	}
@@ -709,19 +1119,28 @@ func (s *Server) seedJadxMCP(endpointURL string) (*db.MCPServer, error) {
 	if endpointURL == "" {
 		return nil, nil
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 
-	tx, err := s.m.pg.Begin()
+	seedCtx, cancel := context.WithTimeout(ctx, jadxMCPSeedTimeout)
+	defer cancel()
+
+	tx, err := s.m.pg.BeginTx(seedCtx, nil)
 	if err != nil {
 		return nil, err
 	}
 	defer tx.Rollback()
 
-	if _, err = tx.Exec(`SELECT pg_advisory_xact_lock($1)`, jadxMCPSeedLockID); err != nil {
+	if _, err = tx.ExecContext(seedCtx, `SELECT pg_advisory_xact_lock($1)`, jadxMCPSeedLockID); err != nil {
 		return nil, err
 	}
 
 	var done string
-	err = tx.QueryRow(`SELECT value FROM settings WHERE key=$1`, jadxMCPSeedFlag).Scan(&done)
+	err = tx.QueryRowContext(seedCtx, `SELECT value FROM settings WHERE key=$1`, jadxMCPSeedFlag).Scan(&done)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return nil, err
 	}
@@ -730,7 +1149,7 @@ func (s *Server) seedJadxMCP(endpointURL string) (*db.MCPServer, error) {
 	}
 
 	var id int64
-	err = tx.QueryRow(`INSERT INTO mcp_servers(name, transport, args, env, url, enabled, insecure, timeout_seconds)
+	err = tx.QueryRowContext(seedCtx, `INSERT INTO mcp_servers(name, transport, args, env, url, enabled, insecure, timeout_seconds)
 	VALUES ($1, $2, '[]', '{}', $3, true, false, $4)
 	ON CONFLICT (name) DO NOTHING
 	RETURNING id`,
@@ -739,7 +1158,7 @@ func (s *Server) seedJadxMCP(endpointURL string) (*db.MCPServer, error) {
 		return nil, err
 	}
 
-	if _, err = tx.Exec(`INSERT INTO settings(key, value) VALUES ($1, 'true')
+	if _, err = tx.ExecContext(seedCtx, `INSERT INTO settings(key, value) VALUES ($1, 'true')
 	ON CONFLICT(key) DO UPDATE SET value='true'`, jadxMCPSeedFlag); err != nil {
 		return nil, err
 	}

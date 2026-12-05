@@ -214,15 +214,27 @@ function Test-ToolAlreadyInstalled {
     } catch {
         return $false
     }
-    if (-not $marker) { return $false }
+    if ($null -eq $marker -or -not ($marker -is [pscustomobject])) { return $false }
+
+    $shaProp = $marker.PSObject.Properties['sha256']
+    $verProp = $marker.PSObject.Properties['version']
+    if ($null -eq $shaProp -or $null -eq $verProp) { return $false }
+    if (-not ($shaProp.Value -is [string]) -or -not ($verProp.Value -is [string])) { return $false }
+
     $expectedSha = ([string]$Tool.sha256).Trim().ToLowerInvariant()
-    $markerSha = ([string]$marker.sha256).Trim().ToLowerInvariant()
-    if ([string]$marker.version -ne [string]$Tool.version) { return $false }
+    $markerSha = $shaProp.Value.Trim().ToLowerInvariant()
+    $markerVer = $verProp.Value
+    if ([string]::IsNullOrWhiteSpace($markerSha) -or [string]::IsNullOrWhiteSpace($markerVer)) { return $false }
+    if ($markerVer -ne [string]$Tool.version) { return $false }
     if ($markerSha -ne $expectedSha) { return $false }
 
     # For direct JAR artifacts, re-verify the on-disk JAR checksum directly.
     if ([string]$Tool.format -eq 'jar') {
-        $actualSha = (Get-FileHash -Algorithm SHA256 -LiteralPath $verifyPath).Hash.ToLowerInvariant()
+        try {
+            $actualSha = (Get-FileHash -Algorithm SHA256 -LiteralPath $verifyPath).Hash.ToLowerInvariant()
+        } catch {
+            return $false
+        }
         if ($actualSha -ne $expectedSha) {
             return $false
         }
@@ -362,23 +374,23 @@ function Install-ManifestTool {
     $stageDownloadDir = Join-Path $stageRoot 'download'
     $stageExtractDir = Join-Path $stageRoot 'extract'
     $stagePayloadDir = Join-Path $stageRoot 'payload'
-    $backupDir = Join-Path $stageRoot 'backup'
+    $backupDir = Join-Path $RootDir (".backup-$($Tool.install_subdir)-$stageId")
     $movedOld = $false
     $committed = $false
+    $restoredOld = $false
 
     try {
         New-Item -ItemType Directory -Force -Path $stageDownloadDir, $stagePayloadDir | Out-Null
 
-        $artifactPath = ''
+        $artifactPath = Join-Path $stageDownloadDir $Tool.filename
         if (-not [string]::IsNullOrWhiteSpace($OfflineSourceDir)) {
             $offlineCandidate = Join-Path $OfflineSourceDir $Tool.filename
             if (-not (Test-Path -LiteralPath $offlineCandidate -PathType Leaf)) {
                 throw "Offline archive missing for $($Tool.name): expected '$offlineCandidate' (sha256=$($Tool.sha256))"
             }
-            Write-Host "[offline] $($Tool.name) v$($Tool.version) <- $offlineCandidate"
-            $artifactPath = $offlineCandidate
+            Write-Host "[offline] $($Tool.name) v$($Tool.version) <- $offlineCandidate (staging copy)"
+            Copy-Item -LiteralPath $offlineCandidate -Destination $artifactPath -Force
         } else {
-            $artifactPath = Join-Path $stageDownloadDir $Tool.filename
             if ([string]::IsNullOrWhiteSpace($EffectiveProxy)) {
                 Write-Host "[download] $($Tool.name) v$($Tool.version) <- $($Tool.url)"
             } else {
@@ -440,12 +452,23 @@ function Install-ManifestTool {
         Write-Host "[ok] $($Tool.name) v$($Tool.version) installed -> $installDir"
     } catch {
         if ($movedOld -and -not $committed -and (Test-Path -LiteralPath $backupDir) -and -not (Test-Path -LiteralPath $installDir)) {
-            try { Move-Item -LiteralPath $backupDir -Destination $installDir } catch {}
+            try {
+                Move-Item -LiteralPath $backupDir -Destination $installDir
+                $restoredOld = $true
+            } catch {
+                Write-Warning "[rollback] Failed to restore previous $($Tool.name) installation; backup preserved at: $backupDir ($($_.Exception.Message))"
+            }
         }
         throw
     } finally {
         if (Test-Path -LiteralPath $stageRoot) {
             Remove-Item -LiteralPath $stageRoot -Recurse -Force -ErrorAction SilentlyContinue
+        }
+        # Only remove the previous installation backup once the new install was
+        # committed or rollback fully succeeded.
+        $canCleanBackup = (-not $movedOld) -or $committed -or $restoredOld
+        if ($canCleanBackup -and (Test-Path -LiteralPath $backupDir)) {
+            Remove-Item -LiteralPath $backupDir -Recurse -Force -ErrorAction SilentlyContinue
         }
         if (-not $rootExisted -and (Test-Path -LiteralPath $RootDir)) {
             $remaining = @(Get-ChildItem -Force -LiteralPath $RootDir -ErrorAction SilentlyContinue)

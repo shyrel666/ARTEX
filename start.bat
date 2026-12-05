@@ -16,20 +16,22 @@ rem
 rem 下载、SHA256 校验、换装都不在这里，全部由 artex 自己在启动时完成
 rem （selfupdate 包）。脚本保持傻瓜化，详见 start.sh 顶部的说明。
 
-setlocal enabledelayedexpansion
-cd /d "%~dp0"
+setlocal DisableDelayedExpansion
+set "ERRORLEVEL="
+set "SCRIPT_DIR=%~dp0"
+pushd "%SCRIPT_DIR%" >nul 2>&1
+if errorlevel 1 goto :chdir_failed
 
 if defined ARTEX_BIN (
-	set "BIN=%ARTEX_BIN%"
+	set "BIN=%ARTEX_BIN:"=%"
 ) else if exist "artex-bash.exe" (
 	set "BIN=artex-bash.exe"
 ) else (
 	set "BIN=artex.exe"
 )
-if not exist "%BIN%" (
-	echo [artex] 找不到可执行文件 %BIN%（请先构建 artex-bash.exe 或放置 artex.exe） 1>&2
-	exit /b 1
-)
+if not defined BIN goto :missing_bin
+if not exist "%BIN%" goto :missing_bin
+if exist "%BIN%\*" goto :bin_is_dir
 
 set "RESTART_CODE=75"
 set "MAX_DELAY=60"
@@ -37,24 +39,45 @@ set /a delay=1
 
 :loop
 "%BIN%" %*
-set "code=!ERRORLEVEL!"
+set "code=%ERRORLEVEL%"
 
-if "!code!"=="0" (
+if "%code%"=="0" (
 	echo [artex] 正常退出
+	popd >nul 2>&1
 	exit /b 0
 )
 
-if "!code!"=="%RESTART_CODE%" (
+if "%code%"=="%RESTART_CODE%" (
 	rem 更新/回滚已就绪：重跑后 artex 会在启动时完成换装。
 	echo [artex] 请求重启（应用新版本）…
 	set /a delay=1
 	goto loop
 )
 
-echo [artex] 异常退出 ^(code=!code!^)，!delay!s 后重启 1>&2
+echo [artex] 异常退出 ^(code=%code%^)，%delay%s 后重启 1>&2
 rem timeout 在被重定向的控制台里会失败，用 ping 兜底（延时 N 秒需要 N+1 次）。
-set /a pings=!delay!+1
-ping -n !pings! 127.0.0.1 >nul 2>&1
-set /a delay=!delay!*2
-if !delay! gtr %MAX_DELAY% set /a delay=%MAX_DELAY%
+set /a pings=delay+1
+ping -n %pings% 127.0.0.1 >nul 2>&1
+set /a delay=delay*2
+if %delay% gtr %MAX_DELAY% set /a delay=%MAX_DELAY%
 goto loop
+
+:chdir_failed
+setlocal EnableDelayedExpansion
+echo [artex] 无法切换到脚本目录 "!SCRIPT_DIR!" 1>&2
+endlocal
+exit /b 1
+
+:missing_bin
+setlocal EnableDelayedExpansion
+echo [artex] 找不到可执行文件 "!BIN!"（请先构建 artex-bash.exe 或放置 artex.exe） 1>&2
+endlocal
+popd >nul 2>&1
+exit /b 1
+
+:bin_is_dir
+setlocal EnableDelayedExpansion
+echo [artex] 可执行文件路径指向目录而非文件: "!BIN!" 1>&2
+endlocal
+popd >nul 2>&1
+exit /b 1

@@ -64,6 +64,59 @@ func TestSkillRelPath(t *testing.T) {
 	}
 }
 
+func TestSkillRelPathWalkSkillFilesUsesSlash(t *testing.T) {
+	root := t.TempDir()
+	for _, rel := range []string{
+		"SKILL.md",
+		"scripts/run.py",
+		"scripts/nested/helper.py",
+		"references/中文 说明.md",
+	} {
+		full := filepath.Join(root, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.MkdirAll(filepath.Join(root, "assets", "empty"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	entries, err := walkSkillFiles(root)
+	if err != nil {
+		t.Fatalf("walkSkillFiles: %v", err)
+	}
+	want := map[string]bool{
+		"SKILL.md":                 true,
+		"assets/":                  true,
+		"assets/empty/":            true,
+		"references/":              true,
+		"references/中文 说明.md":      true,
+		"scripts/":                 true,
+		"scripts/nested/":          true,
+		"scripts/nested/helper.py": true,
+		"scripts/run.py":           true,
+	}
+	if len(entries) != len(want) {
+		t.Fatalf("walkSkillFiles returned %v (len=%d), want %d entries", entries, len(entries), len(want))
+	}
+	for _, entry := range entries {
+		if strings.Contains(entry, `\`) {
+			t.Errorf("walkSkillFiles entry %q contains backslash; want POSIX slash", entry)
+		}
+		if !want[entry] {
+			t.Errorf("unexpected walkSkillFiles entry %q", entry)
+		}
+		if !strings.HasSuffix(entry, "/") {
+			if got, msg := skillRelPath(entry); msg != "" || got != entry {
+				t.Errorf("skillRelPath(%q) = (%q, %q), want (%q, \"\")", entry, got, msg, entry)
+			}
+		}
+	}
+}
+
 type nopWriteCloser struct{ io.Writer }
 
 func (nopWriteCloser) Close() error { return nil }

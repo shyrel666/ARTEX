@@ -78,9 +78,14 @@ func (s *Server) runDraftGCLoop(ctx context.Context, initialDelay, interval, ttl
 }
 
 type draftCandidate struct {
-	id   string
-	path string
+	id     string
+	path   string
+	newest time.Time
 }
+
+// draftGCBeforeDeleteHook is nil in production; tests may set it to simulate
+// concurrent writes occurring between DB reference checks and os.RemoveAll.
+var draftGCBeforeDeleteHook func(draftID, path string)
 
 // sweepStaleDrafts scans direct subdirectories of <dataDir>/drafts/ matching
 // safeChatID (skipping symlinks, reparse/irregular entries, non-directories,
@@ -157,7 +162,7 @@ func sweepStaleDrafts(ctx context.Context, dataDir string, pg *db.DB, now time.T
 		if now.Sub(newest) < ttl {
 			continue
 		}
-		stale = append(stale, draftCandidate{id: name, path: candidatePath})
+		stale = append(stale, draftCandidate{id: name, path: candidatePath, newest: newest})
 	}
 
 	if len(stale) == 0 {
@@ -186,10 +191,26 @@ func sweepStaleDrafts(ctx context.Context, dataDir string, pg *db.DB, now time.T
 		if err := ctx.Err(); err != nil {
 			return removed, err
 		}
-		if _, _, ok := containedDirectDraftDir(absRoot, evalRoot, cand.id); !ok {
+		if hook := draftGCBeforeDeleteHook; hook != nil {
+			hook(cand.id, cand.path)
+		}
+		candidatePath, linfo, ok := containedDirectDraftDir(absRoot, evalRoot, cand.id)
+		if !ok {
 			continue
 		}
-		if err := os.RemoveAll(cand.path); err != nil {
+		// Re-check latest ModTime right before deletion so a concurrent upload
+		// writing into this draft during DB reference queries is never removed.
+		latest, err := draftTreeLatestModTime(ctx, candidatePath, linfo.ModTime())
+		if err != nil {
+			if ctx.Err() != nil {
+				return removed, ctx.Err()
+			}
+			continue
+		}
+		if latest.After(cand.newest) || now.Sub(latest) < ttl {
+			continue
+		}
+		if err := os.RemoveAll(candidatePath); err != nil {
 			removeErrs = append(removeErrs, fmt.Errorf("remove draft %q: %w", cand.id, err))
 			continue
 		}
@@ -254,10 +275,11 @@ func draftTreeLatestModTime(ctx context.Context, root string, initial time.Time)
 
 // isDraftReferenced checks whether draftID is referenced in live tasks,
 // non-delete-queued task archives, or conversation activities using strict
-// literal strpos matching (never SQL LIKE, so backslashes and underscores in
-// safeChatID are matched literally). Covers POSIX paths (drafts/<id>/), raw
-// Windows paths (drafts\<id>\), and JSON-escaped Windows paths (drafts\\<id>\\)
-// such as attachment payloads persisted in conversation_activities.detail.
+// literal case-insensitive strpos(LOWER(...), LOWER(...)) matching (never SQL
+// LIKE, so backslashes and underscores in safeChatID are matched literally).
+// Covers POSIX paths (drafts/<id>/), raw Windows paths (drafts\<id>\), and
+// JSON-escaped Windows paths (drafts\\<id>\\) such as attachment payloads
+// persisted in conversation_activities.detail.
 func isDraftReferenced(ctx context.Context, pg *db.DB, draftID string) (bool, error) {
 	posixPattern := "drafts/" + draftID + "/"
 	winPattern := `drafts\` + draftID + `\`
@@ -270,28 +292,28 @@ SELECT
 		SELECT 1 FROM tasks
 		WHERE deleted_at IS NULL
 		  AND (
-			  strpos(COALESCE(description, ''), $1) > 0
-			  OR strpos(COALESCE(description, ''), $2) > 0
-			  OR strpos(COALESCE(description, ''), $3) > 0
+			  strpos(LOWER(COALESCE(description, '')), LOWER($1)) > 0
+			  OR strpos(LOWER(COALESCE(description, '')), LOWER($2)) > 0
+			  OR strpos(LOWER(COALESCE(description, '')), LOWER($3)) > 0
 		  )
 	)
 	OR EXISTS (
 		SELECT 1 FROM task_archives
 		WHERE state <> 'delete_queued'
 		  AND (
-			  strpos(COALESCE(task_description, ''), $1) > 0
-			  OR strpos(COALESCE(task_description, ''), $2) > 0
-			  OR strpos(COALESCE(task_description, ''), $3) > 0
+			  strpos(LOWER(COALESCE(task_description, '')), LOWER($1)) > 0
+			  OR strpos(LOWER(COALESCE(task_description, '')), LOWER($2)) > 0
+			  OR strpos(LOWER(COALESCE(task_description, '')), LOWER($3)) > 0
 		  )
 	)
 	OR EXISTS (
 		SELECT 1 FROM conversation_activities
-		WHERE strpos(COALESCE(summary, ''), $1) > 0
-		   OR strpos(COALESCE(summary, ''), $2) > 0
-		   OR strpos(COALESCE(summary, ''), $3) > 0
-		   OR strpos(COALESCE(detail, ''), $1) > 0
-		   OR strpos(COALESCE(detail, ''), $2) > 0
-		   OR strpos(COALESCE(detail, ''), $3) > 0
+		WHERE strpos(LOWER(COALESCE(summary, '')), LOWER($1)) > 0
+		   OR strpos(LOWER(COALESCE(summary, '')), LOWER($2)) > 0
+		   OR strpos(LOWER(COALESCE(summary, '')), LOWER($3)) > 0
+		   OR strpos(LOWER(COALESCE(detail, '')), LOWER($1)) > 0
+		   OR strpos(LOWER(COALESCE(detail, '')), LOWER($2)) > 0
+		   OR strpos(LOWER(COALESCE(detail, '')), LOWER($3)) > 0
 	)`, posixPattern, winPattern, winJSONPattern).Scan(&referenced)
 	if err != nil {
 		return false, err

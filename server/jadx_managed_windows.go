@@ -19,11 +19,24 @@ type managedProcess struct {
 	proc *os.Process
 }
 
+func hideConsoleWindow(cmd *exec.Cmd) {
+	if cmd == nil {
+		return
+	}
+	if cmd.SysProcAttr == nil {
+		cmd.SysProcAttr = &syscall.SysProcAttr{}
+	}
+	cmd.SysProcAttr.CreationFlags |= windows.CREATE_NO_WINDOW
+}
+
 // startManagedProcess starts cmd without a console window and binds the child
 // process to a Windows Job Object configured with
 // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE so normal shutdown or abrupt parent crash
 // terminates the child JVM and any descendants without leaving orphaned ports.
 func startManagedProcess(cmd *exec.Cmd) (*managedProcess, error) {
+	if cmd.WaitDelay == 0 {
+		cmd.WaitDelay = jadxMCPWaitDelay
+	}
 	job, err := windows.CreateJobObject(nil, nil)
 	if err != nil {
 		return nil, fmt.Errorf("create job object: %w", err)
@@ -41,10 +54,7 @@ func startManagedProcess(cmd *exec.Cmd) (*managedProcess, error) {
 		return nil, fmt.Errorf("configure job object: %w", err)
 	}
 
-	if cmd.SysProcAttr == nil {
-		cmd.SysProcAttr = &syscall.SysProcAttr{}
-	}
-	cmd.SysProcAttr.CreationFlags |= windows.CREATE_NO_WINDOW
+	hideConsoleWindow(cmd)
 
 	if err := cmd.Start(); err != nil {
 		_ = windows.CloseHandle(job)
@@ -79,16 +89,25 @@ func startManagedProcess(cmd *exec.Cmd) (*managedProcess, error) {
 }
 
 // Terminate forcefully terminates the entire Job Object and closes the handle.
-func (p *managedProcess) Terminate(_ <-chan struct{}) error {
+// Safe to invoke concurrently from an independent ctx.Done() watcher and defer cleanup.
+func (p *managedProcess) Terminate(waitCh <-chan struct{}) error {
 	p.mu.Lock()
 	job := p.job
 	p.job = 0
 	proc := p.proc
+	p.proc = nil
 	p.mu.Unlock()
 
 	if job != 0 {
 		_ = windows.TerminateJobObject(job, 1)
 		return windows.CloseHandle(job)
+	}
+	if waitCh != nil {
+		select {
+		case <-waitCh:
+			return nil
+		default:
+		}
 	}
 	if proc != nil {
 		return proc.Kill()
@@ -102,6 +121,7 @@ func (p *managedProcess) Close() error {
 	p.mu.Lock()
 	job := p.job
 	p.job = 0
+	p.proc = nil
 	p.mu.Unlock()
 
 	if job != 0 {

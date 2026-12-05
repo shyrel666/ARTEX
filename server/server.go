@@ -157,7 +157,12 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 
 func newServer(ctx context.Context, m *Manager, skillDir, dataDir, keyDir string, startBackground bool) *Server {
 	m.serversMu.Lock()
-	defer m.serversMu.Unlock()
+	locked := true
+	defer func() {
+		if locked {
+			m.serversMu.Unlock()
+		}
+	}()
 	if m.closing {
 		panic("cannot start a server on a closed manager")
 	}
@@ -224,7 +229,6 @@ func newServer(ctx context.Context, m *Manager, skillDir, dataDir, keyDir string
 			// seeded browser MCP on first run). Async so it never blocks startup.
 			s.startBackground(s.discoverEmptyMCPsOnStartup)
 			s.detachLog = logSink.SetDB(s.ctx, m.pg)
-			s.startManagedJadx(dataDir)
 		}
 	}
 	// precedence: persisted DB config > env.
@@ -253,6 +257,15 @@ func newServer(ctx context.Context, m *Manager, skillDir, dataDir, keyDir string
 		m.servers = make(map[*Server]struct{})
 	}
 	m.servers[s] = struct{}{}
+	locked = false
+	m.serversMu.Unlock()
+
+	// Discover local mobile tools and launch managed jadx-headless-mcp outside
+	// m.serversMu so filesystem probing and process PATH updates never hold the
+	// server startup lock.
+	if m.pg != nil && startBackground {
+		s.startManagedJadx(dataDir)
+	}
 	return s
 }
 

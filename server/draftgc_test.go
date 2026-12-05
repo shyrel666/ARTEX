@@ -494,3 +494,74 @@ func tryCreateDirLink(t *testing.T, target, link string) bool {
 	}
 	return true
 }
+
+func TestDraftGCCaseInsensitiveReferenceMatching(t *testing.T) {
+	m := openRouteTestManager(t)
+	now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
+	oldTime := now.Add(-96 * time.Hour)
+
+	taskDir := createDraftFixture(t, m.dir, "case_task_1", map[string]string{"uploads/a.apk": "1"}, oldTime)
+	archDir := createDraftFixture(t, m.dir, "case_arch_2", map[string]string{"uploads/b.apk": "2"}, oldTime)
+	convDir := createDraftFixture(t, m.dir, "case_conv_3", map[string]string{"uploads/c.apk": "3"}, oldTime)
+	orphanDir := createDraftFixture(t, m.dir, "case_orphan_4", map[string]string{"uploads/d.apk": "4"}, oldTime)
+
+	if _, err := m.pg.CreateTask(`Analyze X:\artex-data\DRAFTS\CASE_TASK_1\uploads\a.apk`, "case check", nil, 0, 0); err != nil {
+		t.Fatal(err)
+	}
+	insertArchiveFixture(t, m.pg, "ready", "Archived /var/lib/artex/DRAFTS/Case_Arch_2/uploads/b.apk")
+
+	conv, err := m.pg.CreateConversation("pentest", "case gc refs", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.pg.AppendConvActivity(conv.ID, userActivityWithAttachments("user", "attach", []chatAttachment{
+		{Name: "c.apk", Path: "uploads/c.apk", Size: 1, Abs: `X:\artex-data\DRAFTS\Case_Conv_3\uploads\c.apk`},
+	})); err != nil {
+		t.Fatal(err)
+	}
+
+	removed, err := sweepStaleDrafts(t.Context(), m.dir, m.pg, now, draftGCTTL)
+	if err != nil {
+		t.Fatalf("sweepStaleDrafts failed: %v", err)
+	}
+	if removed != 1 {
+		t.Fatalf("removed = %d, want 1", removed)
+	}
+	assertPathExists(t, taskDir)
+	assertPathExists(t, archDir)
+	assertPathExists(t, convDir)
+	assertPathMissing(t, orphanDir)
+}
+
+func TestDraftGCRechecksModTimeBeforeDelete(t *testing.T) {
+	m := openRouteTestManager(t)
+	now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
+	oldTime := now.Add(-96 * time.Hour)
+
+	touchedDir := createDraftFixture(t, m.dir, "concurrent_touch_1", map[string]string{"uploads/a.apk": "old"}, oldTime)
+	staleDir := createDraftFixture(t, m.dir, "concurrent_stale_2", map[string]string{"uploads/b.apk": "old"}, oldTime)
+
+	prevHook := draftGCBeforeDeleteHook
+	draftGCBeforeDeleteHook = func(draftID, path string) {
+		if draftID != "concurrent_touch_1" {
+			return
+		}
+		// Simulate an upload writing into the draft right before os.RemoveAll.
+		freshFile := filepath.Join(path, "uploads", "new.apk")
+		_ = os.WriteFile(freshFile, []byte("fresh"), 0o644)
+		freshTS := now.Add(-1 * time.Minute)
+		_ = os.Chtimes(freshFile, freshTS, freshTS)
+	}
+	t.Cleanup(func() { draftGCBeforeDeleteHook = prevHook })
+
+	removed, err := sweepStaleDrafts(t.Context(), m.dir, m.pg, now, draftGCTTL)
+	if err != nil {
+		t.Fatalf("sweepStaleDrafts failed: %v", err)
+	}
+	if removed != 1 {
+		t.Fatalf("removed = %d, want 1", removed)
+	}
+	assertPathExists(t, touchedDir)
+	assertPathExists(t, filepath.Join(touchedDir, "uploads", "new.apk"))
+	assertPathMissing(t, staleDir)
+}
