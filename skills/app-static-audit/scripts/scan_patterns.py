@@ -9,7 +9,7 @@ in tool_input; use preset names, Hxxxx hit IDs, and Fxxxx file IDs).
 
 Four unified sub-modes:
   1. Parameterized Scan:
-     --root <dir> --out <out_dir> --rules all|secrets,endpoints,crypto,webview,storage,tls,ipc,sql,native
+     --root <dir> [--root <dir2> ...] --out <out_dir> --rules all|secrets,endpoints,crypto,webview,storage,tls,ipc,sql,native [--append]
   2. Safe Slice Readback (hard cap 200 lines/call):
      --out <out_dir> --show-hit H0001 [--context 25]
      --out <out_dir> --show-file F0001 --start 1 --end 80
@@ -34,7 +34,7 @@ import sqlite3
 import sys
 from collections import Counter
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
 
 
 # ---------------------------------------------------------------------------
@@ -48,10 +48,49 @@ VALID_STATUSES = frozenset({"pending", "in_progress", "done", "limited"})
 SCANNABLE_EXTENSIONS = frozenset(
     {
         ".java", ".kt", ".kts", ".smali", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx",
+        ".bundle", ".jsbundle",
         ".xml", ".json", ".plist", ".html", ".htm", ".properties", ".yml", ".yaml",
         ".gradle", ".c", ".h", ".cpp", ".cc", ".m", ".mm", ".swift", ".txt", ".cfg", ".ini",
     }
 )
+
+HERMES_MAGIC = b"\xc6\x1f\xbc\x03\xc1\x03\x19\x1f"
+HIT_ID_RE = re.compile(r"^H(\d+)$")
+
+
+def _is_hermes_bytecode_file(path: Path) -> bool:
+    """Return True if path begins with the Hermes HBC binary magic header."""
+    try:
+        with path.open("rb") as fh:
+            return fh.read(len(HERMES_MAGIC)) == HERMES_MAGIC
+    except OSError:
+        return False
+
+
+def _parse_hit_seq(hit_id: Any) -> int:
+    m = HIT_ID_RE.match(str(hit_id or ""))
+    return int(m.group(1)) if m else 0
+
+
+def _normalize_root_dirs(root_dir: Union[Path, str, Sequence[Union[Path, str]]]) -> List[Path]:
+    raw_items: List[Union[Path, str]]
+    if isinstance(root_dir, (Path, str)):
+        raw_items = [root_dir]
+    else:
+        raw_items = list(root_dir)
+    if not raw_items:
+        raise ValueError("At least one scan root is required")
+    roots: List[Path] = []
+    seen_keys: Set[str] = set()
+    for item in raw_items:
+        resolved = Path(item).resolve()
+        if not resolved.is_dir():
+            raise FileNotFoundError(f"Scan root not found: {resolved}")
+        key = os.path.normcase(str(resolved))
+        if key not in seen_keys:
+            seen_keys.add(key)
+            roots.append(resolved)
+    return roots
 
 THIRD_PARTY_PATH_PREFIXES: Tuple[str, ...] = (
     "androidx/", "android/support/", "kotlin/", "kotlinx/", "java/", "javax/",
@@ -551,18 +590,17 @@ def _load_app_package(out_dir: Path) -> str:
 # ---------------------------------------------------------------------------
 
 def run_scan(
-    root_dir: Path,
+    root_dir: Union[Path, str, Sequence[Union[Path, str]]],
     out_dir: Path,
     rules_spec: str,
     *,
     include_third_party: bool = False,
     max_hits: int = 500,
+    append: bool = False,
 ) -> Dict[str, Any]:
-    root_dir = root_dir.resolve()
+    root_dirs = _normalize_root_dirs(root_dir)
     out_dir = out_dir.resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
-    if not root_dir.is_dir():
-        raise FileNotFoundError(f"Scan root not found: {root_dir}")
 
     # Parse rule presets
     requested = [r.strip().lower() for r in rules_spec.split(",") if r.strip()]
@@ -608,73 +646,121 @@ def run_scan(
         abs_to_fid[key] = fid
         return fid
 
-    hits: List[Dict[str, Any]] = []
-    by_preset: Counter[str] = Counter()
-    by_rule: Counter[str] = Counter()
+    hits_path = out_dir / "scan_hits.json"
+    existing_hits: List[Dict[str, Any]] = []
+    existing_roots: List[str] = []
+    existing_presets: List[str] = []
+    prev_scanned_files = 0
+    prev_skipped_tp = 0
+    prev_truncated = False
+
+    if append and hits_path.is_file():
+        prev_doc = json.loads(hits_path.read_text(encoding="utf-8"))
+        existing_hits = list(prev_doc.get("hits") or [])
+        prev_roots_raw = prev_doc.get("scan_roots")
+        if isinstance(prev_roots_raw, list) and prev_roots_raw:
+            existing_roots = [str(r) for r in prev_roots_raw if r]
+        elif prev_doc.get("scan_root"):
+            existing_roots = [str(prev_doc["scan_root"])]
+        existing_presets = [str(p) for p in (prev_doc.get("presets") or []) if p]
+        prev_scanned_files = int(prev_doc.get("scanned_files") or 0)
+        prev_skipped_tp = int(prev_doc.get("skipped_third_party_files") or 0)
+        prev_truncated = bool(prev_doc.get("truncated", False))
+
+    hits: List[Dict[str, Any]] = list(existing_hits)
+    new_hits: List[Dict[str, Any]] = []
+    seen_hit_keys: Set[Tuple[str, int, str]] = set()
+    max_hit_num = 0
+    for h in hits:
+        max_hit_num = max(max_hit_num, _parse_hit_seq(h.get("hit_id")))
+        abs_h = h.get("abs_path")
+        if abs_h:
+            seen_hit_keys.add(
+                (os.path.normcase(str(Path(abs_h).resolve())), int(h.get("line_no") or 0), str(h.get("rule_id") or ""))
+            )
+    next_hit_num = max(max_hit_num, len(hits)) + 1
+
     scanned_files = 0
     skipped_third_party = 0
     truncated = False
+    seen_file_keys: Set[str] = set()
 
-    for dirpath, dirnames, filenames in os.walk(root_dir):
-        dirnames[:] = sorted(
-            d for d in dirnames if d not in (".git", "__pycache__", "node_modules", ".gradle", "build")
-        )
-        for fn in sorted(filenames):
-            if len(hits) >= max_hits:
-                truncated = True
-                break
-            abs_p = Path(dirpath) / fn
-            if abs_p.suffix.lower() not in SCANNABLE_EXTENSIONS:
-                continue
-            try:
-                sz = abs_p.stat().st_size
-            except OSError:
-                continue
-            if sz == 0 or sz > 10 * 1024 * 1024:
-                continue
-            rel_p = abs_p.relative_to(root_dir).as_posix()
-            is_tp = is_third_party_path(rel_p, app_package=app_package)
-            if is_tp and not include_third_party:
-                skipped_third_party += 1
-                continue
-
-            try:
-                text = abs_p.read_text(encoding="utf-8", errors="replace")
-            except OSError:
-                continue
-            scanned_files += 1
-            fid: Optional[str] = None
-
-            for line_no, line in enumerate(text.splitlines(), start=1):
-                if len(hits) >= max_hits:
+    for cur_root in root_dirs:
+        if truncated:
+            break
+        for dirpath, dirnames, filenames in os.walk(cur_root):
+            dirnames[:] = sorted(
+                d for d in dirnames if d not in (".git", "__pycache__", "node_modules", ".gradle", "build")
+            )
+            for fn in sorted(filenames):
+                if len(new_hits) >= max_hits:
                     truncated = True
                     break
-                stripped = line.strip()
-                if not stripped or len(stripped) > 4000:
+                abs_p = Path(dirpath) / fn
+                ext = abs_p.suffix.lower()
+                if ext not in SCANNABLE_EXTENSIONS:
                     continue
-                for preset, rule in active_rules:
-                    m = rule["regex"].search(line)
-                    if not m:
-                        continue
-                    matched_val = m.group(rule.get("secret_group", 1)) if m.lastindex else m.group(0)
-                    # Filter noisy URLs for endpoint rules
-                    if preset == "endpoints" and any(dom in matched_val.lower() for dom in NOISY_URL_DOMAINS):
-                        continue
-                    # Filter obvious placeholders for secret rules
-                    if preset == "secrets" and rule.get("mask") and _looks_like_placeholder(matched_val):
-                        continue
+                if ext in (".bundle", ".jsbundle") and _is_hermes_bytecode_file(abs_p):
+                    continue
+                abs_resolved = abs_p.resolve()
+                abs_key = os.path.normcase(str(abs_resolved))
+                if abs_key in seen_file_keys:
+                    continue
+                seen_file_keys.add(abs_key)
+                try:
+                    sz = abs_p.stat().st_size
+                except OSError:
+                    continue
+                if sz == 0 or sz > 10 * 1024 * 1024:
+                    continue
+                rel_p = abs_p.relative_to(cur_root).as_posix()
+                is_tp = is_third_party_path(rel_p, app_package=app_package)
+                if is_tp and not include_third_party:
+                    skipped_third_party += 1
+                    continue
 
-                    if fid is None:
-                        fid = _ensure_file_id(abs_p, rel_p, is_tp, sz)
+                try:
+                    text = abs_p.read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    continue
+                scanned_files += 1
+                fid: Optional[str] = None
 
-                    display_match = mask_secret_value(matched_val) if rule.get("mask") else matched_val[:140]
-                    preview = stripped[:200]
-                    if rule.get("mask") and matched_val in preview:
-                        preview = preview.replace(matched_val, display_match)
+                for line_no, line in enumerate(text.splitlines(), start=1):
+                    if len(new_hits) >= max_hits:
+                        truncated = True
+                        break
+                    stripped = line.strip()
+                    if not stripped or len(stripped) > 4000:
+                        continue
+                    for preset, rule in active_rules:
+                        m = rule["regex"].search(line)
+                        if not m:
+                            continue
+                        matched_val = m.group(rule.get("secret_group", 1)) if m.lastindex else m.group(0)
+                        # Filter noisy URLs for endpoint rules
+                        if preset == "endpoints" and any(dom in matched_val.lower() for dom in NOISY_URL_DOMAINS):
+                            continue
+                        # Filter obvious placeholders for secret rules
+                        if preset == "secrets" and rule.get("mask") and _looks_like_placeholder(matched_val):
+                            continue
 
-                    hid = f"H{len(hits) + 1:04d}"
-                    hits.append(
-                        {
+                        hit_key = (abs_key, line_no, rule["rule_id"])
+                        if hit_key in seen_hit_keys:
+                            continue
+                        seen_hit_keys.add(hit_key)
+
+                        if fid is None:
+                            fid = _ensure_file_id(abs_p, rel_p, is_tp, sz)
+
+                        display_match = mask_secret_value(matched_val) if rule.get("mask") else matched_val[:140]
+                        preview = stripped[:200]
+                        if rule.get("mask") and matched_val in preview:
+                            preview = preview.replace(matched_val, display_match)
+
+                        hid = f"H{next_hit_num:04d}"
+                        next_hit_num += 1
+                        rec = {
                             "hit_id": hid,
                             "preset": preset,
                             "rule_id": rule["rule_id"],
@@ -683,52 +769,79 @@ def run_scan(
                             "desc": rule["desc"],
                             "file_id": fid,
                             "rel_path": rel_p,
-                            "abs_path": str(abs_p.resolve()),
+                            "abs_path": str(abs_resolved),
                             "line_no": line_no,
                             "match_preview": display_match,
                             "line_preview": preview,
                         }
-                    )
-                    by_preset[preset] += 1
-                    by_rule[rule["rule_id"]] += 1
-                    if len(hits) >= max_hits:
-                        truncated = True
-                        break
-        if truncated:
-            break
+                        hits.append(rec)
+                        new_hits.append(rec)
+                        if len(new_hits) >= max_hits:
+                            truncated = True
+                            break
+            if truncated:
+                break
+
+    all_scan_roots: List[str] = []
+    seen_root_keys: Set[str] = set()
+    for r_str in existing_roots + [str(r) for r in root_dirs]:
+        rk = os.path.normcase(r_str)
+        if rk not in seen_root_keys:
+            seen_root_keys.add(rk)
+            all_scan_roots.append(r_str)
+
+    merged_presets: List[str] = []
+    for p_name in existing_presets + active_presets:
+        if p_name not in merged_presets:
+            merged_presets.append(p_name)
+
+    by_preset: Counter[str] = Counter(str(h.get("preset", "")) for h in hits)
+    by_rule: Counter[str] = Counter(str(h.get("rule_id", "")) for h in hits)
+    total_scanned_files = prev_scanned_files + scanned_files
+    total_skipped_tp = prev_skipped_tp + skipped_third_party
+    total_truncated = bool(prev_truncated or truncated)
 
     # Persist updated file_index.json & scan_hits.json
     fidx_doc["next_id"] = next_id
     fidx_doc["files"] = files_by_id
     fidx_doc.setdefault("scan_roots", [])
-    if str(root_dir) not in fidx_doc["scan_roots"]:
-        fidx_doc["scan_roots"].append(str(root_dir))
+    existing_fidx_roots = {os.path.normcase(str(x)) for x in fidx_doc["scan_roots"]}
+    for r in root_dirs:
+        r_str = str(r)
+        if os.path.normcase(r_str) not in existing_fidx_roots:
+            fidx_doc["scan_roots"].append(r_str)
+            existing_fidx_roots.add(os.path.normcase(r_str))
     atomic_write_json(out_dir / "file_index.json", fidx_doc)
 
     now_iso = _dt.datetime.now(_dt.timezone.utc).isoformat()
     hits_doc = {
         "schema_version": 1,
         "generated_at": now_iso,
-        "scan_root": str(root_dir),
-        "presets": active_presets,
-        "scanned_files": scanned_files,
-        "skipped_third_party_files": skipped_third_party,
-        "truncated": truncated,
+        "scan_root": all_scan_roots[0],
+        "scan_roots": all_scan_roots,
+        "presets": merged_presets,
+        "scanned_files": total_scanned_files,
+        "skipped_third_party_files": total_skipped_tp,
+        "truncated": total_truncated,
         "total_hits": len(hits),
         "by_preset": dict(by_preset),
         "by_rule": dict(by_rule),
         "hits": hits,
     }
-    atomic_write_json(out_dir / "scan_hits.json", hits_doc)
+    atomic_write_json(hits_path, hits_doc)
 
+    sample_source = new_hits if (append and new_hits) else hits
     return {
         "status": "ok",
-        "scan_root": str(root_dir),
-        "presets": active_presets,
-        "scanned_files": scanned_files,
-        "skipped_third_party_files": skipped_third_party,
+        "scan_root": all_scan_roots[0],
+        "scan_roots": all_scan_roots,
+        "appended": append,
+        "new_hits": len(new_hits),
+        "presets": merged_presets,
+        "scanned_files": total_scanned_files,
+        "skipped_third_party_files": total_skipped_tp,
         "total_hits": len(hits),
-        "truncated": truncated,
+        "truncated": total_truncated,
         "by_preset": dict(by_preset),
         "by_rule": dict(by_rule),
         "sample_hits": [
@@ -740,9 +853,9 @@ def run_scan(
                 "line_no": h["line_no"],
                 "match_preview": h["match_preview"],
             }
-            for h in hits[:25]
+            for h in sample_source[:25]
         ],
-        "scan_hits_json": str(out_dir / "scan_hits.json"),
+        "scan_hits_json": str(hits_path),
     }
 
 
@@ -1074,14 +1187,25 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--out", required=True, help="Analysis output directory")
 
     # Mode 1: Parameterized scan
-    p.add_argument("--root", default=None, help="Directory root to scan with --rules")
+    p.add_argument(
+        "--root",
+        action="extend",
+        nargs="+",
+        default=None,
+        help="One or more directory roots to scan with --rules (repeatable or space-separated)",
+    )
     p.add_argument(
         "--rules",
         default=None,
         help="Comma-separated rule presets: all | secrets,endpoints,crypto,webview,storage,tls,ipc,sql,native",
     )
     p.add_argument("--include-third-party", action="store_true", help="Include third-party SDK files during scan")
-    p.add_argument("--max-hits", type=int, default=500, help="Maximum scan hits to record")
+    p.add_argument("--max-hits", type=int, default=500, help="Maximum scan hits to record per scan invocation")
+    p.add_argument(
+        "--append",
+        action="store_true",
+        help="Merge new scan hits into existing scan_hits.json instead of overwriting (continuous Hxxxx IDs)",
+    )
 
     # Mode 2: Safe slice readback
     p.add_argument("--show-hit", default=None, help="Safely inspect source slice around hit ID (e.g. H0001)")
@@ -1119,11 +1243,12 @@ def main(argv: Optional[List[str]] = None) -> int:
             if not args.root:
                 raise ValueError("--rules requires --root <dir>")
             res = run_scan(
-                Path(args.root),
+                [Path(r) for r in args.root],
                 out_dir,
                 args.rules,
                 include_third_party=args.include_third_party,
                 max_hits=args.max_hits,
+                append=args.append,
             )
         elif args.show_hit:
             res = show_hit(out_dir, args.show_hit, context=args.context)

@@ -98,13 +98,30 @@ NOISY_URL_DOMAINS: Tuple[str, ...] = (
 
 SOURCE_EXTENSIONS: Set[str] = {
     ".java", ".kt", ".kts", ".smali", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx",
+    ".bundle", ".jsbundle",
     ".xml", ".json", ".plist", ".html", ".htm", ".c", ".h", ".cpp", ".cc", ".m", ".mm", ".swift",
 }
 
 CODE_EXTENSIONS: Set[str] = {
     ".java", ".kt", ".kts", ".smali", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx",
+    ".bundle", ".jsbundle",
     ".c", ".h", ".cpp", ".cc", ".m", ".mm", ".swift",
 }
+
+HYBRID_JS_EXTENSIONS: Set[str] = {
+    ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".bundle", ".jsbundle",
+}
+
+HERMES_MAGIC = b"\xc6\x1f\xbc\x03\xc1\x03\x19\x1f"
+
+
+def _is_hermes_bytecode_file(path: Path) -> bool:
+    """Return True if path begins with the Hermes HBC binary magic header."""
+    try:
+        with path.open("rb") as fh:
+            return fh.read(len(HERMES_MAGIC)) == HERMES_MAGIC
+    except OSError:
+        return False
 
 
 def is_third_party_path(rel_path: str, app_package: str = "") -> bool:
@@ -279,17 +296,17 @@ ANCHOR_RULES: List[Tuple[str, re.Pattern[str], str]] = [
 ]
 
 RETROFIT_METHOD_RE = re.compile(
-    r"@(GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS|HTTP)\s*\(([^)]*)\)"
+    r"(?<![A-Za-z0-9_])@(?:retrofit2\.http\.)?(GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS|HTTP)\b(?:\s*\(([^)]*)\))?"
 )
-RETROFIT_HEADERS_RE = re.compile(r"@Headers\s*\(([^)]*)\)")
+RETROFIT_HEADERS_RE = re.compile(r"@(?:retrofit2\.http\.)?Headers\s*\(([^)]*)\)")
 RETROFIT_PARAM_RE = re.compile(
-    r"@(Header|HeaderMap|Query|QueryMap|Path|Field|FieldMap|Body|Part|Url)\s*(?:\(\s*\"([^\"]*)\"\s*\))?"
+    r"@(?:retrofit2\.http\.)?(HeaderMap|Header|QueryMap|Query|Path|FieldMap|Field|Body|Part|Url)\b\s*(?:\(\s*\"([^\"]*)\"\s*\))?"
 )
 BASE_URL_RE = re.compile(
     r"(?:\.baseUrl\s*\(\s*\"(https?://[^\"\\\s]+)\"|"
     r"(?:BASE_URL|API_URL|API_BASE|SERVER_URL|API_HOST|HOST_URL)\s*=\s*\"(https?://[^\"\\\s]+)\")"
 )
-URL_LITERAL_RE = re.compile(r"https?://[A-Za-z0-9._-]+(?::\d+)?(?:/[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]*)?")
+URL_LITERAL_RE = re.compile(r"https?://[A-Za-z0-9._-]+(?::\d+)?(?:/[A-Za-z0-9._~:/?#\[\]@!$&()*+,;=%-]*)?")
 CLASS_DECL_RE = re.compile(r"\b(?:class|interface|object|enum)\s+([A-Za-z_$][A-Za-z0-9_$]*)")
 METHOD_SIG_RE = re.compile(
     r"(?:public|private|protected|suspend|fun|\w+<[^>]+>|\w+\[\]|\w+)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*\(([^)]*)\)"
@@ -297,6 +314,77 @@ METHOD_SIG_RE = re.compile(
 HYBRID_REQ_URL_RE = re.compile(
     r"(?:url\s*:\s*|fetch\s*\(\s*|axios\.\w+\s*\(\s*)['\"`]((?:https?://|/)[^'\"`\s]{2,180})['\"`]"
 )
+
+
+def _clean_extracted_url(url: str) -> str:
+    """Trim trailing quote, delimiter, or unbalanced closing-bracket artifacts from URLs."""
+    cleaned = url.strip()
+    while cleaned:
+        last = cleaned[-1]
+        if last in ("'", '"', "`", ";", ","):
+            cleaned = cleaned[:-1]
+        elif last == ")" and cleaned.count(")") > cleaned.count("("):
+            cleaned = cleaned[:-1]
+        elif last == "]" and cleaned.count("]") > cleaned.count("["):
+            cleaned = cleaned[:-1]
+        else:
+            break
+    return cleaned
+
+
+def _is_in_code_position(line: str, pos: int) -> bool:
+    """Return True if index `pos` in `line` is outside string literals and comments."""
+    in_quote: Optional[str] = None
+    esc = False
+    i = 0
+    while i < pos:
+        ch = line[i]
+        if in_quote is not None:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == in_quote:
+                in_quote = None
+            i += 1
+            continue
+        if ch in ('"', "'"):
+            in_quote = ch
+            i += 1
+            continue
+        if ch == "/" and i + 1 < len(line):
+            nxt = line[i + 1]
+            if nxt == "/":
+                return False
+            if nxt == "*":
+                end_blk = line.find("*/", i + 2)
+                if end_blk == -1 or end_blk >= pos:
+                    return False
+                i = end_blk + 2
+                continue
+        i += 1
+    return in_quote is None
+
+
+def _strip_trailing_line_comment(segment: str) -> str:
+    """Remove an unquoted trailing `// ...` comment from a single source line slice."""
+    in_quote: Optional[str] = None
+    esc = False
+    for i, ch in enumerate(segment):
+        if in_quote is not None:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == in_quote:
+                in_quote = None
+            continue
+        if ch in ('"', "'"):
+            in_quote = ch
+            continue
+        if ch == "/" and i + 1 < len(segment) and segment[i + 1] == "/":
+            return segment[:i]
+    return segment
 
 
 def _is_noisy_url(url: str) -> bool:
@@ -382,6 +470,8 @@ def _iter_source_files(root: Path, origin: str) -> Iterable[Tuple[Path, str, str
             ext = p.suffix.lower()
             if ext not in SOURCE_EXTENSIONS:
                 continue
+            if ext in (".bundle", ".jsbundle") and _is_hermes_bytecode_file(p):
+                continue
             try:
                 sz = p.stat().st_size
             except OSError:
@@ -410,12 +500,26 @@ def extract_retrofit_endpoints(
         if cm:
             current_class = cm.group(1)
 
+        stripped_line = line.lstrip()
+        if stripped_line.startswith(("//", "/*", "*")):
+            continue
+
         rm = RETROFIT_METHOD_RE.search(line)
         if not rm:
             continue
+        if not _is_in_code_position(line, rm.start()):
+            continue
 
         http_method = rm.group(1).upper()
-        raw_arg = rm.group(2).strip()
+        is_bare = rm.group(2) is None
+        if is_bare:
+            if http_method == "HTTP":
+                continue
+            after_ann = line[rm.end():]
+            if after_ann and not after_ann[0].isspace() and not after_ann.startswith(("/", "*")):
+                continue
+
+        raw_arg = (rm.group(2) or "").strip()
         path_template = ""
         m_str = re.search(r"\"([^\"]*)\"", raw_arg)
         if m_str:
@@ -423,19 +527,33 @@ def extract_retrofit_endpoints(
         elif raw_arg:
             path_template = raw_arg
 
-        # Inspect surrounding window (up to 3 lines before for @Headers, 8 lines after for method sig/params)
-        pre_block = "\n".join(lines[max(0, idx - 4) : idx])
+        # Inspect contiguous annotation lines before this annotation for @Headers
+        pre_lines: List[str] = []
+        for prev_i in range(idx - 2, max(-1, idx - 6), -1):
+            prev_s = lines[prev_i].strip()
+            if not prev_s:
+                continue
+            if prev_s.startswith("@"):
+                pre_lines.append(lines[prev_i])
+            else:
+                break
+        pre_lines.reverse()
+        pre_prefix = line[:rm.start()]
+        if pre_prefix.strip():
+            pre_lines.append(pre_prefix)
+        pre_block = "\n".join(pre_lines)
         post_block = "\n".join(lines[idx - 1 : min(len(lines), idx + 8)])
         headers: List[str] = []
         for hm in RETROFIT_HEADERS_RE.finditer(pre_block):
             headers.extend(re.findall(r"\"([^\"]+)\"", hm.group(1)))
 
         method_name = "unknown"
-        params_raw = ""
+        params_raw: Optional[str] = None
         # Find the first method signature after annotation(s) using balanced parenthesis scanning
         # so nested parameter annotations like @Header("X-Sign") / @Query("uid") do not truncate params.
+        same_line_tail = _strip_trailing_line_comment(line[rm.end():]).strip()
         sig_lines = lines[idx : min(len(lines), idx + 15)]
-        sig_text = "\n".join(sig_lines)
+        sig_text = (f"{same_line_tail}\n" if same_line_tail else "") + "\n".join(sig_lines)
         # Skip any intervening method-level annotations like @FormUrlEncoded / @Multipart / @Headers(...)
         scan_pos = 0
         while scan_pos < len(sig_text):
@@ -475,8 +593,17 @@ def extract_retrofit_endpoints(
                 continue
             break
 
+        between_block = sig_text[:scan_pos]
+        for hm in RETROFIT_HEADERS_RE.finditer(between_block):
+            headers.extend(re.findall(r"\"([^\"]+)\"", hm.group(1)))
+
         rest_sig = sig_text[scan_pos:]
         mm = re.search(r"\b([A-Za-z_$][A-Za-z0-9_$]*)\s*\(", rest_sig)
+        if mm:
+            # Ensure no statement/block terminator appears before the method signature
+            terminator = re.search(r"[;{}]", rest_sig[:mm.start()])
+            if terminator:
+                mm = None
         if mm:
             method_name = mm.group(1)
             open_idx = mm.end() - 1
@@ -506,12 +633,16 @@ def extract_retrofit_endpoints(
                             break
             params_raw = rest_sig[p_start:p_end]
 
+        if is_bare and method_name == "unknown":
+            continue
+
         query_params: List[str] = []
         path_params: List[str] = []
         header_params: List[str] = []
         body_or_field_params: List[str] = []
 
-        for pm in RETROFIT_PARAM_RE.finditer(params_raw or post_block):
+        param_source = params_raw if params_raw is not None else post_block
+        for pm in RETROFIT_PARAM_RE.finditer(param_source):
             ann = pm.group(1)
             val = pm.group(2) or ann
             if ann in ("Query", "QueryMap"):
@@ -522,6 +653,9 @@ def extract_retrofit_endpoints(
                 header_params.append(val)
             elif ann in ("Body", "Field", "FieldMap", "Part", "Url"):
                 body_or_field_params.append(f"{ann}:{val}" if val != ann else ann)
+
+        if not path_template and "Url" in body_or_field_params:
+            path_template = "@Url"
 
         ep = {
             "http_method": http_method,
@@ -537,14 +671,19 @@ def extract_retrofit_endpoints(
             "body_or_field_params": sorted(set(body_or_field_params)),
         }
         endpoints.append(ep)
+        if path_template == "@Url":
+            sym = f"{http_method} {method_name} (@Url)"
+        else:
+            sym = f"{http_method} {path_template or method_name}"
+        detail_target = f"{http_method} {path_template}".strip()
         anchors.append(
             {
                 "file_id": file_id,
                 "rel_path": rel_path,
                 "kind": "retrofit_endpoint",
                 "domain": "D3",
-                "symbol": f"{http_method} {path_template or method_name}",
-                "detail": f"{current_class}.{method_name} -> {http_method} {path_template}",
+                "symbol": sym,
+                "detail": f"{current_class}.{method_name} -> {detail_target}",
                 "line_no": idx,
             }
         )
@@ -1015,8 +1154,9 @@ def build_index(
         dex_strings = (triage["android"].get("dex") or {}).get("interesting_strings") or []
         for s in dex_strings:
             for um in URL_LITERAL_RE.findall(s):
-                if not _is_noisy_url(um):
-                    url_candidates.add(um)
+                cleaned_u = _clean_extracted_url(um)
+                if cleaned_u and not _is_noisy_url(cleaned_u):
+                    url_candidates.add(cleaned_u)
 
     anchor_seq = 1
     indexed_files_count = 0
@@ -1066,13 +1206,14 @@ def build_index(
 
         # Extract base URLs & general URLs
         for bm in BASE_URL_RE.finditer(text):
-            u = bm.group(1) or bm.group(2)
+            u = _clean_extracted_url(bm.group(1) or bm.group(2) or "")
             if u and not _is_noisy_url(u):
                 base_url_candidates.add(u)
                 url_candidates.add(u)
         for um in URL_LITERAL_RE.findall(text):
-            if not _is_noisy_url(um) and len(url_candidates) < 2000:
-                url_candidates.add(um)
+            cleaned_u = _clean_extracted_url(um)
+            if cleaned_u and not _is_noisy_url(cleaned_u) and len(url_candidates) < 2000:
+                url_candidates.add(cleaned_u)
 
         # Extract anchors line-by-line
         if ext in CODE_EXTENSIONS:
@@ -1134,12 +1275,12 @@ def build_index(
                         (aid, fid, rel_p, ea["kind"], ea["domain"], ea["symbol"], ea["detail"], ea["line_no"]),
                     )
 
-            # Hybrid JS/TS endpoint candidates
-            if ext in (".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx"):
+            # Hybrid JS/TS/Bundle endpoint candidates
+            if ext in HYBRID_JS_EXTENSIONS:
                 for line_no, line in enumerate(lines, start=1):
                     for hm in HYBRID_REQ_URL_RE.finditer(line):
-                        ep_u = hm.group(1)
-                        if not _is_noisy_url(ep_u):
+                        ep_u = _clean_extracted_url(hm.group(1))
+                        if ep_u and not _is_noisy_url(ep_u):
                             hybrid_endpoints.append(
                                 {
                                     "url_or_path": ep_u,

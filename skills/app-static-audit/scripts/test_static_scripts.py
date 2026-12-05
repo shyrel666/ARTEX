@@ -1329,6 +1329,332 @@ class TestIndexScannerAndVerifier(unittest.TestCase):
         self.assertIn("file_outside_analysis_root", fmap["FND-OUTSIDE"])
         self.assertTrue(any(p["finding_id"] == "FND-PEM-OK" for p in rep["passed_items"]))
 
+    def test_rn_bundle_indexing_and_scanning_skips_hermes_binary(self) -> None:
+        self.assertIn(".bundle", bi.SOURCE_EXTENSIONS)
+        self.assertIn(".bundle", bi.CODE_EXTENSIONS)
+        self.assertIn(".bundle", bi.HYBRID_JS_EXTENSIONS)
+        self.assertIn(".bundle", sp.SCANNABLE_EXTENSIONS)
+
+        rn_apk = self.root / "rn_hybrid.apk"
+        rn_out = self.root / "rn_out"
+        rn_dec = self.root / "rn_dec"
+        hermes_blob = tp.HERMES_MAGIC + struct.pack("<I", 96) + b"\x00" * 64
+        bundle_src = (
+            "__d(function(g,r,i,a,m,e,d){\n"
+            "  const AK = 'LTAI5t8xN2pQ9kR4mW6vY3zA';\n"
+            "  fetch('https://rn.demo.test/api/profile');\n"
+            "  axios.post(\"https://rn.demo.test/api/order\", {id: 1});\n"
+            "  fetch('http://10.20.30.40:8080/internal/debug');\n"
+            "},0,[]);\n"
+        )
+        with zipfile.ZipFile(rn_apk, "w") as zf:
+            zf.writestr("AndroidManifest.xml", build_synthetic_axml())
+            zf.writestr("assets/index.android.bundle", bundle_src.encode("utf-8"))
+            zf.writestr("assets/hermes.android.bundle", hermes_blob)
+
+        # Also place a binary Hermes bundle under decompiled/ to verify both scripts skip it
+        dec_hermes = rn_dec / "resources" / "assets" / "hermes.android.bundle"
+        dec_hermes.parent.mkdir(parents=True, exist_ok=True)
+        dec_hermes.write_bytes(hermes_blob + b"fetch('https://hermes.should.skip/api');")
+
+        t, code = tp.triage_package(rn_apk, rn_out)
+        self.assertEqual(code, 0)
+        self.assertIn("react_native", t["hybrid_and_plugins"]["frameworks"])
+
+        summary = bi.build_index(rn_out / "triage.json", rn_out, rn_dec)
+        self.assertEqual(summary["status"], "ok")
+        self.assertGreaterEqual(summary["hybrid_endpoints_count"], 3)
+
+        # Plaintext index.android.bundle must be searchable in FTS5 & produce hybrid_api anchors
+        fts_rn = sp.search_fts(rn_out, "rn.demo.test")
+        self.assertEqual(fts_rn["returned"], 1)
+        self.assertTrue(fts_rn["results"][0]["rel_path"].endswith("index.android.bundle"))
+
+        fts_hermes = sp.search_fts(rn_out, "hermes.should.skip")
+        self.assertEqual(fts_hermes["returned"], 0)
+
+        hyb_anc = sp.query_anchors(rn_out, "hybrid_api")
+        self.assertGreaterEqual(hyb_anc["returned"], 2)
+        self.assertTrue(any(a["rel_path"].endswith("index.android.bundle") for a in hyb_anc["anchors"]))
+
+        inv = json.loads((rn_out / "api_inventory.json").read_text(encoding="utf-8"))
+        self.assertIn("https://rn.demo.test/api/profile", inv["url_candidates"])
+        self.assertIn("https://rn.demo.test/api/order", inv["url_candidates"])
+        self.assertIn("http://10.20.30.40:8080/internal/debug", inv["url_candidates"])
+        self.assertNotIn("https://hermes.should.skip/api", inv["url_candidates"])
+        hyb_urls = {e["url_or_path"] for e in inv["hybrid_endpoints"]}
+        self.assertIn("https://rn.demo.test/api/profile", hyb_urls)
+        self.assertIn("https://rn.demo.test/api/order", hyb_urls)
+
+        # scan_patterns must automatically scan .bundle and skip Hermes bytecode
+        scan_res = sp.run_scan([rn_dec, rn_out / "extracted" / "hybrid"], rn_out, "secrets,endpoints")
+        self.assertGreaterEqual(scan_res["total_hits"], 3)
+        hits_doc = json.loads((rn_out / "scan_hits.json").read_text(encoding="utf-8"))
+        bundle_hits = [h for h in hits_doc["hits"] if h["rel_path"].endswith("index.android.bundle")]
+        self.assertGreaterEqual(len(bundle_hits), 3)
+        self.assertFalse(any(h["rel_path"].endswith("hermes.android.bundle") for h in hits_doc["hits"]))
+        ak_hit = next(h for h in bundle_hits if h["rule_id"] == "SEC-ALIYUN-AK")
+        sl = sp.show_hit(rn_out, ak_hit["hit_id"], context=1)
+        self.assertTrue(any("LTAI5t8xN2pQ9kR4mW6vY3zA" in ln for ln in sl["lines"]))
+
+    def test_bare_retrofit_annotations_and_url_trailing_trimming(self) -> None:
+        # 1. Direct URL trimming helper cases
+        trim_cases = {
+            "https://rn.demo.test/api/profile')": "https://rn.demo.test/api/profile",
+            'https://rn.demo.test/api/profile")': "https://rn.demo.test/api/profile",
+            "https://rn.demo.test/api/profile');": "https://rn.demo.test/api/profile",
+            'https://rn.demo.test/api/profile");': "https://rn.demo.test/api/profile",
+            "https://rn.demo.test/api/profile)": "https://rn.demo.test/api/profile",
+            "https://rn.demo.test/api/foo(bar))": "https://rn.demo.test/api/foo(bar)",
+            "https://rn.demo.test/api/foo(bar)')": "https://rn.demo.test/api/foo(bar)",
+            "https://rn.demo.test/api/foo(bar)": "https://rn.demo.test/api/foo(bar)",
+        }
+        for raw_u, expected_u in trim_cases.items():
+            self.assertEqual(bi._clean_extracted_url(raw_u), expected_u)
+
+        # 2. Bare Retrofit Java & Kotlin annotations + false-positive guards + JS URL edge cases
+        dec = self.root / "dec_retrofit"
+        out = self.root / "out_retrofit"
+        t, code = tp.triage_package(self.apk_path, out)
+        self.assertEqual(code, 0)
+
+        java_api = dec / "sources" / "com" / "demo" / "shop" / "LoginService.java"
+        java_api.parent.mkdir(parents=True, exist_ok=True)
+        java_api.write_text(
+            "package com.demo.shop;\n"
+            "import retrofit2.Call;\n"
+            "import retrofit2.http.*;\n"
+            "// @POST comment must be ignored\n"
+            "/* @GET block comment must be ignored */\n"
+            "public interface LoginService {\n"
+            "    @Headers({\"X-Static: first\"})\n"
+            "    @GET(\"/v1/ping\")\n"
+            "    Call<String> ping();\n"
+            "\n"
+            "    @POST\n"
+            "    Call<Void> login(@Url String url, @Body Object loginData);\n"
+            "\n"
+            "    @GET\n"
+            "    Call<String> fetch(@Url String url, @Query(\"lang\") String lang);\n"
+            "\n"
+            "    @PUT Call<Void> replace(@Url String url, @Header(\"Authorization\") String auth);\n"
+            "\n"
+            "    @DELETE\n"
+            "    Call<Void> remove(@Url String url, @HeaderMap Object hdrs);\n"
+            "\n"
+            "    @PATCH\n"
+            "    @FormUrlEncoded\n"
+            "    @Headers({\"X-Patch: yes\"})\n"
+            "    Call<Void> patchItem(@Url String url, @Field(\"name\") String name);\n"
+            "\n"
+            "    @POST()\n"
+            "    Call<Void> emptyParens(@Url String url);\n"
+            "}\n"
+            "class NonRetrofit {\n"
+            "    String doc = \"use @POST or @DELETE in prose\";\n"
+            "    @POST_CUSTOM\n"
+            "    public void notEndpoint() {}\n"
+            "}\n",
+            encoding="utf-8",
+        )
+
+        kt_api = dec / "sources" / "com" / "demo" / "shop" / "KtDynamicApi.kt"
+        kt_api.write_text(
+            "package com.demo.shop\n"
+            "import retrofit2.http.*\n"
+            "interface KtDynamicApi {\n"
+            "    @POST\n"
+            "    suspend fun upload(\n"
+            "        @Url target: String,\n"
+            "        @Header(\"X-Token\") token: String,\n"
+            "        @Body payload: String\n"
+            "    ): Any\n"
+            "}\n",
+            encoding="utf-8",
+        )
+
+        js_file = dec / "assets" / "app.bundle"
+        js_file.parent.mkdir(parents=True, exist_ok=True)
+        js_file.write_text(
+            "fetch('https://js.demo.test/api/v1/user');\n"
+            "fetch('https://js.demo.test/api/v1/login',opts);\n"
+            "axios.get(\"https://js.demo.test/api/v1/items\");\n"
+            "// see (https://js.demo.test/docs/v2) and https://js.demo.test/api/fn(1))\n",
+            encoding="utf-8",
+        )
+
+        bi.build_index(out / "triage.json", out, dec)
+        inv = json.loads((out / "api_inventory.json").read_text(encoding="utf-8"))
+        eps_by_name = {ep["method_name"]: ep for ep in inv["retrofit_endpoints"]}
+
+        self.assertEqual(
+            set(eps_by_name.keys()),
+            {"ping", "login", "fetch", "replace", "remove", "patchItem", "emptyParens", "upload"},
+        )
+        self.assertEqual(eps_by_name["login"]["http_method"], "POST")
+        self.assertEqual(eps_by_name["login"]["path_template"], "@Url")
+        self.assertIn("Url", eps_by_name["login"]["body_or_field_params"])
+        self.assertIn("Body", eps_by_name["login"]["body_or_field_params"])
+        # Ensure @Headers from ping() did NOT leak into login()
+        self.assertEqual(eps_by_name["login"]["headers"], [])
+        self.assertEqual(eps_by_name["ping"]["headers"], ["X-Static: first"])
+        # Ensure ping() did NOT steal login()'s @Url/@Body
+        self.assertEqual(eps_by_name["ping"]["body_or_field_params"], [])
+
+        self.assertEqual(eps_by_name["fetch"]["http_method"], "GET")
+        self.assertEqual(eps_by_name["fetch"]["query_params"], ["lang"])
+        self.assertEqual(eps_by_name["replace"]["http_method"], "PUT")
+        self.assertIn("Authorization", eps_by_name["replace"]["headers"])
+        self.assertEqual(eps_by_name["remove"]["http_method"], "DELETE")
+        self.assertIn("HeaderMap", eps_by_name["remove"]["headers"])
+        self.assertEqual(eps_by_name["patchItem"]["http_method"], "PATCH")
+        self.assertIn("X-Patch: yes", eps_by_name["patchItem"]["headers"])
+        self.assertIn("Field:name", eps_by_name["patchItem"]["body_or_field_params"])
+        self.assertEqual(eps_by_name["emptyParens"]["path_template"], "@Url")
+        self.assertEqual(eps_by_name["upload"]["http_method"], "POST")
+        self.assertEqual(eps_by_name["upload"]["path_template"], "@Url")
+        self.assertIn("X-Token", eps_by_name["upload"]["headers"])
+
+        # URL candidates must have zero trailing quote/paren artifacts
+        urls = set(inv["url_candidates"])
+        for expected in (
+            "https://js.demo.test/api/v1/user",
+            "https://js.demo.test/api/v1/login",
+            "https://js.demo.test/api/v1/items",
+            "https://js.demo.test/docs/v2",
+            "https://js.demo.test/api/fn(1)",
+        ):
+            self.assertIn(expected, urls)
+        for u in urls:
+            self.assertFalse(u.endswith(("'", '"', ";", ",")), f"Untrimmed URL artifact: {u}")
+            self.assertFalse(u.endswith(")") and u.count(")") > u.count("("), f"Unbalanced trailing ')': {u}")
+
+    def test_scan_patterns_multi_root_and_append_merge_continuous_ids(self) -> None:
+        hybrid_dir = self.root / "extracted_hybrid"
+        rn_bundle = hybrid_dir / "rn" / "assets" / "index.android.bundle"
+        rn_bundle.parent.mkdir(parents=True, exist_ok=True)
+        rn_bundle.write_text(
+            "const API_SECRET = 'sk_live_RnSecret9876543210';\n"
+            "fetch('http://10.10.10.8:9000/api/admin/panel');\n",
+            encoding="utf-8",
+        )
+
+        # Case 1: Single CLI call with repeated --root <dir1> --root <dir2>
+        out_multi = self.root / "out_multi"
+        out_multi.mkdir(parents=True, exist_ok=True)
+        r_multi = subprocess.run(
+            [
+                sys.executable, str(SCRIPT_DIR / "scan_patterns.py"),
+                "--root", str(self.dec_dir),
+                "--root", str(hybrid_dir),
+                "--out", str(out_multi),
+                "--rules", "all",
+            ],
+            capture_output=True, text=True, encoding="utf-8", check=False,
+        )
+        self.assertEqual(r_multi.returncode, 0, r_multi.stderr)
+        multi_doc = json.loads((out_multi / "scan_hits.json").read_text(encoding="utf-8"))
+        self.assertEqual(len(multi_doc["scan_roots"]), 2)
+        multi_ids = [h["hit_id"] for h in multi_doc["hits"]]
+        self.assertEqual(multi_ids, [f"H{i:04d}" for i in range(1, len(multi_ids) + 1)])
+        self.assertTrue(any(h["rel_path"].endswith("ClearController.java") for h in multi_doc["hits"]))
+        self.assertTrue(any(h["rel_path"].endswith("index.android.bundle") for h in multi_doc["hits"]))
+
+        # Case 2: Space-separated --root <dir1> <dir2>
+        out_space = self.root / "out_space"
+        out_space.mkdir(parents=True, exist_ok=True)
+        r_space = subprocess.run(
+            [
+                sys.executable, str(SCRIPT_DIR / "scan_patterns.py"),
+                "--root", str(self.dec_dir), str(hybrid_dir),
+                "--out", str(out_space),
+                "--rules", "secrets,endpoints",
+            ],
+            capture_output=True, text=True, encoding="utf-8", check=False,
+        )
+        self.assertEqual(r_space.returncode, 0, r_space.stderr)
+        space_doc = json.loads((out_space / "scan_hits.json").read_text(encoding="utf-8"))
+        self.assertEqual(len(space_doc["scan_roots"]), 2)
+        self.assertTrue(any(h["rel_path"].endswith("ClearController.java") for h in space_doc["hits"]))
+        self.assertTrue(any(h["rel_path"].endswith("index.android.bundle") for h in space_doc["hits"]))
+
+        # Case 3: Sequential scan with --append preserves earlier hits & keeps Hxxxx continuous/unique
+        out_app = self.root / "out_append"
+        out_app.mkdir(parents=True, exist_ok=True)
+        r_step1 = subprocess.run(
+            [
+                sys.executable, str(SCRIPT_DIR / "scan_patterns.py"),
+                "--root", str(self.dec_dir),
+                "--out", str(out_app),
+                "--rules", "all",
+            ],
+            capture_output=True, text=True, encoding="utf-8", check=False,
+        )
+        self.assertEqual(r_step1.returncode, 0, r_step1.stderr)
+        doc1 = json.loads((out_app / "scan_hits.json").read_text(encoding="utf-8"))
+        count1 = doc1["total_hits"]
+        self.assertGreater(count1, 0)
+
+        r_step2 = subprocess.run(
+            [
+                sys.executable, str(SCRIPT_DIR / "scan_patterns.py"),
+                "--root", str(hybrid_dir),
+                "--out", str(out_app),
+                "--rules", "secrets,endpoints",
+                "--append",
+            ],
+            capture_output=True, text=True, encoding="utf-8", check=False,
+        )
+        self.assertEqual(r_step2.returncode, 0, r_step2.stderr)
+        res2 = json.loads(r_step2.stdout)
+        self.assertTrue(res2["appended"])
+        self.assertGreaterEqual(res2["new_hits"], 3)
+
+        doc2 = json.loads((out_app / "scan_hits.json").read_text(encoding="utf-8"))
+        self.assertEqual(doc2["total_hits"], count1 + res2["new_hits"])
+        self.assertEqual(len(doc2["scan_roots"]), 2)
+        ids2 = [h["hit_id"] for h in doc2["hits"]]
+        self.assertEqual(ids2, [f"H{i:04d}" for i in range(1, len(ids2) + 1)])
+        self.assertEqual(len(set(ids2)), len(ids2))
+        # Original hits preserved verbatim at indices 0..count1-1
+        self.assertEqual(doc2["hits"][:count1], doc1["hits"])
+        # Appended hit starts right at H{count1+1:04d} and supports --show-hit readback
+        first_appended = doc2["hits"][count1]
+        self.assertEqual(first_appended["hit_id"], f"H{count1 + 1:04d}")
+        self.assertTrue(first_appended["rel_path"].endswith("index.android.bundle"))
+        sl_old = sp.show_hit(out_app, doc2["hits"][0]["hit_id"], context=1)
+        sl_new = sp.show_hit(out_app, first_appended["hit_id"], context=1)
+        self.assertEqual(sl_old["status"], "ok")
+        self.assertEqual(sl_new["status"], "ok")
+
+        # Case 4: Re-running --append on same hybrid dir deduplicates without duplicating hits
+        r_step3 = subprocess.run(
+            [
+                sys.executable, str(SCRIPT_DIR / "scan_patterns.py"),
+                "--root", str(hybrid_dir),
+                "--out", str(out_app),
+                "--rules", "secrets,endpoints",
+                "--append",
+            ],
+            capture_output=True, text=True, encoding="utf-8", check=False,
+        )
+        self.assertEqual(r_step3.returncode, 0, r_step3.stderr)
+        res3 = json.loads(r_step3.stdout)
+        self.assertEqual(res3["new_hits"], 0)
+        self.assertEqual(res3["total_hits"], doc2["total_hits"])
+
+        # Case 5: --append still adds hits even when prior scan hit --max-hits cap
+        out_cap = self.root / "out_cap"
+        out_cap.mkdir(parents=True, exist_ok=True)
+        c1 = sp.run_scan(self.dec_dir, out_cap, "all", max_hits=2)
+        self.assertEqual(c1["total_hits"], 2)
+        self.assertTrue(c1["truncated"])
+        c2 = sp.run_scan(hybrid_dir, out_cap, "secrets,endpoints", max_hits=2, append=True)
+        self.assertEqual(c2["new_hits"], 2)
+        self.assertEqual(c2["total_hits"], 4)
+        cap_doc = json.loads((out_cap / "scan_hits.json").read_text(encoding="utf-8"))
+        self.assertEqual([h["hit_id"] for h in cap_doc["hits"]], ["H0001", "H0002", "H0003", "H0004"])
+
 
 if __name__ == "__main__":
     unittest.main()
