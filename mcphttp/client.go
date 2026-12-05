@@ -66,6 +66,7 @@ type Client struct {
 	headers map[string]string
 	http    *http.Client
 	stdio   *stdioTransport
+	timeout time.Duration
 
 	mu        sync.Mutex
 	nextID    int
@@ -158,21 +159,39 @@ func httpPort(u *url.URL) string {
 	return "80"
 }
 
+func effectiveTimeout(timeout time.Duration) time.Duration {
+	if timeout <= 0 {
+		return requestTimeout
+	}
+	return timeout
+}
+
+func (c *Client) effectiveTimeout() time.Duration {
+	return effectiveTimeout(c.timeout)
+}
+
 // New connects to a remote MCP endpoint and performs the initialize handshake.
 // headers are sent on every request (Authorization, custom API keys, …).
 // When insecure is true, TLS certificate verification is skipped so servers that
 // present a self-signed certificate can still be reached (issue #108).
 func New(ctx context.Context, server, url string, headers map[string]string, insecure bool) (*Client, error) {
+	return NewWithTimeout(ctx, server, url, headers, insecure, 0)
+}
+
+// NewWithTimeout connects to a remote Streamable HTTP MCP endpoint with a
+// custom per-request timeout. When timeout <= 0, the default 120s timeout is used.
+func NewWithTimeout(ctx context.Context, server, url string, headers map[string]string, insecure bool, timeout time.Duration) (*Client, error) {
 	cleanHeaders, err := normalizeHeaders(headers)
 	if err != nil {
 		return nil, err
 	}
-	hc := newHTTPClient(requestTimeout, insecure)
+	hc := newHTTPClient(effectiveTimeout(timeout), insecure)
 	c := &Client{
 		server:   server,
 		url:      url,
 		headers:  cleanHeaders,
 		http:     hc,
+		timeout:  timeout,
 		protocol: protocolVersion,
 	}
 	if err := c.initialize(ctx); err != nil {
@@ -186,12 +205,21 @@ func New(ctx context.Context, server, url string, headers map[string]string, ins
 // announces a per-session POST /message endpoint, while JSON-RPC responses are
 // delivered asynchronously as SSE message events.
 func NewSSE(ctx context.Context, server, sseURL string, headers map[string]string, insecure bool) (*Client, error) {
+	return NewSSEWithTimeout(ctx, server, sseURL, headers, insecure, 0)
+}
+
+// NewSSEWithTimeout connects to the legacy MCP SSE transport with a custom
+// timeout for the handshake and each individual RPC call. The underlying GET
+// /sse event stream intentionally has no http.Client.Timeout so it remains
+// long-lived. When timeout <= 0, the default 120s timeout is used.
+func NewSSEWithTimeout(ctx context.Context, server, sseURL string, headers map[string]string, insecure bool, timeout time.Duration) (*Client, error) {
 	cleanHeaders, err := normalizeHeaders(headers)
 	if err != nil {
 		return nil, err
 	}
+	reqTimeout := effectiveTimeout(timeout)
 	hc := newHTTPClient(0, insecure) // the SSE stream is intentionally long-lived.
-	handshakeCtx, cancelHandshake := context.WithTimeout(ctx, requestTimeout)
+	handshakeCtx, cancelHandshake := context.WithTimeout(ctx, reqTimeout)
 	defer cancelHandshake()
 	streamCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	stopHandshake := context.AfterFunc(handshakeCtx, cancel)
@@ -237,6 +265,7 @@ func NewSSE(ctx context.Context, server, sseURL string, headers map[string]strin
 		url:          sseURL,
 		headers:      cleanHeaders,
 		http:         hc,
+		timeout:      timeout,
 		legacySSE:    true,
 		messageURL:   endpoint,
 		streamBody:   resp.Body,
@@ -594,7 +623,7 @@ func (c *Client) roundTrip(ctx context.Context, body rpcRequest, expectResp bool
 // legacyRoundTrip posts to the endpoint announced by GET /sse. The HTTP POST
 // only acknowledges receipt; the JSON-RPC response arrives on the SSE stream.
 func (c *Client) legacyRoundTrip(ctx context.Context, body rpcRequest, expectResp bool) (*rpcResponse, error) {
-	ctx, cancelTimeout := context.WithTimeout(ctx, requestTimeout)
+	ctx, cancelTimeout := context.WithTimeout(ctx, c.effectiveTimeout())
 	defer cancelTimeout()
 	select {
 	case c.legacyCall <- struct{}{}:

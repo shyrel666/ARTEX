@@ -324,27 +324,29 @@ func validateToolExec(t *db.Tool) error {
 // ---- MCP ----
 
 type mcpToolInput struct {
-	ID        int64           `json:"id"`
-	Name      string          `json:"name"`
-	Transport string          `json:"transport"`
-	Command   string          `json:"command"`
-	Args      json.RawMessage `json:"args"`
-	Env       json.RawMessage `json:"env"`
-	URL       string          `json:"url"`
-	Enabled   *bool           `json:"enabled"`
-	Insecure  *bool           `json:"insecure"`
+	ID             int64           `json:"id"`
+	Name           string          `json:"name"`
+	Transport      string          `json:"transport"`
+	Command        string          `json:"command"`
+	Args           json.RawMessage `json:"args"`
+	Env            json.RawMessage `json:"env"`
+	URL            string          `json:"url"`
+	Enabled        *bool           `json:"enabled"`
+	Insecure       *bool           `json:"insecure"`
+	TimeoutSeconds *int            `json:"timeout_seconds"`
 }
 
 func mcpSchema(withID bool) map[string]any {
 	props := map[string]any{
-		"name":      strParam("MCP 服务器名"),
-		"transport": strParam("stdio | http / sse"),
-		"command":   strParam("stdio 的启动命令(如 npx)"),
-		"args":      map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "命令参数数组"},
-		"env":       map[string]any{"type": "object", "description": "环境变量 {KEY:VALUE}"},
-		"url":       strParam("http/sse 的 URL"),
-		"enabled":   map[string]any{"type": "boolean", "description": "是否启用(默认 true)"},
-		"insecure":  map[string]any{"type": "boolean", "description": "http: 跳过 TLS 证书校验(自签证书时置 true, 默认 false)"},
+		"name":            strParam("MCP 服务器名"),
+		"transport":       strParam("stdio | http / sse"),
+		"command":         strParam("stdio 的启动命令(如 npx)"),
+		"args":            map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "命令参数数组"},
+		"env":             map[string]any{"type": "object", "description": "环境变量 {KEY:VALUE}"},
+		"url":             strParam("http/sse 的 URL"),
+		"enabled":         map[string]any{"type": "boolean", "description": "是否启用(默认 true)"},
+		"insecure":        map[string]any{"type": "boolean", "description": "http: 跳过 TLS 证书校验(自签证书时置 true, 默认 false)"},
+		"timeout_seconds": map[string]any{"type": "integer", "description": "单次请求/握手超时(秒)；0=沿用传输默认(不覆写已有自定义值)，自定义范围 10-1800"},
 	}
 	required := []string{"name", "transport"}
 	if withID {
@@ -363,9 +365,14 @@ func (a mcpToolInput) toDB() *db.MCPServer {
 	if a.Insecure != nil {
 		insecure = *a.Insecure
 	}
+	timeoutSeconds := 0
+	if a.TimeoutSeconds != nil {
+		timeoutSeconds = *a.TimeoutSeconds
+	}
 	return &db.MCPServer{
 		ID: a.ID, Name: a.Name, Transport: a.Transport, Command: a.Command,
 		Args: a.Args, Env: a.Env, URL: a.URL, Enabled: enabled, Insecure: insecure,
+		TimeoutSeconds: timeoutSeconds,
 	}
 }
 
@@ -374,7 +381,9 @@ func (s *Server) toolCreateMCP() actool.CoreTool {
 		mcpSchema(false),
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
 			var a mcpToolInput
-			_ = json.Unmarshal(in, &a)
+			if err := json.Unmarshal(in, &a); err != nil {
+				return actool.Errorf(err.Error()), nil
+			}
 			a.ID = 0
 			if strings.TrimSpace(a.Name) == "" || strings.TrimSpace(a.Transport) == "" {
 				return actool.Errorf("name / transport 必填"), nil
@@ -426,6 +435,14 @@ func applyMCPPatch(existing *db.MCPServer, in json.RawMessage, fields map[string
 	}
 	if err := json.Unmarshal(in, existing); err != nil {
 		return err
+	}
+	if fields["timeout_seconds"] != nil {
+		if existing.TimeoutSeconds != 0 && (existing.TimeoutSeconds < db.MinMCPTimeoutSeconds || existing.TimeoutSeconds > db.MaxMCPTimeoutSeconds) {
+			return fmt.Errorf("timeout_seconds 必须为 0 或在 %d-%d 秒之间", db.MinMCPTimeoutSeconds, db.MaxMCPTimeoutSeconds)
+		}
+		if existing.TimeoutSeconds == 0 {
+			existing.TimeoutSeconds = before.TimeoutSeconds
+		}
 	}
 	if fields["env"] != nil {
 		var env map[string]any

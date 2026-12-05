@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"sync"
+	"time"
 )
 
 const maxStdioFrame = 8 << 20
@@ -16,11 +17,12 @@ const maxStdioFrame = 8 << 20
 var errStdioClosed = errors.New("mcp stdio: connection closed")
 
 type stdioTransport struct {
-	ctx    context.Context
-	cancel context.CancelFunc
-	stdin  *os.File
-	stdout *os.File
-	closed chan struct{}
+	ctx     context.Context
+	cancel  context.CancelFunc
+	stdin   *os.File
+	stdout  *os.File
+	closed  chan struct{}
+	timeout time.Duration
 
 	writeSlot chan struct{}
 	mu        sync.Mutex
@@ -30,7 +32,22 @@ type stdioTransport struct {
 // NewStdio starts an MCP subprocess and initializes a session owned by ctx.
 // Environment entries override those inherited from the application.
 func NewStdio(ctx context.Context, server, command string, env map[string]string, args ...string) (*Client, error) {
-	handshakeCtx, cancel := context.WithTimeout(ctx, requestTimeout)
+	return NewStdioWithTimeout(ctx, server, command, env, 0, args...)
+}
+
+// NewStdioWithTimeout starts an MCP subprocess and initializes a session owned
+// by ctx. When timeout <= 0, the handshake uses the default 120s timeout and
+// subsequent roundTrip calls pass the caller's ctx through unchanged. When
+// timeout > 0, timeout applies uniformly to the handshake and each roundTrip.
+func NewStdioWithTimeout(ctx context.Context, server, command string, env map[string]string, timeout time.Duration, args ...string) (*Client, error) {
+	if timeout < 0 {
+		timeout = 0
+	}
+	handshakeTimeout := requestTimeout
+	if timeout > 0 {
+		handshakeTimeout = timeout
+	}
+	handshakeCtx, cancel := context.WithTimeout(ctx, handshakeTimeout)
 	defer cancel()
 	if err := handshakeCtx.Err(); err != nil {
 		return nil, err
@@ -42,11 +59,11 @@ func NewStdio(ctx context.Context, server, command string, env map[string]string
 			cmd.Env = append(cmd.Env, key+"="+value)
 		}
 	}
-	transport, err := startStdio(ctx, cmd)
+	transport, err := startStdio(ctx, cmd, timeout)
 	if err != nil {
 		return nil, err
 	}
-	c := &Client{server: server, protocol: legacyProtocolVersion, stdio: transport}
+	c := &Client{server: server, protocol: legacyProtocolVersion, stdio: transport, timeout: timeout}
 	if err := c.initialize(handshakeCtx); err != nil {
 		transport.close()
 		return nil, err
@@ -54,7 +71,7 @@ func NewStdio(ctx context.Context, server, command string, env map[string]string
 	return c, nil
 }
 
-func startStdio(ctx context.Context, cmd *exec.Cmd) (*stdioTransport, error) {
+func startStdio(ctx context.Context, cmd *exec.Cmd, timeout time.Duration) (*stdioTransport, error) {
 	childIn, stdin, err := stdioPipe(false)
 	if err != nil {
 		return nil, err
@@ -76,7 +93,7 @@ func startStdio(ctx context.Context, cmd *exec.Cmd) (*stdioTransport, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	s := &stdioTransport{
 		ctx: ctx, cancel: cancel, stdin: stdin, stdout: stdout,
-		closed: make(chan struct{}), writeSlot: make(chan struct{}, 1),
+		closed: make(chan struct{}), timeout: timeout, writeSlot: make(chan struct{}, 1),
 		pending: make(map[int]chan *rpcResponse),
 	}
 	readerDone := make(chan struct{})
@@ -122,6 +139,11 @@ func (s *stdioTransport) readResponses() {
 }
 
 func (s *stdioTransport) roundTrip(ctx context.Context, body rpcRequest, expectResp bool) (*rpcResponse, error) {
+	if s.timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, s.timeout)
+		defer cancel()
+	}
 	data, err := json.Marshal(body)
 	if err != nil {
 		return nil, err

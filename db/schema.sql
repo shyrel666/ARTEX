@@ -838,17 +838,18 @@ CREATE TABLE IF NOT EXISTS agent_prompt_vars (
 -- F. MCP 服务
 -- =====================================================================
 CREATE TABLE IF NOT EXISTS mcp_servers (
-    id          BIGSERIAL PRIMARY KEY,
-    name        TEXT NOT NULL UNIQUE,
-    transport   TEXT NOT NULL CHECK (transport IN ('stdio','http','sse')),
-    command     TEXT,
-    args        JSONB NOT NULL DEFAULT '[]',
-    env         JSONB NOT NULL DEFAULT '{}',
-    url         TEXT,
-    enabled     BOOLEAN NOT NULL DEFAULT true,
-    insecure    BOOLEAN NOT NULL DEFAULT false,  -- http: 跳过 TLS 证书校验(自签证书场景, issue #108)
-    created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
-    updated_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+    id              BIGSERIAL PRIMARY KEY,
+    name            TEXT NOT NULL UNIQUE,
+    transport       TEXT NOT NULL CHECK (transport IN ('stdio','http','sse')),
+    command         TEXT,
+    args            JSONB NOT NULL DEFAULT '[]',
+    env             JSONB NOT NULL DEFAULT '{}',
+    url             TEXT,
+    enabled         BOOLEAN NOT NULL DEFAULT true,
+    insecure        BOOLEAN NOT NULL DEFAULT false,  -- http: 跳过 TLS 证书校验(自签证书场景, issue #108)
+    timeout_seconds INTEGER NOT NULL DEFAULT 0,      -- 0=沿用传输默认(零漂移); 显式配置范围 [10, 1800]
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at      TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
 -- Allow legacy MCP SSE servers on databases created before SSE support.
@@ -857,6 +858,10 @@ ALTER TABLE mcp_servers ADD CONSTRAINT mcp_servers_transport_check
     CHECK (transport IN ('stdio','http','sse'));
 -- 旧库补列(schema.sql 每次启动都会 Exec)。
 ALTER TABLE mcp_servers ADD COLUMN IF NOT EXISTS insecure BOOLEAN NOT NULL DEFAULT false;
+ALTER TABLE mcp_servers ADD COLUMN IF NOT EXISTS timeout_seconds INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE mcp_servers DROP CONSTRAINT IF EXISTS mcp_servers_timeout_seconds_check;
+ALTER TABLE mcp_servers ADD CONSTRAINT mcp_servers_timeout_seconds_check
+    CHECK (timeout_seconds = 0 OR timeout_seconds BETWEEN 10 AND 1800);
 DROP TRIGGER IF EXISTS trg_mcp_upd ON mcp_servers;
 CREATE TRIGGER trg_mcp_upd BEFORE UPDATE ON mcp_servers
     FOR EACH ROW EXECUTE FUNCTION set_updated_at();
@@ -956,6 +961,16 @@ UPDATE tools SET schema=jsonb_set(schema, '{required}', '["key"]'::jsonb)
     WHERE system AND key='update_custom_tool' AND schema->'required'='["key","kind"]'::jsonb;
 UPDATE tools SET schema=jsonb_set(schema, '{required}', '["id"]'::jsonb)
     WHERE system AND key='update_mcp' AND schema->'required'='["id","name","transport"]'::jsonb;
+UPDATE tools
+SET schema = jsonb_set(
+    schema,
+    '{properties,timeout_seconds}',
+    '{"type":"integer","description":"单次请求/握手超时(秒)；0=沿用传输默认(不覆写已有自定义值)，自定义范围 10-1800"}'::jsonb,
+    true
+)
+WHERE system AND key IN ('create_mcp','update_mcp')
+  AND jsonb_typeof(schema->'properties') = 'object'
+  AND NOT (schema->'properties' ? 'timeout_seconds');
 DROP TRIGGER IF EXISTS trg_tools_upd ON tools;
 CREATE TRIGGER trg_tools_upd BEFORE UPDATE ON tools
     FOR EACH ROW EXECUTE FUNCTION set_updated_at();
