@@ -7,7 +7,7 @@ rem 用法：
 rem   start.bat                  前台运行（Ctrl-C 停止）
 rem   start.bat -addr :9000      额外参数原样透传给 artex
 rem
-rem 它只做一件事：把 artex.exe 跑起来，进程退出后按退出码决定要不要再拉起。
+rem 它只做一件事：把 artex-bash.exe（或回退 artex.exe）跑起来，进程退出后按退出码决定要不要再拉起。
 rem
 rem   0      用户正常停止     -> 退出循环
 rem   75     程序请求重启     -> 立刻重跑（页面点了"一键更新"或"回滚"）
@@ -19,9 +19,15 @@ rem （selfupdate 包）。脚本保持傻瓜化，详见 start.sh 顶部的说�
 setlocal enabledelayedexpansion
 cd /d "%~dp0"
 
-set "BIN=artex.exe"
+if defined ARTEX_BIN (
+	set "BIN=%ARTEX_BIN%"
+) else if exist "artex-bash.exe" (
+	set "BIN=artex-bash.exe"
+) else (
+	set "BIN=artex.exe"
+)
 if not exist "%BIN%" (
-	echo [artex] 找不到可执行文件 %BIN% 1>&2
+	echo [artex] 找不到可执行文件 %BIN%（请先构建 artex-bash.exe 或放置 artex.exe） 1>&2
 	exit /b 1
 )
 
