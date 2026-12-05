@@ -224,6 +224,7 @@ func newServer(ctx context.Context, m *Manager, skillDir, dataDir, keyDir string
 			// seeded browser MCP on first run). Async so it never blocks startup.
 			s.startBackground(s.discoverEmptyMCPsOnStartup)
 			s.detachLog = logSink.SetDB(s.ctx, m.pg)
+			s.startManagedJadx(dataDir)
 		}
 	}
 	// precedence: persisted DB config > env.

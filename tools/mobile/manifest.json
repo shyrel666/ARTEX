@@ -1,0 +1,48 @@
+{
+  "schema_version": 1,
+  "min_java_major": 17,
+  "default_mcp_port": 18650,
+  "tools": {
+    "jadx": {
+      "name": "jadx",
+      "version": "1.5.7",
+      "filename": "jadx-1.5.7.zip",
+      "url": "https://github.com/skylot/jadx/releases/download/v1.5.7/jadx-1.5.7.zip",
+      "sha256": "1755e4242ade71a077438723689f404079592ec7764a3a0572f98fef94ebcbf3",
+      "size": 74766896,
+      "format": "zip",
+      "strip_top_dir": false,
+      "install_subdir": "jadx",
+      "verify_relpath": "bin/jadx.bat",
+      "required": true
+    },
+    "jadx_headless_mcp": {
+      "name": "jadx-headless-mcp",
+      "version": "0.8.0",
+      "filename": "jadx-headless-mcp-0.8.0-all.jar",
+      "url": "https://github.com/1013503897/jadx-headless-mcp/releases/download/v0.8.0/jadx-headless-mcp-0.8.0-all.jar",
+      "sha256": "4b9a01c23845c123c217840182d2b5f2c26a7ca20dec3d08810b310fc80a2372",
+      "size": 42644877,
+      "format": "jar",
+      "strip_top_dir": false,
+      "install_subdir": "jadx-headless-mcp",
+      "verify_relpath": "jadx-headless-mcp-0.8.0-all.jar",
+      "required": true
+    },
+    "jre_windows_x64": {
+      "name": "Eclipse Temurin JRE 21 (Windows x64)",
+      "version": "21.0.13.1+2",
+      "filename": "OpenJDK21U-jre_x64_windows_hotspot_21.0.13.1_2.zip",
+      "url": "https://github.com/adoptium/temurin21-binaries/releases/download/jdk-21.0.13.1%2B2/OpenJDK21U-jre_x64_windows_hotspot_21.0.13.1_2.zip",
+      "sha256": "e15ee1e54a5a3b38027a09cedfa87bc3348d7dd3ce50866dd3d9671d7fffc6c1",
+      "size": 49108427,
+      "format": "zip",
+      "strip_top_dir": true,
+      "install_subdir": "jre",
+      "verify_relpath": "bin/java.exe",
+      "required": false,
+      "os": "windows",
+      "arch": "amd64"
+    }
+  }
+}
