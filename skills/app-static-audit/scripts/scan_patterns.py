@@ -32,6 +32,7 @@ import os
 import re
 import sqlite3
 import sys
+import tempfile
 from collections import Counter
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
@@ -42,6 +43,10 @@ from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
 # ---------------------------------------------------------------------------
 
 MAX_SLICE_LINES = 200
+MAX_SHOW_LINE_LEN = 1000
+HIT_SLICE_CHAR_CONTEXT = 200
+LINE_PREVIEW_MAX_LEN = 200
+SECRET_MASK_CONTEXT_PAD = 1024
 VALID_DOMAINS = frozenset({"D1", "D2", "D3", "D4", "D5", "D6", "D7", "D8"})
 VALID_STATUSES = frozenset({"pending", "in_progress", "done", "limited"})
 
@@ -72,6 +77,11 @@ def _parse_hit_seq(hit_id: Any) -> int:
     return int(m.group(1)) if m else 0
 
 
+def _path_key(path: Union[Path, str]) -> str:
+    """Return a platform-appropriate canonical key (case-sensitive on POSIX, folded on Windows)."""
+    return os.path.normcase(str(Path(path).resolve()))
+
+
 def _normalize_root_dirs(root_dir: Union[Path, str, Sequence[Union[Path, str]]]) -> List[Path]:
     raw_items: List[Union[Path, str]]
     if isinstance(root_dir, (Path, str)):
@@ -86,7 +96,7 @@ def _normalize_root_dirs(root_dir: Union[Path, str, Sequence[Union[Path, str]]])
         resolved = Path(item).resolve()
         if not resolved.is_dir():
             raise FileNotFoundError(f"Scan root not found: {resolved}")
-        key = os.path.normcase(str(resolved))
+        key = _path_key(resolved)
         if key not in seen_keys:
             seen_keys.add(key)
             roots.append(resolved)
@@ -149,9 +159,119 @@ def configure_utf8_io() -> None:
 
 def atomic_write_json(path: Path, data: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f"{path.name}.tmp.{os.getpid()}")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(tmp, path)
+    payload = json.dumps(data, ensure_ascii=False, indent=2)
+    tmp_path: Optional[Path] = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=str(path.parent),
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_path = Path(fh.name)
+            fh.write(payload)
+            fh.flush()
+        os.replace(tmp_path, path)
+    except Exception:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        raise
+
+
+def _mask_secrets_in_span(line: str, span_start: int, span_end: int) -> str:
+    """Return line[span_start:span_end] with all maskable secret/credential rules redacted."""
+    if span_start >= span_end:
+        return ""
+    line_len = len(line)
+    scan_start = max(0, span_start - SECRET_MASK_CONTEXT_PAD)
+    scan_end = min(line_len, span_end + SECRET_MASK_CONTEXT_PAD)
+    scan_text = line[scan_start:scan_end]
+
+    replacements: List[Tuple[int, int, str]] = []
+    for rule in _SECRET_MASK_RULES:
+        sec_grp = rule.get("secret_group", 1)
+        for sm in rule["regex"].finditer(scan_text):
+            grp = sec_grp if (sm.lastindex and sec_grp <= sm.lastindex) else 0
+            s_abs = scan_start + sm.start(grp)
+            e_abs = scan_start + sm.end(grp)
+            if e_abs <= span_start or s_abs >= span_end:
+                continue
+            val = sm.group(grp)
+            if s_abs >= span_start and e_abs <= span_end:
+                rep = mask_secret_value(val)
+            else:
+                rep = "***"
+            replacements.append((max(s_abs, span_start), min(e_abs, span_end), rep))
+
+    if not replacements:
+        return line[span_start:span_end]
+
+    replacements.sort(key=lambda item: (item[0], -(item[1] - item[0])))
+    out: List[str] = []
+    cursor = span_start
+    for s_pos, e_pos, rep in replacements:
+        if s_pos < cursor:
+            if e_pos <= cursor:
+                continue
+            out.append("***")
+            cursor = e_pos
+            continue
+        if s_pos > cursor:
+            out.append(line[cursor:s_pos])
+        out.append(rep)
+        cursor = e_pos
+    if cursor < span_end:
+        out.append(line[cursor:span_end])
+    return "".join(out)
+
+
+def _build_line_preview(
+    line: str,
+    col_start: int,
+    col_end: int,
+    matched_val: str,
+    display_match: str,
+    mask: bool,
+) -> str:
+    """Build a compact <=200-char preview centered on col_start..col_end with all secret rules masked."""
+    line_len = len(line)
+    if line_len <= LINE_PREVIEW_MAX_LEN:
+        raw = _mask_secrets_in_span(line, 0, line_len).strip()
+        if mask and matched_val and matched_val in raw:
+            raw = raw.replace(matched_val, display_match)
+        return raw[:LINE_PREVIEW_MAX_LEN]
+
+    safe_match = _mask_secrets_in_span(line, col_start, col_end)
+    if mask and matched_val and matched_val in safe_match:
+        safe_match = safe_match.replace(matched_val, display_match)
+    if len(safe_match) > LINE_PREVIEW_MAX_LEN - 6:
+        safe_match = safe_match[: LINE_PREVIEW_MAX_LEN - 6]
+
+    budget = max(0, LINE_PREVIEW_MAX_LEN - len(safe_match) - 6)
+    before_budget = budget // 2
+    after_budget = budget - before_budget
+
+    left_start = max(0, col_start - before_budget)
+    right_end = min(line_len, col_end + after_budget)
+    left_ctx = _mask_secrets_in_span(line, left_start, col_start)
+    right_ctx = _mask_secrets_in_span(line, col_end, right_end)
+    if mask and matched_val:
+        if matched_val in left_ctx:
+            left_ctx = left_ctx.replace(matched_val, display_match)
+        if matched_val in right_ctx:
+            right_ctx = right_ctx.replace(matched_val, display_match)
+
+    prefix = "..." if left_start > 0 else ""
+    suffix = "..." if right_end < line_len else ""
+    preview = f"{prefix}{left_ctx}{safe_match}{right_ctx}{suffix}".strip()
+    if len(preview) > LINE_PREVIEW_MAX_LEN:
+        preview = preview[:LINE_PREVIEW_MAX_LEN]
+    return preview
 
 
 def is_third_party_path(rel_path: str, app_package: str = "") -> bool:
@@ -555,6 +675,12 @@ RULE_PRESETS: Dict[str, List[Dict[str, Any]]] = {
 }
 
 ALL_PRESET_NAMES = tuple(RULE_PRESETS.keys())
+_SECRET_MASK_RULES: Tuple[Dict[str, Any], ...] = tuple(
+    rule
+    for rules in RULE_PRESETS.values()
+    for rule in rules
+    if rule.get("mask")
+)
 
 
 # ---------------------------------------------------------------------------
@@ -621,7 +747,7 @@ def run_scan(
     fidx_doc = _load_file_index(out_dir)
     files_by_id: Dict[str, Dict[str, Any]] = fidx_doc.get("files", {})
     abs_to_fid: Dict[str, str] = {
-        str(Path(v["abs_path"]).resolve()).lower(): fid
+        _path_key(v["abs_path"]): fid
         for fid, v in files_by_id.items()
         if v.get("abs_path")
     }
@@ -629,7 +755,8 @@ def run_scan(
 
     def _ensure_file_id(abs_p: Path, rel_p: str, is_tp: bool, size: int) -> str:
         nonlocal next_id
-        key = str(abs_p.resolve()).lower()
+        resolved_p = abs_p.resolve()
+        key = _path_key(resolved_p)
         if key in abs_to_fid:
             return abs_to_fid[key]
         fid = f"F{next_id:04d}"
@@ -637,7 +764,7 @@ def run_scan(
         files_by_id[fid] = {
             "file_id": fid,
             "rel_path": rel_p,
-            "abs_path": str(abs_p.resolve()),
+            "abs_path": str(resolved_p),
             "origin": "scanned",
             "size": size,
             "kind": abs_p.suffix.lstrip(".") or "text",
@@ -669,14 +796,24 @@ def run_scan(
 
     hits: List[Dict[str, Any]] = list(existing_hits)
     new_hits: List[Dict[str, Any]] = []
-    seen_hit_keys: Set[Tuple[str, int, str]] = set()
+    seen_hit_keys: Set[Tuple[str, int, str, int, int]] = set()
+    legacy_seen_keys: Set[Tuple[str, int, str, str]] = set()
     max_hit_num = 0
     for h in hits:
         max_hit_num = max(max_hit_num, _parse_hit_seq(h.get("hit_id")))
         abs_h = h.get("abs_path")
-        if abs_h:
+        if not abs_h:
+            continue
+        file_key = _path_key(abs_h)
+        ln_h = int(h.get("line_no") or 0)
+        rid_h = str(h.get("rule_id") or "")
+        if h.get("col_start") is not None and h.get("col_end") is not None:
             seen_hit_keys.add(
-                (os.path.normcase(str(Path(abs_h).resolve())), int(h.get("line_no") or 0), str(h.get("rule_id") or ""))
+                (file_key, ln_h, rid_h, int(h["col_start"]), int(h["col_end"]))
+            )
+        else:
+            legacy_seen_keys.add(
+                (file_key, ln_h, rid_h, str(h.get("match_preview") or ""))
             )
     next_hit_num = max(max_hit_num, len(hits)) + 1
 
@@ -703,7 +840,7 @@ def run_scan(
                 if ext in (".bundle", ".jsbundle") and _is_hermes_bytecode_file(abs_p):
                     continue
                 abs_resolved = abs_p.resolve()
-                abs_key = os.path.normcase(str(abs_resolved))
+                abs_key = _path_key(abs_resolved)
                 if abs_key in seen_file_keys:
                     continue
                 seen_file_keys.add(abs_key)
@@ -730,55 +867,68 @@ def run_scan(
                     if len(new_hits) >= max_hits:
                         truncated = True
                         break
-                    stripped = line.strip()
-                    if not stripped or len(stripped) > 4000:
+                    if not line or line.isspace():
                         continue
                     for preset, rule in active_rules:
-                        m = rule["regex"].search(line)
-                        if not m:
-                            continue
-                        matched_val = m.group(rule.get("secret_group", 1)) if m.lastindex else m.group(0)
-                        # Filter noisy URLs for endpoint rules
-                        if preset == "endpoints" and any(dom in matched_val.lower() for dom in NOISY_URL_DOMAINS):
-                            continue
-                        # Filter obvious placeholders for secret rules
-                        if preset == "secrets" and rule.get("mask") and _looks_like_placeholder(matched_val):
-                            continue
-
-                        hit_key = (abs_key, line_no, rule["rule_id"])
-                        if hit_key in seen_hit_keys:
-                            continue
-                        seen_hit_keys.add(hit_key)
-
-                        if fid is None:
-                            fid = _ensure_file_id(abs_p, rel_p, is_tp, sz)
-
-                        display_match = mask_secret_value(matched_val) if rule.get("mask") else matched_val[:140]
-                        preview = stripped[:200]
-                        if rule.get("mask") and matched_val in preview:
-                            preview = preview.replace(matched_val, display_match)
-
-                        hid = f"H{next_hit_num:04d}"
-                        next_hit_num += 1
-                        rec = {
-                            "hit_id": hid,
-                            "preset": preset,
-                            "rule_id": rule["rule_id"],
-                            "domain": rule["domain"],
-                            "severity": rule["severity"],
-                            "desc": rule["desc"],
-                            "file_id": fid,
-                            "rel_path": rel_p,
-                            "abs_path": str(abs_resolved),
-                            "line_no": line_no,
-                            "match_preview": display_match,
-                            "line_preview": preview,
-                        }
-                        hits.append(rec)
-                        new_hits.append(rec)
                         if len(new_hits) >= max_hits:
                             truncated = True
                             break
+                        for m in rule["regex"].finditer(line):
+                            matched_val = m.group(rule.get("secret_group", 1)) if m.lastindex else m.group(0)
+                            # Filter noisy URLs for endpoint rules
+                            if preset == "endpoints" and any(dom in matched_val.lower() for dom in NOISY_URL_DOMAINS):
+                                continue
+                            # Filter obvious placeholders for secret rules
+                            if preset == "secrets" and rule.get("mask") and _looks_like_placeholder(matched_val):
+                                continue
+
+                            display_match = mask_secret_value(matched_val) if rule.get("mask") else matched_val[:140]
+                            col_start = m.start()
+                            col_end = m.end()
+                            hit_key = (abs_key, line_no, rule["rule_id"], col_start, col_end)
+                            if hit_key in seen_hit_keys:
+                                continue
+                            if legacy_seen_keys and (abs_key, line_no, rule["rule_id"], display_match) in legacy_seen_keys:
+                                continue
+                            seen_hit_keys.add(hit_key)
+
+                            if fid is None:
+                                fid = _ensure_file_id(abs_p, rel_p, is_tp, sz)
+
+                            preview = _build_line_preview(
+                                line=line,
+                                col_start=col_start,
+                                col_end=col_end,
+                                matched_val=matched_val,
+                                display_match=display_match,
+                                mask=bool(rule.get("mask")),
+                            )
+
+                            hid = f"H{next_hit_num:04d}"
+                            next_hit_num += 1
+                            rec = {
+                                "hit_id": hid,
+                                "preset": preset,
+                                "rule_id": rule["rule_id"],
+                                "domain": rule["domain"],
+                                "severity": rule["severity"],
+                                "desc": rule["desc"],
+                                "file_id": fid,
+                                "rel_path": rel_p,
+                                "abs_path": str(abs_resolved),
+                                "line_no": line_no,
+                                "col_start": col_start,
+                                "col_end": col_end,
+                                "match_preview": display_match,
+                                "line_preview": preview,
+                            }
+                            hits.append(rec)
+                            new_hits.append(rec)
+                            if len(new_hits) >= max_hits:
+                                truncated = True
+                                break
+                    if truncated:
+                        break
             if truncated:
                 break
 
@@ -868,6 +1018,8 @@ def _read_file_slice(
     start_line: int,
     end_line: int,
     highlight_line: Optional[int] = None,
+    highlight_col_start: Optional[int] = None,
+    highlight_col_end: Optional[int] = None,
 ) -> Dict[str, Any]:
     if not abs_path.is_file():
         raise FileNotFoundError(f"Indexed file not found on disk: {abs_path}")
@@ -882,17 +1034,55 @@ def _read_file_slice(
         truncated = True
 
     rendered: List[str] = []
+    char_slice_info: Optional[Dict[str, int]] = None
+    line_char_truncated = False
     for ln in range(s, e + 1):
         marker = ">>>" if highlight_line == ln else "   "
-        rendered.append(f"{marker} L{ln:04d}: {lines[ln - 1]}")
+        raw_line = lines[ln - 1]
+        line_len = len(raw_line)
+        if line_len > MAX_SHOW_LINE_LEN:
+            line_char_truncated = True
+            if highlight_line == ln and highlight_col_start is not None:
+                cs = max(0, min(int(highlight_col_start), line_len))
+                ce = max(cs, min(int(highlight_col_end if highlight_col_end is not None else cs), line_len))
+                c_start = max(0, cs - HIT_SLICE_CHAR_CONTEXT)
+                c_end = min(line_len, ce + HIT_SLICE_CHAR_CONTEXT)
+                if c_end - c_start > MAX_SHOW_LINE_LEN:
+                    c_end = min(line_len, c_start + MAX_SHOW_LINE_LEN)
+                seg = raw_line[c_start:c_end]
+                prefix = "..." if c_start > 0 else ""
+                suffix = "..." if c_end < line_len else ""
+                char_slice_info = {
+                    "line_no": ln,
+                    "line_len": line_len,
+                    "char_start": c_start,
+                    "char_end": c_end,
+                    "col_start": cs,
+                    "col_end": ce,
+                }
+                rendered.append(
+                    f"{marker} L{ln:04d} [chars {c_start}..{c_end} of {line_len}, hit {cs}..{ce}]: "
+                    f"{prefix}{seg}{suffix}"
+                )
+            else:
+                c_end = MAX_SHOW_LINE_LEN
+                seg = raw_line[:c_end]
+                rendered.append(
+                    f"{marker} L{ln:04d} [chars 0..{c_end} of {line_len}]: {seg}..."
+                )
+        else:
+            rendered.append(f"{marker} L{ln:04d}: {raw_line}")
 
-    return {
+    res: Dict[str, Any] = {
         "line_start": s,
         "line_end": e,
         "total_lines": total,
-        "truncated": truncated,
+        "truncated": truncated or line_char_truncated,
         "lines": rendered,
     }
+    if char_slice_info is not None:
+        res["char_slice"] = char_slice_info
+    return res
 
 
 def show_hit(out_dir: Path, hit_id: str, context: int = 25) -> Dict[str, Any]:
@@ -906,8 +1096,17 @@ def show_hit(out_dir: Path, hit_id: str, context: int = 25) -> Dict[str, Any]:
 
     ctx = max(0, min(context, (MAX_SLICE_LINES - 1) // 2))
     ln = int(target["line_no"])
-    sl = _read_file_slice(Path(target["abs_path"]), ln - ctx, ln + ctx, highlight_line=ln)
-    return {
+    col_start = target.get("col_start")
+    col_end = target.get("col_end")
+    sl = _read_file_slice(
+        Path(target["abs_path"]),
+        ln - ctx,
+        ln + ctx,
+        highlight_line=ln,
+        highlight_col_start=int(col_start) if col_start is not None else None,
+        highlight_col_end=int(col_end) if col_end is not None else None,
+    )
+    out: Dict[str, Any] = {
         "status": "ok",
         "hit_id": hit_id,
         "rule_id": target["rule_id"],
@@ -918,6 +1117,11 @@ def show_hit(out_dir: Path, hit_id: str, context: int = 25) -> Dict[str, Any]:
         "hit_line": ln,
         **sl,
     }
+    if col_start is not None:
+        out["col_start"] = int(col_start)
+    if col_end is not None:
+        out["col_end"] = int(col_end)
+    return out
 
 
 def show_file(out_dir: Path, file_id: str, start: int = 1, end: int = 100) -> Dict[str, Any]:

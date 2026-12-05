@@ -17,11 +17,14 @@ from __future__ import annotations
 import json
 import os
 import plistlib
+import sqlite3
 import struct
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
+from unittest import mock
 import zipfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -1654,6 +1657,375 @@ class TestIndexScannerAndVerifier(unittest.TestCase):
         self.assertEqual(c2["total_hits"], 4)
         cap_doc = json.loads((out_cap / "scan_hits.json").read_text(encoding="utf-8"))
         self.assertEqual([h["hit_id"] for h in cap_doc["hits"]], ["H0001", "H0002", "H0003", "H0004"])
+
+    def test_minified_single_line_bundle_windowed_scan_and_case_sensitive_keys(self) -> None:
+        bundle_dir = self.root / "minified_rn"
+        bundle_file = bundle_dir / "assets" / "index.android.bundle"
+        bundle_file.parent.mkdir(parents=True, exist_ok=True)
+
+        # Construct a single-line (>12,000 chars) minified RN bundle with:
+        # 1) Aliyun AK straddling the 4,000-char window boundary (offset ~3992..4016)
+        # 2) Internal IP cleartext URL + sensitive route deep past offset 8,000
+        # 3) AWS AK deep past offset 11,000
+        pad_before_boundary = "var x=1;" * 498  # 3,984 chars
+        boundary_secret = "const k='LTAI5t8xN2pQ9kR4mW6vY3zA';"
+        pad_mid = "function f(a){return a+1;}" * 170  # 4,420 chars
+        deep_endpoint = "fetch('http://10.99.88.77:8080/api/admin/export');const r='/api/admin/panel';"
+        pad_tail = "void(0);" * 400  # 3,200 chars
+        deep_aws = "const fake='AKIAIOSFODNN7EXAMPLE';const live='AKIA9876543210KLMNPQ';"
+        single_line = pad_before_boundary + boundary_secret + pad_mid + deep_endpoint + pad_tail + deep_aws
+        self.assertNotIn("\n", single_line)
+        self.assertGreater(len(single_line), 11000)
+        bundle_file.write_text(single_line, encoding="utf-8")
+
+        out_min = self.root / "out_minified"
+        res = sp.run_scan(bundle_dir, out_min, "secrets,endpoints")
+        self.assertGreaterEqual(res["total_hits"], 5)
+
+        hits_doc = json.loads((out_min / "scan_hits.json").read_text(encoding="utf-8"))
+        hits = hits_doc["hits"]
+        by_rule = {h["rule_id"]: h for h in hits}
+        self.assertIn("SEC-ALIYUN-AK", by_rule)
+        self.assertIn("SEC-AWS-AK", by_rule)
+        self.assertIn("EP-INTERNAL-IP", by_rule)
+        self.assertIn("EP-CLEARTEXT-URL", by_rule)
+        self.assertIn("EP-SENSITIVE-ROUTE", by_rule)
+
+        # Every hit preserves real line_no=1, compact <=200-char preview, and masks raw secrets.
+        for h in hits:
+            self.assertEqual(h["line_no"], 1)
+            self.assertLessEqual(len(h["line_preview"]), sp.LINE_PREVIEW_MAX_LEN)
+            self.assertGreater(len(h["line_preview"]), 0)
+        self.assertNotIn("LTAI5t8xN2pQ9kR4mW6vY3zA", by_rule["SEC-ALIYUN-AK"]["match_preview"])
+        self.assertNotIn("LTAI5t8xN2pQ9kR4mW6vY3zA", by_rule["SEC-ALIYUN-AK"]["line_preview"])
+        self.assertNotIn("AKIA9876543210KLMNPQ", by_rule["SEC-AWS-AK"]["match_preview"])
+        self.assertNotIn("AKIA9876543210KLMNPQ", by_rule["SEC-AWS-AK"]["line_preview"])
+        self.assertIn("10.99.88.77:8080/api/admin/export", by_rule["EP-INTERNAL-IP"]["match_preview"])
+
+        # Re-scanning with --append deduplicates without creating duplicate hits.
+        res_again = sp.run_scan(bundle_dir, out_min, "secrets,endpoints", append=True)
+        self.assertEqual(res_again["new_hits"], 0)
+        self.assertEqual(res_again["total_hits"], res["total_hits"])
+
+        # Case-sensitive path key check: _path_key must delegate to os.path.normcase
+        # rather than unconditionally lowercasing paths.
+        with mock.patch("os.path.normcase", side_effect=lambda p: p):
+            k_upper = sp._path_key(self.root / "ApiClient.java")
+            k_lower = sp._path_key(self.root / "apiclient.java")
+            self.assertNotEqual(k_upper, k_lower)
+            self.assertNotEqual(bi._path_key(self.root / "ApiClient.java"), bi._path_key(self.root / "apiclient.java"))
+
+    def test_url_trimming_linear_performance_and_max_length_cap(self) -> None:
+        # 1. Direct O(n) trimming on pathological 50,000 trailing closing delimiters
+        long_parens = "https://perf.demo.test/api/v1" + (")" * 50000)
+        long_mixed = "https://perf.demo.test/api/v2/item(1)" + ("');]," * 12000)
+
+        t0 = time.perf_counter()
+        self.assertEqual(bi._clean_extracted_url(long_parens), "https://perf.demo.test/api/v1")
+        self.assertEqual(bi._clean_extracted_url(long_mixed), "https://perf.demo.test/api/v2/item(1)")
+        elapsed = time.perf_counter() - t0
+        self.assertLess(elapsed, 1.0, f"_clean_extracted_url took too long ({elapsed:.3f}s) — possible quadratic regression")
+
+        # 2. Candidate max-length cap discards oversized non-URL blobs
+        oversized = "https://perf.demo.test/blob/" + ("a" * (bi.MAX_URL_CANDIDATE_LEN + 256))
+        self.assertEqual(bi._clean_extracted_url(oversized), "")
+
+        # 3. End-to-end build_index stays fast on a minified bundle containing pathological URLs
+        dec = self.root / "dec_perf"
+        out = self.root / "out_perf"
+        t, code = tp.triage_package(self.apk_path, out)
+        self.assertEqual(code, 0)
+        bundle = dec / "assets" / "perf.bundle"
+        bundle.parent.mkdir(parents=True, exist_ok=True)
+        bundle.write_text(
+            f"var a='{long_parens}';var b='{oversized}';fetch('https://perf.demo.test/api/ok');\n",
+            encoding="utf-8",
+        )
+
+        t1 = time.perf_counter()
+        summary = bi.build_index(out / "triage.json", out, dec)
+        idx_elapsed = time.perf_counter() - t1
+        self.assertEqual(summary["status"], "ok")
+        self.assertLess(idx_elapsed, 5.0, f"build_index took too long ({idx_elapsed:.3f}s)")
+        inv = json.loads((out / "api_inventory.json").read_text(encoding="utf-8"))
+        self.assertIn("https://perf.demo.test/api/v1", inv["url_candidates"])
+        self.assertIn("https://perf.demo.test/api/ok", inv["url_candidates"])
+        self.assertFalse(any(len(u) > bi.MAX_URL_CANDIDATE_LEN for u in inv["url_candidates"]))
+
+    def test_bare_http_annotations_reject_jaxrs_false_positives(self) -> None:
+        dec = self.root / "dec_jaxrs"
+        out = self.root / "out_jaxrs"
+        t, code = tp.triage_package(self.apk_path, out)
+        self.assertEqual(code, 0)
+
+        # Plain javax.ws.rs JAX-RS resource: bare @GET/@POST/@PUT/@DELETE/@PATCH must NOT match
+        jaxrs_file = dec / "sources" / "com" / "demo" / "shop" / "UserJaxRsResource.java"
+        jaxrs_file.parent.mkdir(parents=True, exist_ok=True)
+        jaxrs_file.write_text(
+            "package com.demo.shop;\n"
+            "import javax.ws.rs.GET;\n"
+            "import javax.ws.rs.POST;\n"
+            "import javax.ws.rs.PUT;\n"
+            "import javax.ws.rs.DELETE;\n"
+            "import javax.ws.rs.PATCH;\n"
+            "import javax.ws.rs.Path;\n"
+            "import javax.ws.rs.Produces;\n"
+            "@Path(\"/users\")\n"
+            "public class UserJaxRsResource {\n"
+            "    @GET\n"
+            "    @Produces(\"application/json\")\n"
+            "    public String listUsers() { return \"[]\"; }\n"
+            "    @POST\n"
+            "    public String createUser(String body) { return \"ok\"; }\n"
+            "    @PUT\n"
+            "    public String updateUser(String body) { return \"ok\"; }\n"
+            "    @DELETE\n"
+            "    public String deleteUser(String id) { return \"ok\"; }\n"
+            "    @PATCH\n"
+            "    public String patchUser(String body) { return \"ok\"; }\n"
+            "    @GET()\n"
+            "    public String emptyParenGet() { return \"ok\"; }\n"
+            "}\n",
+            encoding="utf-8",
+        )
+
+        # Jakarta RS resource: bare @GET must NOT match
+        jakarta_file = dec / "sources" / "com" / "demo" / "shop" / "JakartaHealthResource.java"
+        jakarta_file.write_text(
+            "package com.demo.shop;\n"
+            "import jakarta.ws.rs.GET;\n"
+            "import jakarta.ws.rs.Path;\n"
+            "@Path(\"/health\")\n"
+            "public class JakartaHealthResource {\n"
+            "    @GET\n"
+            "    public String health() { return \"up\"; }\n"
+            "}\n",
+            encoding="utf-8",
+        )
+
+        # Bare @GET with @Url param (even without explicit Retrofit import) MUST still match
+        no_import_url_file = dec / "sources" / "com" / "demo" / "shop" / "DynamicUrlClient.java"
+        no_import_url_file.write_text(
+            "package com.demo.shop;\n"
+            "public interface DynamicUrlClient {\n"
+            "    @GET\n"
+            "    Object downloadDynamic(@Url String targetUrl);\n"
+            "}\n",
+            encoding="utf-8",
+        )
+
+        # Bare @GET with Retrofit import MUST still match
+        retrofit_import_file = dec / "sources" / "com" / "demo" / "shop" / "RetrofitBareClient.java"
+        retrofit_import_file.write_text(
+            "package com.demo.shop;\n"
+            "import retrofit2.http.GET;\n"
+            "public interface RetrofitBareClient {\n"
+            "    @GET\n"
+            "    Object fetchRoot();\n"
+            "}\n",
+            encoding="utf-8",
+        )
+
+        bi.build_index(out / "triage.json", out, dec)
+        inv = json.loads((out / "api_inventory.json").read_text(encoding="utf-8"))
+        matched_methods = {ep["method_name"] for ep in inv["retrofit_endpoints"]}
+        self.assertEqual(matched_methods, {"downloadDynamic", "fetchRoot"})
+
+        anc = sp.query_anchors(out, "retrofit_endpoint")
+        anc_files = {a["rel_path"] for a in anc["anchors"]}
+        self.assertFalse(any("JaxRsResource" in f or "JakartaHealthResource" in f for f in anc_files))
+        self.assertEqual(anc["returned"], 2)
+
+    def test_scan_full_line_no_boundary_false_positive_col_dedup_show_hit_and_preview_mask(self) -> None:
+        bundle_dir = self.root / "r2_scan_regression"
+        bundle_file = bundle_dir / "assets" / "app.bundle"
+        bundle_file.parent.mkdir(parents=True, exist_ok=True)
+
+        # 1. Construct a >25,000-char minified line that tests:
+        #    a) No fake \b split at offset 4,000 (word-char prefix immediately before AKIA & suffix after LTAI)
+        #    b) Long >300-char JWT straddling offset 4,000 is matched completely with exact col_start/col_end
+        #    c) Two distinct AWS keys with identical masked display_match (AKIA************WXYZ) on same line
+        #    d) Two distinct >160-char cleartext URLs sharing identical 140-char prefix on same line
+        #    e) Non-secret endpoint flanked closely by Aliyun AK, AWS AK, and api_secret assignment
+        jwt_hdr = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9"
+        jwt_pay = "eyJzdWIiOiJ1c2VyXzEyMzQ1Njc4OTAiLCJzY29wZSI6ImFkbWluIiwiZGF0YSI6\"".replace('"', "") + ("A" * 180)
+        jwt_sig = "B" * 120
+        long_jwt = f"{jwt_hdr}.{jwt_pay}.{jwt_sig}"
+        self.assertGreater(len(long_jwt), 300)
+
+        # Place fake glued tokens right around offset 4000 so legacy 4,000-char slicing would have caused false \b
+        pad_1 = "a" * 3994
+        glued_fake_aws = "PREFIXAKIA9876543210KLMNPQ"  # starts at 3994; AKIA starts at 4000 -> must NOT match
+        pad_2 = ";" + ("b" * 100) + ";"
+        jwt_part = f"const jwt='{long_jwt}';"
+        pad_3 = "var p=0;" * 500  # 4,000 chars
+        # Two distinct AWS keys masking to the EXACT same "AKIA************WXYZ"
+        aws_k1 = "AKIA111111111111WXYZ"
+        aws_k2 = "AKIA222222222222WXYZ"
+        self.assertEqual(sp.mask_secret_value(aws_k1), sp.mask_secret_value(aws_k2))
+        same_mask_part = f"const k1='{aws_k1}';const k2='{aws_k2}';"
+        # Two distinct >160-char URLs sharing identical first 150 chars
+        shared_url_prefix = "http://10.88.77.66:9090/v1/" + ("segment/" * 16)
+        self.assertGreater(len(shared_url_prefix), 140)
+        url_1 = shared_url_prefix + "alpha_endpoint"
+        url_2 = shared_url_prefix + "beta_endpoint"
+        same_prefix_urls = f"fetch('{url_1}');fetch('{url_2}');"
+        pad_4 = "void(0);" * 1500  # 12,000 chars
+        # Endpoint closely flanked by adjacent secrets (also tests clipped secret at preview edge)
+        adj_aliyun = "LTAI5t8xN2pQ9kR4mW6vY3zA"
+        adj_secret = "sk_live_RnSecret9876543210"
+        adj_aws = "AKIA998877665544QRST"
+        edge_aliyun = "LTAI7m6n5b4v3c2x1z9a8s7d"
+        flanked = (
+            f"const a='{adj_aliyun}';const api_secret='{adj_secret}';"
+            f"fetch('http://10.44.55.66:8080/health');"
+            f"const b='{adj_aws}';" + ("z" * 45) + f"const e='{edge_aliyun}';"
+        )
+        pad_5 = "nop();" * 800  # 4,800 chars
+
+        line1 = (
+            pad_1 + glued_fake_aws + pad_2 + jwt_part + pad_3
+            + same_mask_part + same_prefix_urls + pad_4 + flanked + pad_5
+        )
+        line2 = "const shortA='AKIA333344445555ABCD';const shortB='LTAI9q8w7e6r5t4y3u2i1o0p';"
+        self.assertGreater(len(line1), 20000)
+        self.assertLessEqual(len(line2), sp.LINE_PREVIEW_MAX_LEN)
+        bundle_file.write_text(line1 + "\n" + line2 + "\n", encoding="utf-8")
+
+        out_r2 = self.root / "out_r2_scan"
+        res = sp.run_scan(bundle_dir, out_r2, "secrets,endpoints")
+        hits_doc = json.loads((out_r2 / "scan_hits.json").read_text(encoding="utf-8"))
+        hits = hits_doc["hits"]
+
+        # Every hit must persist exact col_start/col_end matching raw line slice
+        lines = [line1, line2]
+        for h in hits:
+            self.assertIn("col_start", h)
+            self.assertIn("col_end", h)
+            self.assertIsInstance(h["col_start"], int)
+            self.assertIsInstance(h["col_end"], int)
+            self.assertGreaterEqual(h["col_start"], 0)
+            self.assertGreater(h["col_end"], h["col_start"])
+            self.assertLessEqual(h["col_end"], len(lines[h["line_no"] - 1]))
+
+        # a) Glued token PREFIXAKIA... must NOT trigger SEC-AWS-AK
+        glued_idx = line1.index("AKIA9876543210KLMNPQ")
+        self.assertFalse(
+            any(h["line_no"] == 1 and h["col_start"] == glued_idx for h in hits),
+            "False word-boundary match occurred on glued token across offset 4000",
+        )
+
+        # b) Full >300-char JWT matched with exact span
+        jwt_hits = [h for h in hits if h["rule_id"] == "SEC-JWT"]
+        self.assertEqual(len(jwt_hits), 1)
+        jwt_idx = line1.index(long_jwt)
+        self.assertEqual(jwt_hits[0]["col_start"], jwt_idx)
+        self.assertEqual(jwt_hits[0]["col_end"], jwt_idx + len(long_jwt))
+
+        # c) Both AWS keys with identical masked display_match preserved via (file, line, rule, col_start, col_end)
+        aws_line1_hits = [h for h in hits if h["rule_id"] == "SEC-AWS-AK" and h["line_no"] == 1]
+        aws_cols = {(h["col_start"], h["col_end"]) for h in aws_line1_hits}
+        self.assertIn((line1.index(aws_k1), line1.index(aws_k1) + len(aws_k1)), aws_cols)
+        self.assertIn((line1.index(aws_k2), line1.index(aws_k2) + len(aws_k2)), aws_cols)
+
+        # d) Both >160-char URLs with identical 140-char match_preview preserved
+        ip_hits = [h for h in hits if h["rule_id"] == "EP-INTERNAL-IP" and h["line_no"] == 1]
+        ip_cols = {(h["col_start"], h["col_end"]) for h in ip_hits}
+        self.assertIn((line1.index(url_1), line1.index(url_1) + len(url_1)), ip_cols)
+        self.assertIn((line1.index(url_2), line1.index(url_2) + len(url_2)), ip_cols)
+
+        # --append must deduplicate cleanly on (file_key, line_no, rule_id, col_start, col_end)
+        res_app = sp.run_scan(bundle_dir, out_r2, "secrets,endpoints", append=True)
+        self.assertEqual(res_app["new_hits"], 0)
+        self.assertEqual(res_app["total_hits"], res["total_hits"])
+
+        # e) _build_line_preview masks ALL adjacent secrets on both long and short lines
+        health_idx = line1.index("http://10.44.55.66:8080/health")
+        health_hit = next(
+            h for h in hits
+            if h["rule_id"] == "EP-INTERNAL-IP" and h["col_start"] == health_idx
+        )
+        for raw_secret in (adj_aliyun, adj_secret, adj_aws, edge_aliyun, edge_aliyun[:10]):
+            self.assertNotIn(raw_secret, health_hit["line_preview"])
+        self.assertIn("http://10.44.55.66:8080/health", health_hit["line_preview"])
+
+        line2_hits = [h for h in hits if h["line_no"] == 2]
+        self.assertEqual(len(line2_hits), 2)
+        for h2 in line2_hits:
+            self.assertNotIn("AKIA333344445555ABCD", h2["line_preview"])
+            self.assertNotIn("LTAI9q8w7e6r5t4y3u2i1o0p", h2["line_preview"])
+
+        # f) --show-hit on >20,000-char minified line returns bounded char slice around col_start..col_end
+        sl = sp.show_hit(out_r2, health_hit["hit_id"], context=2)
+        self.assertEqual(sl["status"], "ok")
+        self.assertTrue(sl["truncated"])
+        self.assertEqual(sl["col_start"], health_idx)
+        self.assertEqual(sl["col_end"], health_idx + len("http://10.44.55.66:8080/health"))
+        self.assertIn("char_slice", sl)
+        cs_info = sl["char_slice"]
+        self.assertEqual(cs_info["line_len"], len(line1))
+        self.assertEqual(cs_info["char_start"], health_idx - sp.HIT_SLICE_CHAR_CONTEXT)
+        self.assertEqual(cs_info["char_end"], sl["col_end"] + sp.HIT_SLICE_CHAR_CONTEXT)
+        hit_rendered = next(ln for ln in sl["lines"] if ln.startswith(">>>"))
+        self.assertLess(len(hit_rendered), 1000)
+        self.assertIn(f"[chars {cs_info['char_start']}..{cs_info['char_end']} of {len(line1)}, hit {sl['col_start']}..{sl['col_end']}]:", hit_rendered)
+        self.assertIn("http://10.44.55.66:8080/health", hit_rendered)
+
+        # CLI --show-hit must also produce bounded stdout (never dumps the >20KB line)
+        cli_res = subprocess.run(
+            [sys.executable, str(SCRIPT_DIR / "scan_patterns.py"), "--out", str(out_r2), "--show-hit", health_hit["hit_id"], "--context", "1"],
+            capture_output=True, text=True, encoding="utf-8", check=False,
+        )
+        self.assertEqual(cli_res.returncode, 0, cli_res.stderr)
+        self.assertLess(len(cli_res.stdout), 3000)
+
+        # Also verify non-highlighted neighboring >20KB line is bounded when showing a short-line hit
+        sl_short = sp.show_hit(out_r2, line2_hits[0]["hit_id"], context=1)
+        for rendered_ln in sl_short["lines"]:
+            self.assertLess(len(rendered_ln), sp.MAX_SHOW_LINE_LEN + 120)
+
+    def test_retrofit_import_regex_linear_on_blank_lines_and_sqlite_init_cleanup(self) -> None:
+        # 1. RETROFIT_IMPORT_RE must run in linear time on 50,000 blank lines (no ^\s* backtracking)
+        blank_payload = ("\n" * 50000) + "public class Plain {}\n"
+        t0 = time.perf_counter()
+        self.assertIsNone(bi.RETROFIT_IMPORT_RE.search(blank_payload))
+        elapsed = time.perf_counter() - t0
+        self.assertLess(elapsed, 0.5, f"RETROFIT_IMPORT_RE took too long ({elapsed:.3f}s)")
+
+        self.assertIsNotNone(bi.RETROFIT_IMPORT_RE.search("    import retrofit2.http.GET;\n"))
+        self.assertIsNotNone(bi.RETROFIT_IMPORT_RE.search("\timport static retrofit2.http.POST;\n"))
+
+        # 2. init_sqlite closes connection BEFORE removing temporary DB when an error occurs post-connect
+        real_connect = sqlite3.connect
+        closed_events: List[str] = []
+
+        class FailingInitConnection(sqlite3.Connection):
+            def executescript(self, sql_script: str) -> sqlite3.Cursor:
+                raise sqlite3.OperationalError("simulated schema init failure")
+
+            def close(self) -> None:
+                closed_events.append("closed")
+                super().close()
+
+        tmp_db = self.root / "fail_init.sqlite"
+        with mock.patch("build_index.sqlite3.connect", side_effect=lambda *a, **kw: real_connect(*a, factory=FailingInitConnection, **kw)):
+            with self.assertRaises(sqlite3.OperationalError):
+                bi.init_sqlite(tmp_db)
+
+        self.assertEqual(closed_events, ["closed"])
+        self.assertFalse(tmp_db.exists(), "Temporary SQLite DB file leaked after init_sqlite failure")
+
+        # Also verify build_index leaves zero .static_index.sqlite.*.tmp files behind on init failure
+        fail_out = self.root / "fail_build_out"
+        t, code = tp.triage_package(self.apk_path, fail_out)
+        self.assertEqual(code, 0)
+        closed_events.clear()
+        with mock.patch("build_index.sqlite3.connect", side_effect=lambda *a, **kw: real_connect(*a, factory=FailingInitConnection, **kw)):
+            with self.assertRaises(sqlite3.OperationalError):
+                bi.build_index(fail_out / "triage.json", fail_out)
+        self.assertEqual(closed_events, ["closed"])
+        leftover_tmps = list(fail_out.glob(".static_index.sqlite.*.tmp"))
+        self.assertEqual(leftover_tmps, [], f"Leftover temp SQLite files after build_index failure: {leftover_tmps}")
 
 
 if __name__ == "__main__":

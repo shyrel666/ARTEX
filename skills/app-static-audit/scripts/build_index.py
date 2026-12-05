@@ -25,8 +25,9 @@ import os
 import re
 import sqlite3
 import sys
+import tempfile
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Set, Tuple, Union
 
 
 # ---------------------------------------------------------------------------
@@ -44,9 +45,33 @@ def configure_utf8_io() -> None:
 
 def atomic_write_json(path: Path, data: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f"{path.name}.tmp.{os.getpid()}")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(tmp, path)
+    payload = json.dumps(data, ensure_ascii=False, indent=2)
+    tmp_path: Optional[Path] = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=str(path.parent),
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_path = Path(fh.name)
+            fh.write(payload)
+            fh.flush()
+        os.replace(tmp_path, path)
+    except Exception:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        raise
+
+
+def _path_key(path: Union[Path, str]) -> str:
+    """Return a platform-appropriate canonical key (case-sensitive on POSIX, folded on Windows)."""
+    return os.path.normcase(str(Path(path).resolve()))
 
 
 # ---------------------------------------------------------------------------
@@ -295,8 +320,9 @@ ANCHOR_RULES: List[Tuple[str, re.Pattern[str], str]] = [
     ),
 ]
 
+RETROFIT_IMPORT_RE = re.compile(r"(?m)^[ \t]*import\s+(?:static\s+)?retrofit2?\.")
 RETROFIT_METHOD_RE = re.compile(
-    r"(?<![A-Za-z0-9_])@(?:retrofit2\.http\.)?(GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS|HTTP)\b(?:\s*\(([^)]*)\))?"
+    r"(?<![A-Za-z0-9_])@(retrofit2\.http\.)?(GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS|HTTP)\b(?:\s*\(([^)]*)\))?"
 )
 RETROFIT_HEADERS_RE = re.compile(r"@(?:retrofit2\.http\.)?Headers\s*\(([^)]*)\)")
 RETROFIT_PARAM_RE = re.compile(
@@ -307,6 +333,7 @@ BASE_URL_RE = re.compile(
     r"(?:BASE_URL|API_URL|API_BASE|SERVER_URL|API_HOST|HOST_URL)\s*=\s*\"(https?://[^\"\\\s]+)\")"
 )
 URL_LITERAL_RE = re.compile(r"https?://[A-Za-z0-9._-]+(?::\d+)?(?:/[A-Za-z0-9._~:/?#\[\]@!$&()*+,;=%-]*)?")
+MAX_URL_CANDIDATE_LEN = 2048
 CLASS_DECL_RE = re.compile(r"\b(?:class|interface|object|enum)\s+([A-Za-z_$][A-Za-z0-9_$]*)")
 METHOD_SIG_RE = re.compile(
     r"(?:public|private|protected|suspend|fun|\w+<[^>]+>|\w+\[\]|\w+)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*\(([^)]*)\)"
@@ -316,19 +343,31 @@ HYBRID_REQ_URL_RE = re.compile(
 )
 
 
-def _clean_extracted_url(url: str) -> str:
-    """Trim trailing quote, delimiter, or unbalanced closing-bracket artifacts from URLs."""
-    cleaned = url.strip()
-    while cleaned:
-        last = cleaned[-1]
+def _clean_extracted_url(url: str, max_len: int = MAX_URL_CANDIDATE_LEN) -> str:
+    """Trim trailing quote, delimiter, or unbalanced closing-bracket artifacts in O(n)."""
+    s = url.strip()
+    if not s:
+        return ""
+    open_paren = s.count("(")
+    close_paren = s.count(")")
+    open_brack = s.count("[")
+    close_brack = s.count("]")
+    end = len(s)
+    while end > 0:
+        last = s[end - 1]
         if last in ("'", '"', "`", ";", ","):
-            cleaned = cleaned[:-1]
-        elif last == ")" and cleaned.count(")") > cleaned.count("("):
-            cleaned = cleaned[:-1]
-        elif last == "]" and cleaned.count("]") > cleaned.count("["):
-            cleaned = cleaned[:-1]
+            end -= 1
+        elif last == ")" and close_paren > open_paren:
+            close_paren -= 1
+            end -= 1
+        elif last == "]" and close_brack > open_brack:
+            close_brack -= 1
+            end -= 1
         else:
             break
+    cleaned = s[:end]
+    if max_len > 0 and len(cleaned) > max_len:
+        return ""
     return cleaned
 
 
@@ -401,55 +440,66 @@ def init_sqlite(db_path: Path) -> Tuple[sqlite3.Connection, bool]:
     if db_path.exists():
         db_path.unlink()
     conn = sqlite3.connect(str(db_path))
-    conn.execute("PRAGMA journal_mode=OFF")
-    conn.execute("PRAGMA synchronous=OFF")
-    conn.executescript(
-        """
-        CREATE TABLE meta (
-            key TEXT PRIMARY KEY,
-            value TEXT
-        );
-        CREATE TABLE files (
-            file_id TEXT PRIMARY KEY,
-            rel_path TEXT NOT NULL,
-            abs_path TEXT NOT NULL,
-            kind TEXT NOT NULL,
-            is_third_party INTEGER NOT NULL,
-            lines INTEGER NOT NULL,
-            size INTEGER NOT NULL
-        );
-        CREATE INDEX idx_files_rel ON files(rel_path);
-        CREATE INDEX idx_files_tp ON files(is_third_party);
-
-        CREATE TABLE anchors (
-            anchor_id TEXT PRIMARY KEY,
-            file_id TEXT NOT NULL,
-            rel_path TEXT NOT NULL,
-            kind TEXT NOT NULL,
-            domain TEXT NOT NULL,
-            symbol TEXT NOT NULL,
-            detail TEXT NOT NULL,
-            line_no INTEGER NOT NULL
-        );
-        CREATE INDEX idx_anchors_kind ON anchors(kind);
-        CREATE INDEX idx_anchors_domain ON anchors(domain);
-        CREATE INDEX idx_anchors_file ON anchors(file_id);
-        """
-    )
-
-    fts5_enabled = False
     try:
-        conn.execute(
-            "CREATE VIRTUAL TABLE code_fts USING fts5("
-            "file_id UNINDEXED, rel_path UNINDEXED, content, tokenize='unicode61')"
+        conn.execute("PRAGMA journal_mode=OFF")
+        conn.execute("PRAGMA synchronous=OFF")
+        conn.executescript(
+            """
+            CREATE TABLE meta (
+                key TEXT PRIMARY KEY,
+                value TEXT
+            );
+            CREATE TABLE files (
+                file_id TEXT PRIMARY KEY,
+                rel_path TEXT NOT NULL,
+                abs_path TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                is_third_party INTEGER NOT NULL,
+                lines INTEGER NOT NULL,
+                size INTEGER NOT NULL
+            );
+            CREATE INDEX idx_files_rel ON files(rel_path);
+            CREATE INDEX idx_files_tp ON files(is_third_party);
+
+            CREATE TABLE anchors (
+                anchor_id TEXT PRIMARY KEY,
+                file_id TEXT NOT NULL,
+                rel_path TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                domain TEXT NOT NULL,
+                symbol TEXT NOT NULL,
+                detail TEXT NOT NULL,
+                line_no INTEGER NOT NULL
+            );
+            CREATE INDEX idx_anchors_kind ON anchors(kind);
+            CREATE INDEX idx_anchors_domain ON anchors(domain);
+            CREATE INDEX idx_anchors_file ON anchors(file_id);
+            """
         )
-        fts5_enabled = True
-    except sqlite3.OperationalError:
-        conn.execute(
-            "CREATE TABLE code_plain ("
-            "file_id TEXT PRIMARY KEY, rel_path TEXT NOT NULL, content TEXT NOT NULL)"
-        )
-    return conn, fts5_enabled
+
+        fts5_enabled = False
+        try:
+            conn.execute(
+                "CREATE VIRTUAL TABLE code_fts USING fts5("
+                "file_id UNINDEXED, rel_path UNINDEXED, content, tokenize='unicode61')"
+            )
+            fts5_enabled = True
+        except sqlite3.OperationalError:
+            conn.execute(
+                "CREATE TABLE code_plain ("
+                "file_id TEXT PRIMARY KEY, rel_path TEXT NOT NULL, content TEXT NOT NULL)"
+            )
+        return conn, fts5_enabled
+    except Exception:
+        try:
+            conn.close()
+        except Exception:
+            pass
+        try:
+            db_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 # ---------------------------------------------------------------------------
@@ -494,6 +544,7 @@ def extract_retrofit_endpoints(
     if "@" not in text:
         return endpoints, anchors
 
+    has_retrofit_import = bool(RETROFIT_IMPORT_RE.search(text))
     current_class = Path(rel_path).stem
     for idx, line in enumerate(lines, start=1):
         cm = CLASS_DECL_RE.search(line)
@@ -510,8 +561,9 @@ def extract_retrofit_endpoints(
         if not _is_in_code_position(line, rm.start()):
             continue
 
-        http_method = rm.group(1).upper()
-        is_bare = rm.group(2) is None
+        is_qualified_retrofit = bool(rm.group(1))
+        http_method = rm.group(2).upper()
+        is_bare = rm.group(3) is None
         if is_bare:
             if http_method == "HTTP":
                 continue
@@ -519,7 +571,7 @@ def extract_retrofit_endpoints(
             if after_ann and not after_ann[0].isspace() and not after_ann.startswith(("/", "*")):
                 continue
 
-        raw_arg = (rm.group(2) or "").strip()
+        raw_arg = (rm.group(3) or "").strip()
         path_template = ""
         m_str = re.search(r"\"([^\"]*)\"", raw_arg)
         if m_str:
@@ -656,6 +708,13 @@ def extract_retrofit_endpoints(
 
         if not path_template and "Url" in body_or_field_params:
             path_template = "@Url"
+
+        # Tighten bare / empty-arg HTTP method annotations (@GET/@POST/@PUT/@DELETE/@PATCH/...)
+        # so plain JAX-RS / Jakarta RS annotations without Retrofit imports or @Url parameters
+        # are not falsely indexed as Retrofit client endpoints.
+        has_url_param = "Url" in body_or_field_params
+        if (is_bare or not raw_arg) and not (has_retrofit_import or is_qualified_retrofit or has_url_param):
+            continue
 
         ep = {
             "http_method": http_method,
@@ -1096,7 +1155,7 @@ def build_index(
 
     files_by_id: Dict[str, Dict[str, Any]] = file_index_doc.get("files", {})
     abs_to_fid: Dict[str, str] = {
-        str(Path(v["abs_path"]).resolve()).lower(): fid
+        _path_key(v["abs_path"]): fid
         for fid, v in files_by_id.items()
         if v.get("abs_path")
     }
@@ -1104,7 +1163,8 @@ def build_index(
 
     def _register_file(abs_p: Path, rel_p: str, origin: str, kind: str, is_tp: bool, size: int) -> str:
         nonlocal next_id
-        key = str(abs_p.resolve()).lower()
+        resolved_p = abs_p.resolve()
+        key = _path_key(resolved_p)
         if key in abs_to_fid:
             fid = abs_to_fid[key]
             files_by_id[fid]["is_third_party"] = is_tp
@@ -1114,7 +1174,7 @@ def build_index(
         files_by_id[fid] = {
             "file_id": fid,
             "rel_path": rel_p,
-            "abs_path": str(abs_p.resolve()),
+            "abs_path": str(resolved_p),
             "origin": origin,
             "size": size,
             "kind": kind,
@@ -1140,168 +1200,198 @@ def build_index(
             sources_to_index.append((abs_p, rel_p, origin))
 
     db_path = out_dir / "static_index.sqlite"
-    conn, fts5_enabled = init_sqlite(db_path)
+    with tempfile.NamedTemporaryFile(
+        dir=str(out_dir),
+        prefix=f".{db_path.name}.",
+        suffix=".tmp",
+        delete=False,
+    ) as tmp_db_fh:
+        tmp_db_path = Path(tmp_db_fh.name)
+    conn: Optional[sqlite3.Connection] = None
+    try:
+        conn, fts5_enabled = init_sqlite(tmp_db_path)
 
-    all_anchors: List[Dict[str, Any]] = []
-    retrofit_endpoints: List[Dict[str, Any]] = []
-    auth_interceptors: List[Dict[str, Any]] = []
-    hybrid_endpoints: List[Dict[str, Any]] = []
-    base_url_candidates: Set[str] = set()
-    url_candidates: Set[str] = set()
+        all_anchors: List[Dict[str, Any]] = []
+        retrofit_endpoints: List[Dict[str, Any]] = []
+        auth_interceptors: List[Dict[str, Any]] = []
+        hybrid_endpoints: List[Dict[str, Any]] = []
+        base_url_candidates: Set[str] = set()
+        url_candidates: Set[str] = set()
 
-    # Seed URL candidates from triage DEX strings
-    if isinstance(triage.get("android"), dict):
-        dex_strings = (triage["android"].get("dex") or {}).get("interesting_strings") or []
-        for s in dex_strings:
-            for um in URL_LITERAL_RE.findall(s):
-                cleaned_u = _clean_extracted_url(um)
-                if cleaned_u and not _is_noisy_url(cleaned_u):
-                    url_candidates.add(cleaned_u)
+        # Seed URL candidates from triage DEX strings
+        if isinstance(triage.get("android"), dict):
+            dex_strings = (triage["android"].get("dex") or {}).get("interesting_strings") or []
+            for s in dex_strings:
+                if len(url_candidates) >= 2000:
+                    break
+                for um in URL_LITERAL_RE.finditer(s):
+                    cleaned_u = _clean_extracted_url(um.group(0))
+                    if cleaned_u and not _is_noisy_url(cleaned_u):
+                        url_candidates.add(cleaned_u)
+                        if len(url_candidates) >= 2000:
+                            break
 
-    anchor_seq = 1
-    indexed_files_count = 0
-    third_party_files_count = 0
-    fts_indexed_count = 0
+        anchor_seq = 1
+        indexed_files_count = 0
+        third_party_files_count = 0
+        fts_indexed_count = 0
 
-    for abs_p, rel_p, origin in sources_to_index:
-        ext = abs_p.suffix.lower()
-        is_tp = (origin == "decompiled") and is_third_party_path(rel_p, app_package=app_package)
-        size = abs_p.stat().st_size
-        fid = _register_file(abs_p, rel_p, origin, ext.lstrip(".") or "text", is_tp, size)
+        for abs_p, rel_p, origin in sources_to_index:
+            ext = abs_p.suffix.lower()
+            is_tp = (origin == "decompiled") and is_third_party_path(rel_p, app_package=app_package)
+            size = abs_p.stat().st_size
+            fid = _register_file(abs_p, rel_p, origin, ext.lstrip(".") or "text", is_tp, size)
 
-        if is_tp:
-            third_party_files_count += 1
+            if is_tp:
+                third_party_files_count += 1
+                conn.execute(
+                    "INSERT OR REPLACE INTO files(file_id, rel_path, abs_path, kind, is_third_party, lines, size) "
+                    "VALUES (?, ?, ?, ?, 1, 0, ?)",
+                    (fid, rel_p, str(abs_p.resolve()), ext.lstrip(".") or "text", size),
+                )
+                continue
+
+            try:
+                text = abs_p.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            lines = text.splitlines()
+            indexed_files_count += 1
+
             conn.execute(
                 "INSERT OR REPLACE INTO files(file_id, rel_path, abs_path, kind, is_third_party, lines, size) "
-                "VALUES (?, ?, ?, ?, 1, 0, ?)",
-                (fid, rel_p, str(abs_p.resolve()), ext.lstrip(".") or "text", size),
+                "VALUES (?, ?, ?, ?, 0, ?, ?)",
+                (fid, rel_p, str(abs_p.resolve()), ext.lstrip(".") or "text", len(lines), size),
             )
-            continue
 
-        try:
-            text = abs_p.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            continue
-        lines = text.splitlines()
-        indexed_files_count += 1
+            # Full-text index only first-party code / hybrid scripts / XML configs
+            if fts5_enabled:
+                conn.execute(
+                    "INSERT INTO code_fts(file_id, rel_path, content) VALUES (?, ?, ?)",
+                    (fid, rel_p, text),
+                )
+            else:
+                conn.execute(
+                    "INSERT OR REPLACE INTO code_plain(file_id, rel_path, content) VALUES (?, ?, ?)",
+                    (fid, rel_p, text),
+                )
+            fts_indexed_count += 1
 
-        conn.execute(
-            "INSERT OR REPLACE INTO files(file_id, rel_path, abs_path, kind, is_third_party, lines, size) "
-            "VALUES (?, ?, ?, ?, 0, ?, ?)",
-            (fid, rel_p, str(abs_p.resolve()), ext.lstrip(".") or "text", len(lines), size),
-        )
+            # Extract base URLs & general URLs
+            for bm in BASE_URL_RE.finditer(text):
+                u = _clean_extracted_url(bm.group(1) or bm.group(2) or "")
+                if u and not _is_noisy_url(u):
+                    base_url_candidates.add(u)
+                    if len(url_candidates) < 2000:
+                        url_candidates.add(u)
+            if len(url_candidates) < 2000:
+                for um in URL_LITERAL_RE.finditer(text):
+                    cleaned_u = _clean_extracted_url(um.group(0))
+                    if cleaned_u and not _is_noisy_url(cleaned_u):
+                        url_candidates.add(cleaned_u)
+                        if len(url_candidates) >= 2000:
+                            break
 
-        # Full-text index only first-party code / hybrid scripts / XML configs
-        if fts5_enabled:
-            conn.execute(
-                "INSERT INTO code_fts(file_id, rel_path, content) VALUES (?, ?, ?)",
-                (fid, rel_p, text),
-            )
-        else:
-            conn.execute(
-                "INSERT OR REPLACE INTO code_plain(file_id, rel_path, content) VALUES (?, ?, ?)",
-                (fid, rel_p, text),
-            )
-        fts_indexed_count += 1
-
-        # Extract base URLs & general URLs
-        for bm in BASE_URL_RE.finditer(text):
-            u = _clean_extracted_url(bm.group(1) or bm.group(2) or "")
-            if u and not _is_noisy_url(u):
-                base_url_candidates.add(u)
-                url_candidates.add(u)
-        for um in URL_LITERAL_RE.findall(text):
-            cleaned_u = _clean_extracted_url(um)
-            if cleaned_u and not _is_noisy_url(cleaned_u) and len(url_candidates) < 2000:
-                url_candidates.add(cleaned_u)
-
-        # Extract anchors line-by-line
-        if ext in CODE_EXTENSIONS:
-            for line_no, line in enumerate(lines, start=1):
-                for kind, rx, domain in ANCHOR_RULES:
-                    m = rx.search(line)
-                    if not m:
-                        continue
-                    # Pick most informative non-empty capture group as symbol
-                    sym = next((g for g in m.groups()[1:] if g), None) or m.group(1) or m.group(0)
-                    sym = sym.strip()[:120]
-                    detail = line.strip()[:240]
-                    aid = f"A{anchor_seq:05d}"
-                    anchor_seq += 1
-                    anc_rec = {
-                        "anchor_id": aid,
-                        "file_id": fid,
-                        "rel_path": rel_p,
-                        "kind": kind,
-                        "domain": domain,
-                        "symbol": sym,
-                        "detail": detail,
-                        "line_no": line_no,
-                    }
-                    all_anchors.append(anc_rec)
-                    conn.execute(
-                        "INSERT INTO anchors(anchor_id, file_id, rel_path, kind, domain, symbol, detail, line_no) "
-                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                        (aid, fid, rel_p, kind, domain, sym, detail, line_no),
-                    )
-                    if kind == "http_interceptor":
-                        low_text = text.lower()
-                        auth_hints = [
-                            kw for kw in ("authorization", "x-sign", "signature", "token", "hmac", "nonce", "timestamp")
-                            if kw in low_text
-                        ]
-                        auth_interceptors.append(
-                            {
-                                "file_id": fid,
-                                "rel_path": rel_p,
-                                "line_no": line_no,
-                                "detail": detail,
-                                "auth_sign_hints": auth_hints,
-                            }
-                        )
-
-            # Retrofit annotations (Java / Kotlin)
-            if ext in (".java", ".kt"):
-                eps, ep_anchors = extract_retrofit_endpoints(text, lines, fid, rel_p)
-                retrofit_endpoints.extend(eps)
-                for ea in ep_anchors:
-                    aid = f"A{anchor_seq:05d}"
-                    anchor_seq += 1
-                    ea["anchor_id"] = aid
-                    all_anchors.append(ea)
-                    conn.execute(
-                        "INSERT INTO anchors(anchor_id, file_id, rel_path, kind, domain, symbol, detail, line_no) "
-                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                        (aid, fid, rel_p, ea["kind"], ea["domain"], ea["symbol"], ea["detail"], ea["line_no"]),
-                    )
-
-            # Hybrid JS/TS/Bundle endpoint candidates
-            if ext in HYBRID_JS_EXTENSIONS:
+            # Extract anchors line-by-line
+            if ext in CODE_EXTENSIONS:
                 for line_no, line in enumerate(lines, start=1):
-                    for hm in HYBRID_REQ_URL_RE.finditer(line):
-                        ep_u = _clean_extracted_url(hm.group(1))
-                        if ep_u and not _is_noisy_url(ep_u):
-                            hybrid_endpoints.append(
+                    for kind, rx, domain in ANCHOR_RULES:
+                        m = rx.search(line)
+                        if not m:
+                            continue
+                        # Pick most informative non-empty capture group as symbol
+                        sym = next((g for g in m.groups()[1:] if g), None) or m.group(1) or m.group(0)
+                        sym = sym.strip()[:120]
+                        detail = line.strip()[:240]
+                        aid = f"A{anchor_seq:05d}"
+                        anchor_seq += 1
+                        anc_rec = {
+                            "anchor_id": aid,
+                            "file_id": fid,
+                            "rel_path": rel_p,
+                            "kind": kind,
+                            "domain": domain,
+                            "symbol": sym,
+                            "detail": detail,
+                            "line_no": line_no,
+                        }
+                        all_anchors.append(anc_rec)
+                        conn.execute(
+                            "INSERT INTO anchors(anchor_id, file_id, rel_path, kind, domain, symbol, detail, line_no) "
+                            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                            (aid, fid, rel_p, kind, domain, sym, detail, line_no),
+                        )
+                        if kind == "http_interceptor":
+                            low_text = text.lower()
+                            auth_hints = [
+                                kw for kw in ("authorization", "x-sign", "signature", "token", "hmac", "nonce", "timestamp")
+                                if kw in low_text
+                            ]
+                            auth_interceptors.append(
                                 {
-                                    "url_or_path": ep_u,
                                     "file_id": fid,
                                     "rel_path": rel_p,
                                     "line_no": line_no,
+                                    "detail": detail,
+                                    "auth_sign_hints": auth_hints,
                                 }
                             )
 
-    now_iso = _dt.datetime.now(_dt.timezone.utc).isoformat()
-    meta_rows = [
-        ("schema_version", "1"),
-        ("built_at", now_iso),
-        ("fts5_enabled", "1" if fts5_enabled else "0"),
-        ("package_name", app_package),
-        ("decompiled_root", decompiled_root_str),
-        ("out_dir", str(out_dir)),
-    ]
-    conn.executemany("INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)", meta_rows)
-    conn.commit()
-    conn.close()
+                # Retrofit annotations (Java / Kotlin)
+                if ext in (".java", ".kt"):
+                    eps, ep_anchors = extract_retrofit_endpoints(text, lines, fid, rel_p)
+                    retrofit_endpoints.extend(eps)
+                    for ea in ep_anchors:
+                        aid = f"A{anchor_seq:05d}"
+                        anchor_seq += 1
+                        ea["anchor_id"] = aid
+                        all_anchors.append(ea)
+                        conn.execute(
+                            "INSERT INTO anchors(anchor_id, file_id, rel_path, kind, domain, symbol, detail, line_no) "
+                            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                            (aid, fid, rel_p, ea["kind"], ea["domain"], ea["symbol"], ea["detail"], ea["line_no"]),
+                        )
+
+                # Hybrid JS/TS/Bundle endpoint candidates
+                if ext in HYBRID_JS_EXTENSIONS:
+                    for line_no, line in enumerate(lines, start=1):
+                        for hm in HYBRID_REQ_URL_RE.finditer(line):
+                            ep_u = _clean_extracted_url(hm.group(1))
+                            if ep_u and not _is_noisy_url(ep_u):
+                                hybrid_endpoints.append(
+                                    {
+                                        "url_or_path": ep_u,
+                                        "file_id": fid,
+                                        "rel_path": rel_p,
+                                        "line_no": line_no,
+                                    }
+                                )
+
+        now_iso = _dt.datetime.now(_dt.timezone.utc).isoformat()
+        meta_rows = [
+            ("schema_version", "1"),
+            ("built_at", now_iso),
+            ("fts5_enabled", "1" if fts5_enabled else "0"),
+            ("package_name", app_package),
+            ("decompiled_root", decompiled_root_str),
+            ("out_dir", str(out_dir)),
+        ]
+        conn.executemany("INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)", meta_rows)
+        conn.commit()
+        conn.close()
+        conn = None
+        os.replace(tmp_db_path, db_path)
+    except Exception:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+        try:
+            tmp_db_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
     # Save updated file_index.json
     file_index_doc["next_id"] = next_id
