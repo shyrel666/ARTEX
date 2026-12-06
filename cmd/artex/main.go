@@ -50,7 +50,15 @@ func main() {
 	os.Exit(run())
 }
 
+func applyDefaultProcessEnv() {
+	if _, ok := os.LookupEnv("NORMA_RIPGREP_NO_INSTALL"); !ok {
+		_ = os.Setenv("NORMA_RIPGREP_NO_INSTALL", "1")
+	}
+}
+
 func run() int {
+	applyDefaultProcessEnv()
+
 	var (
 		addr    = flag.String("addr", ":8787", "HTTP listen address")
 		dataDir = flag.String("data", filepath.Join(config.BaseDir(), "data"), "data directory for SQLite stores (default: data/ next to the executable)")

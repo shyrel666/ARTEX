@@ -243,7 +243,9 @@ func (s *Server) authChangePassword(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := bcrypt.CompareHashAndPassword([]byte(hash), []byte(req.OldPassword)); err != nil {
-		writeErr(w, 401, "当前密码错误")
+		// 403 而非 401：前端将任意 401 视为会话失效并清 token 跳转 /login；
+		// 旧密码输错是有效会话内的校验失败，应保持登录态并提示错误。
+		writeErr(w, 403, "当前密码错误")
 		return
 	}
 	newHash, err := bcrypt.GenerateFromPassword([]byte(req.NewPassword), bcrypt.DefaultCost)

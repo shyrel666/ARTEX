@@ -136,9 +136,15 @@ func tokenize(s string) ([]tok, error) {
 //   and_expr = atom    (AND atom)*
 //   atom     = FIELD | BARE | '(' expr ')'
 
+const (
+	dslMaxLen   = 4096
+	dslMaxDepth = 32
+)
+
 type dslParser struct {
 	tokens []tok
 	pos    int
+	depth  int
 }
 
 func (p *dslParser) peek() tok {
@@ -201,8 +207,13 @@ func (p *dslParser) parseAtom() (*astNode, error) {
 		p.consume()
 		return leafNode(*t.expr), nil
 	case tkLP:
+		if p.depth >= dslMaxDepth {
+			return nil, fmt.Errorf("DSL 语法错误：括号嵌套过深（最多 %d 层）", dslMaxDepth)
+		}
+		p.depth++
 		p.consume()
 		node, err := p.parseOr()
+		p.depth--
 		if err != nil {
 			return nil, err
 		}
@@ -233,6 +244,9 @@ func (p *dslParser) parseAtom() (*astNode, error) {
 func ParseDSL(s string) (*astNode, error) {
 	if strings.TrimSpace(s) == "" {
 		return nil, nil
+	}
+	if len(s) > dslMaxLen {
+		return nil, fmt.Errorf("DSL 查询过长（最多 %d 字节）", dslMaxLen)
 	}
 	tokens, err := tokenize(s)
 	if err != nil {
@@ -288,7 +302,9 @@ func (b *whereBuilder) build(node *astNode) (string, error) {
 			}
 			parts = append(parts, "("+clause+")")
 		}
-		return strings.Join(parts, " OR "), nil
+		// Wrap disjunction so caller-appended AND clauses (type filter, task scope)
+		// bind outside the entire OR rather than only its last branch.
+		return "(" + strings.Join(parts, " OR ") + ")", nil
 	case "leaf":
 		return b.buildLeaf(*node.expr)
 	}
@@ -318,7 +334,14 @@ func (b *whereBuilder) buildLeaf(e Expr) (string, error) {
 		if err != nil {
 			return "", fmt.Errorf("task_id 需要整数值: %s", e.Value)
 		}
-		return b.next(n) + " = ANY(task_ids)", nil
+		switch e.Op {
+		case "=", "==":
+			return b.next(n) + " = ANY(task_ids)", nil
+		case "!=":
+			return "NOT (" + b.next(n) + " = ANY(task_ids))", nil
+		default:
+			return "", fmt.Errorf("字段 %s 不支持运算符 %s", f, e.Op)
+		}
 	}
 
 	// company_id: exact integer
@@ -327,7 +350,14 @@ func (b *whereBuilder) buildLeaf(e Expr) (string, error) {
 		if err != nil {
 			return "", fmt.Errorf("company_id 需要整数值: %s", e.Value)
 		}
-		return "company_id = " + b.next(n), nil
+		switch e.Op {
+		case "=", "==":
+			return "company_id = " + b.next(n), nil
+		case "!=":
+			return "company_id IS DISTINCT FROM " + b.next(n), nil
+		default:
+			return "", fmt.Errorf("字段 %s 不支持运算符 %s", f, e.Op)
+		}
 	}
 
 	// numeric fields
@@ -342,6 +372,9 @@ func (b *whereBuilder) buildLeaf(e Expr) (string, error) {
 		}
 		if op != "=" && op != "!=" && op != ">" && op != ">=" && op != "<" && op != "<=" {
 			return "", fmt.Errorf("字段 %s 不支持运算符 %s", f, e.Op)
+		}
+		if op == "!=" {
+			op = "IS DISTINCT FROM"
 		}
 		return fmt.Sprintf("%s %s %s", col, op, b.next(n)), nil
 	}
@@ -369,7 +402,7 @@ func (b *whereBuilder) buildLeaf(e Expr) (string, error) {
 		case "==":
 			return col + " = " + b.next(e.Value), nil
 		case "!=":
-			return col + " NOT ILIKE " + b.next("%"+e.Value+"%"), nil
+			return "(" + col + " IS NULL OR " + col + " NOT ILIKE " + b.next("%"+e.Value+"%") + ")", nil
 		default:
 			return "", fmt.Errorf("字符串字段 %s 不支持运算符 %s", f, e.Op)
 		}

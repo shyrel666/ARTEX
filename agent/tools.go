@@ -976,6 +976,45 @@ func (t *ToolSet) listFacts() actool.CoreTool {
 		})
 }
 
+// toolPageMax is the largest page an agent list tool will return or allocate.
+const toolPageMax = 100
+
+// toolOffsetMax bounds a model-supplied SQL offset to prevent runaway scans.
+const toolOffsetMax = 1_000_000
+
+// toolPageIndexMax bounds page numbers so (page-1)*pageSize cannot overflow.
+const toolPageIndexMax = 10_000
+
+func clampToolLimit(n, def int) int {
+	if n <= 0 {
+		return def
+	}
+	if n > toolPageMax {
+		return toolPageMax
+	}
+	return n
+}
+
+func clampToolOffset(n int) int {
+	if n < 0 {
+		return 0
+	}
+	if n > toolOffsetMax {
+		return toolOffsetMax
+	}
+	return n
+}
+
+func clampToolPage(n int) int {
+	if n <= 0 {
+		return 1
+	}
+	if n > toolPageIndexMax {
+		return toolPageIndexMax
+	}
+	return n
+}
+
 // factSummaryMax caps a fact summary in list_facts output. Facts carry one-line
 // conclusions, but nothing enforces brevity; a runaway summary must not bloat a
 // whole page. Full text stays available via node_detail(id).
@@ -1995,7 +2034,7 @@ func (t *ToolSet) listWorkerTraces() actool.CoreTool {
 			"只列已执行的(running/done/exhausted/blocked/stopped)，不含还没跑的 open。注意：你的任务边界仍是你领到的那条意图，看别的 work 只为复用观察/避免重复劳动。",
 		obj(map[string]any{
 			"q":     str("按 summary 关键字过滤（可选）"),
-			"limit": intp("返回上限，默认 50（可选）"),
+			"limit": intp("返回上限，默认 50，最大 100（可选）"),
 		}),
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {
@@ -2003,10 +2042,7 @@ func (t *ToolSet) listWorkerTraces() actool.CoreTool {
 				Limit int    `json:"limit"`
 			}
 			_ = json.Unmarshal(in, &a)
-			limit := a.Limit
-			if limit <= 0 {
-				limit = 50
-			}
+			limit := clampToolLimit(a.Limit, 50)
 			all, err := t.ts.ListByKindWithSources(db.KindIntent, 500)
 			if err != nil {
 				return actool.Errorf(err.Error()), nil

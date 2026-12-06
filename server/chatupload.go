@@ -2,6 +2,7 @@ package server
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -12,8 +13,12 @@ import (
 	"github.com/Autumn-27/artex/db"
 )
 
-// maxChatUpload caps a single chat-attachment upload request (memory + spill).
-const maxChatUpload = 512 << 20 // 512 MiB
+const (
+	// maxChatUpload caps a single chat-attachment upload request (memory + spill).
+	maxChatUpload = 512 << 20 // 512 MiB
+	// maxUploadNameTries bounds the name-1, name-2, … search against runaway loops.
+	maxUploadNameTries = 10000
+)
 
 // safeChatID guards the {id} path segment against traversal — task ids are numeric,
 // session ids are alnum/_/- ; anything with "/" or ".." is rejected.
@@ -95,8 +100,15 @@ func (s *Server) chatUpload(w http.ResponseWriter, r *http.Request) {
 		if name == "" || name == "." || name == ".." || strings.ContainsAny(name, `/\`) {
 			continue
 		}
-		dest := uniqueUploadPath(dir, name)
-		if err := saveUpload(hdr, dest, os.Create); err != nil {
+		dest, err := uniqueUploadPath(dir, name)
+		if err != nil {
+			writeErr(w, 500, "保存失败: "+err.Error())
+			return
+		}
+		createExcl := func(p string) (*os.File, error) {
+			return os.OpenFile(p, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+		}
+		if err := saveUpload(hdr, dest, createExcl); err != nil {
 			writeErr(w, 500, "保存失败: "+err.Error())
 			return
 		}
@@ -108,19 +120,38 @@ func (s *Server) chatUpload(w http.ResponseWriter, r *http.Request) {
 
 // uniqueUploadPath returns dir/name, or dir/name-1, dir/name-2… when it already exists,
 // so re-uploading the same filename never clobbers a prior attachment.
-func uniqueUploadPath(dir, name string) string {
-	dest := filepath.Join(dir, name)
-	if _, err := os.Stat(dest); os.IsNotExist(err) {
-		return dest
+func uniqueUploadPath(dir, name string) (string, error) {
+	return uniqueUploadPathLimit(dir, name, maxUploadNameTries)
+}
+
+func uniqueUploadPathLimit(dir, name string, maxTries int) (string, error) {
+	if dest, ok, err := uploadPathFree(filepath.Join(dir, name)); err != nil || ok {
+		return dest, err
 	}
 	ext := filepath.Ext(name)
 	stem := strings.TrimSuffix(name, ext)
-	for i := 1; ; i++ {
+	for i := 1; i <= maxTries; i++ {
 		cand := filepath.Join(dir, fmt.Sprintf("%s-%d%s", stem, i, ext))
-		if _, err := os.Stat(cand); os.IsNotExist(err) {
-			return cand
+		dest, ok, err := uploadPathFree(cand)
+		if err != nil || ok {
+			return dest, err
 		}
 	}
+	return "", fmt.Errorf("无法为上传文件 %q 分配可用文件名（超过 %d 次冲突）", name, maxTries)
+}
+
+// uploadPathFree reports whether path can be created. ok is false when a file
+// or symlink (including a dangling one) is already present. Any other Lstat
+// error is returned immediately so callers stop instead of spinning.
+func uploadPathFree(path string) (dest string, ok bool, err error) {
+	_, err = os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return path, true, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	return "", false, nil
 }
 
 // composeAgentMessage appends an attachment manifest to the user's message so the agent

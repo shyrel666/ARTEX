@@ -29,6 +29,7 @@ import (
 	"github.com/Autumn-27/norma/compaction"
 	"github.com/Autumn-27/norma/llm"
 	acperm "github.com/Autumn-27/norma/permission"
+	actool "github.com/Autumn-27/norma/tool"
 	"github.com/Autumn-27/norma/transcript"
 	"golang.org/x/net/idna"
 )
@@ -140,6 +141,10 @@ func compactionConfig(windowTokens int) *compaction.Config {
 	return &compaction.Config{ContextWindow: windowTokens}
 }
 
+// defaultOpenAIResponsesModel is the default model used for openai-responses
+// when none is explicitly configured (OpenAI retires gpt-5 on 2026-12-11).
+const defaultOpenAIResponsesModel = "gpt-6.2-sol"
+
 // FromEnv resolves the LLM provider config:
 //
 //	ARTEX_LLM_PROVIDER = anthropic|openai (default: inferred from keys)
@@ -181,7 +186,7 @@ func FromEnv() (Config, bool) {
 		c.Format = llm.FormatOpenAIResponses
 		c.APIKey = oaiKey
 		if c.Model == "" {
-			c.Model = "gpt-5"
+			c.Model = defaultOpenAIResponsesModel
 		}
 	default:
 		c.Format = llm.FormatAnthropic
@@ -221,7 +226,7 @@ func ConfigFrom(provider, model, baseURL, apiKey, proxy string) Config {
 		// provider appends "/responses"; tolerate a full endpoint URL.
 		c.BaseURL = strings.TrimRight(strings.TrimSuffix(c.BaseURL, "/responses"), "/")
 		if c.Model == "" {
-			c.Model = "gpt-5"
+			c.Model = defaultOpenAIResponsesModel
 		}
 	default:
 		c.Format = llm.FormatAnthropic
@@ -568,12 +573,14 @@ func TestConnection(ctx context.Context, c Config) (time.Duration, string, error
 	// "已中断/length/resume" 一团糟。给足预算让它把 OK 干净吐完(finish=stop)。
 	// EscalateMaxTokens 保持 false:不因截断而抬额重试,避免 resume 循环空烧。
 	reply, err := agentcore.Run(ctx, agentcore.Options{
-		Provider:       prov,
-		SystemPrompt:   []string{"你是连接测试。直接输出两个字符 OK 即可，不要思考、不要解释、不要别的。"},
-		PermissionMode: acperm.ModeBypass,
-		MaxTurns:       1,
-		MaxTokens:      8192,
-		NonStreaming:   !c.Stream, // 用该 profile 的真实收发模式做连接测试
+		Provider:               prov,
+		SystemPrompt:           []string{"你是连接测试。直接输出两个字符 OK 即可，不要思考、不要解释、不要别的。"},
+		Tools:                  []actool.CoreTool{}, // 显式非 nil 空切片，避免 SDK 自动注入 DefaultTools
+		PermissionMode:         acperm.ModeBypass,
+		DisableBackgroundTasks: true, // 禁止注入 TaskOutput/TaskStop/TaskList/Monitor
+		MaxTurns:               1,
+		MaxTokens:              8192,
+		NonStreaming:           !c.Stream, // 用该 profile 的真实收发模式做连接测试
 	}, "ping")
 	lat := time.Since(start)
 	if err != nil {
