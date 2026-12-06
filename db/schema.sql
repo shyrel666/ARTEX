@@ -127,6 +127,7 @@ CREATE TABLE IF NOT EXISTS company_scope (
     net        CIDR,
     value      TEXT,
     raw        TEXT NOT NULL,
+    source     TEXT NOT NULL DEFAULT 'manual' CONSTRAINT ck_company_scope_source CHECK (source IN ('manual','agent')),
     reason     TEXT,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     CONSTRAINT uq_sv2_domain UNIQUE (company_id, domain),
@@ -139,6 +140,10 @@ CREATE TABLE IF NOT EXISTS company_scope (
 );
 -- Existing installations need the new text payload and expanded kind check.
 ALTER TABLE company_scope ADD COLUMN IF NOT EXISTS value TEXT;
+ALTER TABLE company_scope ADD COLUMN IF NOT EXISTS source TEXT NOT NULL DEFAULT 'manual';
+ALTER TABLE company_scope DROP CONSTRAINT IF EXISTS ck_company_scope_source;
+ALTER TABLE company_scope ADD CONSTRAINT ck_company_scope_source
+    CHECK (source IN ('manual','agent'));
 ALTER TABLE company_scope DROP CONSTRAINT IF EXISTS company_scope_kind_check;
 ALTER TABLE company_scope ADD CONSTRAINT company_scope_kind_check
     CHECK (kind IN ('domain','ip','cidr','icp','keyword'));
@@ -536,6 +541,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     timeout_seconds INTEGER NOT NULL DEFAULT 0,
     plan_heartbeat_seconds INTEGER NOT NULL DEFAULT 300,
     coverage_enabled BOOLEAN NOT NULL DEFAULT true,
+    strict_scope   BOOLEAN NOT NULL DEFAULT false,
     pinned_at      TIMESTAMPTZ,
     first_run_at   TIMESTAMPTZ,
     deadline_at    TIMESTAMPTZ,
@@ -558,6 +564,8 @@ ALTER TABLE tasks ADD COLUMN IF NOT EXISTS queued BOOLEAN NOT NULL DEFAULT false
 -- 给 agent 开放 add_task_scope/list_untested_assets;false=全部关闭(见 task_scope.go)。
 -- 存量任务默认 true 保持原行为;company 关联(task_scope kind=company)不受此开关影响。
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS coverage_enabled BOOLEAN NOT NULL DEFAULT true;
+-- 严格测试范围门禁开关;补旧库。默认 false，存量任务与非严格任务保持原行为。
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS strict_scope BOOLEAN NOT NULL DEFAULT false;
 -- queued_at makes admission FIFO reflect the actual enqueue order rather than the
 -- task creation order. queue_mode distinguishes first bootstrap from resuming an
 -- exploration that already owns goals/history.
@@ -632,12 +640,14 @@ CREATE TABLE IF NOT EXISTS task_templates (
     category_id     BIGINT REFERENCES task_categories(id) ON DELETE SET NULL,
     -- 预设的任务级拦截/允许规则快照(AssetInterceptRuleInput 数组)；应用模板时灌进新任务。
     intercept_rules JSONB NOT NULL DEFAULT '[]',
+    strict_scope    BOOLEAN NOT NULL DEFAULT false,
     created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at  TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 -- 补旧库(已发版,加列带 IF NOT EXISTS)。
 ALTER TABLE task_templates ADD COLUMN IF NOT EXISTS category_id BIGINT REFERENCES task_categories(id) ON DELETE SET NULL;
 ALTER TABLE task_templates ADD COLUMN IF NOT EXISTS intercept_rules JSONB NOT NULL DEFAULT '[]';
+ALTER TABLE task_templates ADD COLUMN IF NOT EXISTS strict_scope BOOLEAN NOT NULL DEFAULT false;
 CREATE INDEX IF NOT EXISTS idx_task_templates_updated ON task_templates(updated_at DESC, id DESC);
 DROP TRIGGER IF EXISTS trg_task_templates_upd ON task_templates;
 CREATE TRIGGER trg_task_templates_upd BEFORE UPDATE ON task_templates
@@ -853,6 +863,7 @@ CREATE TABLE IF NOT EXISTS mcp_servers (
     url             TEXT,
     enabled         BOOLEAN NOT NULL DEFAULT true,
     insecure        BOOLEAN NOT NULL DEFAULT false,  -- http: 跳过 TLS 证书校验(自签证书场景, issue #108)
+    allow_in_strict_scope BOOLEAN NOT NULL DEFAULT false, -- 严格范围模式下是否显式放行远端 HTTP/SSE MCP
     timeout_seconds INTEGER NOT NULL DEFAULT 0,      -- 0=沿用传输默认(零漂移); 显式配置范围 [10, 1800]
     created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at      TIMESTAMPTZ NOT NULL DEFAULT now()
@@ -864,6 +875,7 @@ ALTER TABLE mcp_servers ADD CONSTRAINT mcp_servers_transport_check
     CHECK (transport IN ('stdio','http','sse'));
 -- 旧库补列(schema.sql 每次启动都会 Exec)。
 ALTER TABLE mcp_servers ADD COLUMN IF NOT EXISTS insecure BOOLEAN NOT NULL DEFAULT false;
+ALTER TABLE mcp_servers ADD COLUMN IF NOT EXISTS allow_in_strict_scope BOOLEAN NOT NULL DEFAULT false;
 ALTER TABLE mcp_servers ADD COLUMN IF NOT EXISTS timeout_seconds INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE mcp_servers DROP CONSTRAINT IF EXISTS mcp_servers_timeout_seconds_check;
 ALTER TABLE mcp_servers ADD CONSTRAINT mcp_servers_timeout_seconds_check
@@ -1278,7 +1290,7 @@ CREATE TABLE IF NOT EXISTS asset_intercept_rules (
     id          BIGSERIAL PRIMARY KEY,
     enabled     BOOLEAN NOT NULL DEFAULT true,
     kind        TEXT NOT NULL CHECK (kind IN (
-                    'exact_domain', 'exact_ip', 'exact_url',
+                    'exact_domain', 'suffix_domain', 'exact_ip', 'exact_url',
                     'fuzzy_domain', 'fuzzy_ip', 'fuzzy_url',
                     'cidr')),
     pattern     TEXT NOT NULL,
@@ -1287,6 +1299,12 @@ CREATE TABLE IF NOT EXISTS asset_intercept_rules (
     created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+ALTER TABLE asset_intercept_rules DROP CONSTRAINT IF EXISTS asset_intercept_rules_kind_check;
+ALTER TABLE asset_intercept_rules ADD CONSTRAINT asset_intercept_rules_kind_check
+    CHECK (kind IN (
+        'exact_domain', 'suffix_domain', 'exact_ip', 'exact_url',
+        'fuzzy_domain', 'fuzzy_ip', 'fuzzy_url',
+        'cidr'));
 CREATE INDEX IF NOT EXISTS idx_asset_intercept_enabled ON asset_intercept_rules(enabled);
 DROP TRIGGER IF EXISTS trg_asset_intercept_rules_upd ON asset_intercept_rules;
 CREATE TRIGGER trg_asset_intercept_rules_upd BEFORE UPDATE ON asset_intercept_rules
@@ -1306,7 +1324,7 @@ CREATE TABLE IF NOT EXISTS task_intercept_rules (
     enabled     BOOLEAN NOT NULL DEFAULT true,
     action      TEXT NOT NULL DEFAULT 'block' CHECK (action IN ('block','allow')),
     kind        TEXT NOT NULL CHECK (kind IN (
-                    'exact_domain', 'exact_ip', 'exact_url',
+                    'exact_domain', 'suffix_domain', 'exact_ip', 'exact_url',
                     'fuzzy_domain', 'fuzzy_ip', 'fuzzy_url',
                     'cidr')),
     pattern     TEXT NOT NULL,
@@ -1317,6 +1335,12 @@ CREATE TABLE IF NOT EXISTS task_intercept_rules (
 CREATE INDEX IF NOT EXISTS idx_task_intercept_task ON task_intercept_rules(task_id);
 -- 补旧库(本会话早前建过该表、无 action 列)：加列(带 IF NOT EXISTS)。
 ALTER TABLE task_intercept_rules ADD COLUMN IF NOT EXISTS action TEXT NOT NULL DEFAULT 'block';
+ALTER TABLE task_intercept_rules DROP CONSTRAINT IF EXISTS task_intercept_rules_kind_check;
+ALTER TABLE task_intercept_rules ADD CONSTRAINT task_intercept_rules_kind_check
+    CHECK (kind IN (
+        'exact_domain', 'suffix_domain', 'exact_ip', 'exact_url',
+        'fuzzy_domain', 'fuzzy_ip', 'fuzzy_url',
+        'cidr'));
 DROP TRIGGER IF EXISTS trg_task_intercept_rules_upd ON task_intercept_rules;
 CREATE TRIGGER trg_task_intercept_rules_upd BEFORE UPDATE ON task_intercept_rules
     FOR EACH ROW EXECUTE FUNCTION set_updated_at();

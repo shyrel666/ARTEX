@@ -13,6 +13,8 @@ func TestHostOnly(t *testing.T) {
 		"example.com:443": "example.com",
 		"example.com":     "example.com",
 		"10.0.0.1:8080":   "10.0.0.1",
+		"[::1]":           "::1",
+		"[::1]:8443":      "::1",
 	}
 	for in, want := range cases {
 		if got := hostOnly(in); got != want {

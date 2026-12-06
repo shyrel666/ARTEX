@@ -824,17 +824,18 @@ type MCPServer struct {
 	Env            json.RawMessage `json:"env"`
 	URL            string          `json:"url,omitempty"`
 	Enabled        bool            `json:"enabled"`
-	Insecure       bool            `json:"insecure"`        // http: skip TLS cert verification (self-signed servers, issue #108)
-	TimeoutSeconds int             `json:"timeout_seconds"` // 0 = transport default; custom range [10, 1800]
-	Tools          []string        `json:"tools,omitempty"` // cached tool names (mcp_tools_cache)
+	Insecure           bool            `json:"insecure"`              // http: skip TLS cert verification (self-signed servers, issue #108)
+	AllowInStrictScope bool            `json:"allow_in_strict_scope"` // allow remote HTTP/SSE MCP in strict_scope tasks
+	TimeoutSeconds     int             `json:"timeout_seconds"`       // 0 = transport default; custom range [10, 1800]
+	Tools              []string        `json:"tools,omitempty"`       // cached tool names (mcp_tools_cache)
 }
 
-const mcpCols = `id,name,transport,COALESCE(command,''),args,env,COALESCE(url,''),enabled,insecure,COALESCE(timeout_seconds,0)`
+const mcpCols = `id,name,transport,COALESCE(command,''),args,env,COALESCE(url,''),enabled,insecure,COALESCE(allow_in_strict_scope,false),COALESCE(timeout_seconds,0)`
 
 func scanMCP(row interface{ Scan(...any) error }) (*MCPServer, error) {
 	var m MCPServer
 	var args, env []byte
-	if err := row.Scan(&m.ID, &m.Name, &m.Transport, &m.Command, &args, &env, &m.URL, &m.Enabled, &m.Insecure, &m.TimeoutSeconds); err != nil {
+	if err := row.Scan(&m.ID, &m.Name, &m.Transport, &m.Command, &args, &env, &m.URL, &m.Enabled, &m.Insecure, &m.AllowInStrictScope, &m.TimeoutSeconds); err != nil {
 		return nil, err
 	}
 	m.Args, m.Env = json.RawMessage(args), json.RawMessage(env)
@@ -970,8 +971,8 @@ func (d *DB) SaveMCP(m *MCPServer) (int64, error) {
 	}
 	args, env := mcpArgsEnv(m)
 	var id int64
-	err := d.QueryRow(`INSERT INTO mcp_servers(name,transport,command,args,env,url,enabled,insecure,timeout_seconds) VALUES ($1,$2,NULLIF($3,''),$4,$5,NULLIF($6,''),$7,$8,$9) RETURNING id`,
-		m.Name, m.Transport, m.Command, args, env, m.URL, m.Enabled, m.Insecure, m.TimeoutSeconds).Scan(&id)
+	err := d.QueryRow(`INSERT INTO mcp_servers(name,transport,command,args,env,url,enabled,insecure,allow_in_strict_scope,timeout_seconds) VALUES ($1,$2,NULLIF($3,''),$4,$5,NULLIF($6,''),$7,$8,$9,$10) RETURNING id`,
+		m.Name, m.Transport, m.Command, args, env, m.URL, m.Enabled, m.Insecure, m.AllowInStrictScope, m.TimeoutSeconds).Scan(&id)
 	return id, err
 }
 
@@ -980,8 +981,8 @@ func updateMCP(ctx context.Context, q configRowQueryer, id int64, m *MCPServer) 
 		return err
 	}
 	args, env := mcpArgsEnv(m)
-	return q.QueryRowContext(ctx, `UPDATE mcp_servers SET name=$1,transport=$2,command=NULLIF($3,''),args=$4,env=$5,url=NULLIF($6,''),enabled=$7,insecure=$8,timeout_seconds=CASE WHEN $9 > 0 THEN $9 ELSE timeout_seconds END WHERE id=$10 RETURNING id`,
-		m.Name, m.Transport, m.Command, args, env, m.URL, m.Enabled, m.Insecure, m.TimeoutSeconds, id).Scan(&id)
+	return q.QueryRowContext(ctx, `UPDATE mcp_servers SET name=$1,transport=$2,command=NULLIF($3,''),args=$4,env=$5,url=NULLIF($6,''),enabled=$7,insecure=$8,allow_in_strict_scope=$9,timeout_seconds=CASE WHEN $10 > 0 THEN $10 ELSE timeout_seconds END WHERE id=$11 RETURNING id`,
+		m.Name, m.Transport, m.Command, args, env, m.URL, m.Enabled, m.Insecure, m.AllowInStrictScope, m.TimeoutSeconds, id).Scan(&id)
 }
 
 // PatchMCP reads and updates an existing row under a single row lock.

@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/Autumn-27/artex/scope"
 	"golang.org/x/net/publicsuffix"
 )
 
@@ -14,7 +15,10 @@ import (
 // UNIQUE(type, nkey) 去重）。子资产的 nkey 内嵌父资产的 int64 id，把层级编码进键。
 
 func DomainKey(fqdn string) string {
-	return strings.TrimSuffix(strings.ToLower(strings.TrimSpace(fqdn)), ".")
+	if dom, err := scope.NormalizeDomain(fqdn); err == nil {
+		return dom
+	}
+	return strings.TrimRight(strings.ToLower(strings.TrimSpace(fqdn)), ".")
 }
 
 func IPKey(ip string) string { return strings.TrimSpace(ip) }

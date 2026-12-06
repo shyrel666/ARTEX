@@ -261,3 +261,116 @@ func TestNormalizeAssetWriteURL(t *testing.T) {
 		t.Fatalf("distinct IPv6 interfaces or zone cases collapsed: Eth0=%q eth0=%q Eth1=%q", gotEth0, gotEth0Lower, gotEth1)
 	}
 }
+
+func TestMatchAssetInterceptRules_SuffixDomainAndFuzzyIPCase(t *testing.T) {
+	if got := AssetInterceptKindLabel("suffix_domain"); got == "suffix_domain" || got == "" {
+		t.Fatalf("AssetInterceptKindLabel(suffix_domain) = %q, want Chinese label", got)
+	}
+	cases := []struct {
+		name    string
+		r       AssetInterceptRule
+		domains []string
+		ips     []string
+		urls    []string
+		want    bool
+	}{
+		{"suffix_domain matches subdomain", rule("suffix_domain", "*.example.com", true), []string{"a.example.com"}, nil, nil, true},
+		{"suffix_domain matches deep subdomain", rule("suffix_domain", "*.example.com", true), []string{"a.b.example.com."}, nil, nil, true},
+		{"suffix_domain excludes apex", rule("suffix_domain", "*.example.com", true), []string{"example.com"}, nil, nil, false},
+		{"suffix_domain rejects substring suffix", rule("suffix_domain", "*.example.com", true), []string{"evilexample.com"}, nil, nil, false},
+		{"suffix_domain rejects trailing tld", rule("suffix_domain", "*.example.com", true), []string{"example.com.evil.test"}, nil, nil, false},
+		{"fuzzy_ip case insensitive ipv6", rule("fuzzy_ip", "2001:DB8", true), nil, []string{"2001:db8::42"}, nil, true},
+		{"exact_domain with port matches URL", rule("exact_domain", "app.example.com:8443", true), []string{"app.example.com"}, nil, []string{"https://app.example.com:8443/x"}, true},
+		{"exact_domain with port rejects other port", rule("exact_domain", "app.example.com:8443", true), []string{"app.example.com"}, nil, []string{"https://app.example.com/x"}, false},
+		{"suffix_domain with port matches URL", rule("suffix_domain", "*.example.com:8443", true), []string{"api.example.com"}, nil, []string{"https://api.example.com:8443/v1"}, true},
+		{"suffix_domain with port rejects other port", rule("suffix_domain", "*.example.com:8443", true), []string{"api.example.com"}, nil, []string{"https://api.example.com:443/v1"}, false},
+		{"cidr with port matches URL", rule("cidr", "10.0.1.0/24:8080", true), nil, []string{"10.0.1.5"}, []string{"http://10.0.1.5:8080/"}, true},
+		{"cidr with port rejects other port", rule("cidr", "10.0.1.0/24:8080", true), nil, []string{"10.0.1.5"}, []string{"http://10.0.1.5:80/"}, false},
+		{"exact_ip with port matches URL", rule("exact_ip", "10.0.1.5:8080", true), nil, []string{"10.0.1.5"}, []string{"http://10.0.1.5:8080/"}, true},
+		{"exact_ip with port rejects other port", rule("exact_ip", "10.0.1.5:8080", true), nil, []string{"10.0.1.5"}, []string{"http://10.0.1.5:9090/"}, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, _, ok := MatchAssetInterceptRules([]AssetInterceptRule{tc.r}, tc.domains, tc.ips, tc.urls)
+			if ok != tc.want {
+				t.Fatalf("MatchAssetInterceptRules(%+v) = %v, want %v", tc.r, ok, tc.want)
+			}
+		})
+	}
+}
+
+func TestStrictScopeSchemaMigrationsAndCompanySource(t *testing.T) {
+	required := []string{
+		"ALTER TABLE tasks ADD COLUMN IF NOT EXISTS strict_scope BOOLEAN NOT NULL DEFAULT false",
+		"ALTER TABLE task_templates ADD COLUMN IF NOT EXISTS strict_scope BOOLEAN NOT NULL DEFAULT false",
+		"ALTER TABLE company_scope ADD COLUMN IF NOT EXISTS source TEXT NOT NULL DEFAULT 'manual'",
+		"ck_company_scope_source",
+		"ALTER TABLE mcp_servers ADD COLUMN IF NOT EXISTS allow_in_strict_scope BOOLEAN NOT NULL DEFAULT false",
+		"asset_intercept_rules_kind_check",
+		"task_intercept_rules_kind_check",
+		"'suffix_domain'",
+	}
+	for _, snippet := range required {
+		if !containsFoldWhitespace(schemaSQL, snippet) {
+			t.Errorf("schema.sql missing expected idempotent migration snippet: %s", snippet)
+		}
+	}
+	if normalizeCompanyScopeSource("") != "manual" || normalizeCompanyScopeSource("manual") != "manual" || normalizeCompanyScopeSource("agent") != "agent" {
+		t.Fatal("unexpected normalizeCompanyScopeSource behavior")
+	}
+	// Verify DB-layer idempotency when PostgreSQL is configured.
+	d, err := Open(testDSN(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	if _, err := d.Exec(schemaSQL); err != nil {
+		t.Fatalf("re-applying schema.sql must be idempotent: %v", err)
+	}
+	strict := true
+	task, err := d.CreateTaskWithOptions("strict task", "goal", TaskCreateOptions{StrictScope: &strict})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.DeleteTask(task.ID)
+	if !task.StrictScope {
+		t.Fatal("expected created task.StrictScope == true")
+	}
+	got, err := d.GetTask(task.ID)
+	if err != nil || got == nil || !got.StrictScope {
+		t.Fatalf("GetTask strict_scope = (%+v, %v), want true", got, err)
+	}
+	if _, err := d.Assets().CreateTaskInterceptRule(task.ID, "allow", "suffix_domain", "*.example.com", "ok", true); err != nil {
+		t.Fatalf("CreateTaskInterceptRule(suffix_domain) failed: %v", err)
+	}
+}
+
+func containsFoldWhitespace(haystack, needle string) bool {
+	norm := func(s string) string {
+		var out []byte
+		inSpace := false
+		for i := 0; i < len(s); i++ {
+			c := s[i]
+			if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+				if !inSpace {
+					out = append(out, ' ')
+					inSpace = true
+				}
+				continue
+			}
+			inSpace = false
+			if c >= 'A' && c <= 'Z' {
+				c += 'a' - 'A'
+			}
+			out = append(out, c)
+		}
+		return string(out)
+	}
+	nh, nn := norm(haystack), norm(needle)
+	for i := 0; i+len(nn) <= len(nh); i++ {
+		if nh[i:i+len(nn)] == nn {
+			return true
+		}
+	}
+	return false
+}

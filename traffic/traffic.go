@@ -310,6 +310,9 @@ func hostOnly(hostport string) string {
 	if h, _, err := net.SplitHostPort(hostport); err == nil {
 		return h
 	}
+	if strings.HasPrefix(hostport, "[") && strings.HasSuffix(hostport, "]") {
+		return hostport[1 : len(hostport)-1]
+	}
 	return hostport
 }
 
@@ -369,6 +372,18 @@ func ValidateProxyURL(raw string) (*url.URL, error) {
 // the MITM proxy (go-mitmproxy writes it here on first start).
 func (t *Traffic) CACertPath() string {
 	return filepath.Join(t.dir, "_ca", "mitmproxy-ca-cert.pem")
+}
+
+// CADir returns the shared _ca directory holding the MITM root keypair so
+// per-task TaskGate proxies reuse the same CA certificate.
+func (t *Traffic) CADir() string {
+	return filepath.Join(t.dir, "_ca")
+}
+
+// UpstreamURL returns the currently configured global egress proxy URL (or nil
+// for direct dialing).
+func (t *Traffic) UpstreamURL() *url.URL {
+	return t.upstream.Load()
 }
 
 // Start runs the proxy (blocking); run in a goroutine.

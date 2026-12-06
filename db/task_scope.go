@@ -8,6 +8,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+
+	"github.com/Autumn-27/artex/scope"
 )
 
 // TaskScope is one row of a task's test scope — the coverage denominator and the
@@ -58,28 +60,32 @@ func ipToHostCIDR(ip string) string {
 }
 
 func taskScopeNetwork(value string, maskHostBits bool) (string, error) {
-	prefix, err := netip.ParsePrefix(value)
+	network, err := scope.NormalizeCIDR(value, maskHostBits)
 	if err != nil {
-		return "", fmt.Errorf("无效 ip/cidr: %s", value)
-	}
-	if prefix.Addr().Is4In6() {
-		if prefix.Bits() < 96 {
-			return "", fmt.Errorf("映射 IPv4 的前缀长度不能小于 96")
-		}
-		prefix = netip.PrefixFrom(prefix.Addr().Unmap(), prefix.Bits()-96)
-	}
-	network := prefix.Masked()
-	if prefix != network {
-		if !maskHostBits {
-			return "", fmt.Errorf("CIDR 网络地址的主机位须为零")
-		}
-		// Normalizing a manually entered host+prefix follows the same network
-		// size limits as the structured manual scope editor.
-		if _, err := ParseScopeLine(network.String()); err != nil {
-			return "", err
-		}
+		return "", err
 	}
 	return network.String(), nil
+}
+
+// taskScopeUpsertQuery builds the upsert SQL for task_scope. uq_task_scope_v2
+// excludes the source column, so manual writes monotonically upgrade existing
+// auto/agent rows to manual while auto/agent writes remain ON CONFLICT DO NOTHING
+// and can never downgrade a manual authorization.
+func taskScopeUpsertQuery(src string) string {
+	if src == "manual" {
+		return `
+INSERT INTO task_scope(task_id, kind, company_id, domain, net, value, source, reason)
+VALUES ($1,$2,$3,$4,$5::cidr,$6,$7,NULLIF($8,''))
+ON CONFLICT (task_id, kind, COALESCE(domain,''), COALESCE(net::text,''), COALESCE(company_id,0), COALESCE(value,''))
+DO UPDATE SET
+    source = 'manual',
+    reason = COALESCE(NULLIF(EXCLUDED.reason,''), task_scope.reason)
+WHERE task_scope.source <> 'manual'`
+	}
+	return `
+INSERT INTO task_scope(task_id, kind, company_id, domain, net, value, source, reason)
+VALUES ($1,$2,$3,$4,$5::cidr,$6,$7,NULLIF($8,''))
+ON CONFLICT DO NOTHING`
 }
 
 // upsertTaskScope inserts one scope row idempotently (uq_task_scope). A duplicate is
@@ -105,10 +111,7 @@ func (s *AssetStore) upsertTaskScopeResult(ts TaskScope) (bool, error) {
 	if src == "" {
 		src = "auto"
 	}
-	query := `
-INSERT INTO task_scope(task_id, kind, company_id, domain, net, value, source, reason)
-VALUES ($1,$2,$3,$4,$5::cidr,$6,$7,NULLIF($8,''))
-ON CONFLICT DO NOTHING`
+	query := taskScopeUpsertQuery(src)
 	var (
 		result sql.Result
 		err    error
@@ -271,12 +274,27 @@ func (s *AssetStore) DeleteTaskScope(taskID, scopeID int64) (bool, error) {
 
 // ListTaskScope returns all scope rows for a task.
 func (s *AssetStore) ListTaskScope(taskID int64) ([]TaskScope, error) {
-	rows, err := s.db.Query(`
+	return s.listTaskScope(taskID, false)
+}
+
+// ListManualTaskScope returns only source='manual' scope rows for this task
+// (excluding auto/agent rows and never pulling source_task_ids).
+func (s *AssetStore) ListManualTaskScope(taskID int64) ([]TaskScope, error) {
+	return s.listTaskScope(taskID, true)
+}
+
+func (s *AssetStore) listTaskScope(taskID int64, manualOnly bool) ([]TaskScope, error) {
+	query := `
 SELECT ts.id, ts.kind, COALESCE(ts.company_id,0), COALESCE(c.name,''), COALESCE(ts.domain,''),
        COALESCE(ts.net::text,''), COALESCE(ts.value,''), ts.source, COALESCE(ts.reason,'')
 FROM task_scope ts
 LEFT JOIN companies c ON c.id=ts.company_id
-WHERE ts.task_id=$1 ORDER BY ts.id`, taskID)
+WHERE ts.task_id=$1`
+	if manualOnly {
+		query += ` AND ts.source='manual'`
+	}
+	query += ` ORDER BY ts.id`
+	rows, err := s.db.Query(query, taskID)
 	if err != nil {
 		return nil, err
 	}
@@ -335,6 +353,19 @@ func (s *AssetStore) CoverageEnabled(taskID int64) bool {
 		return true
 	}
 	return enabled
+}
+
+// TaskStrictScope reports whether a task has strict_scope enabled.
+// Callers in enforcement paths should treat non-nil errors as fail-closed.
+func (s *AssetStore) TaskStrictScope(taskID int64) (bool, error) {
+	if taskID <= 0 {
+		return false, nil
+	}
+	var strict bool
+	if err := s.db.QueryRow(`SELECT COALESCE(strict_scope,false) FROM tasks WHERE id=$1 AND deleted_at IS NULL`, taskID).Scan(&strict); err != nil {
+		return false, err
+	}
+	return strict, nil
 }
 
 // taskScopeAssetMatchPredicate is the shared task_scope→assets match condition

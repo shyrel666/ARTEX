@@ -41,10 +41,95 @@ func TestTaskScopeNetwork(t *testing.T) {
 		{"::ffff:192.0.2.5/120", false, ""},
 		{"::ffff:192.0.2.0/120", false, "192.0.2.0/24"},
 		{"::ffff:192.0.2.5/128", false, "192.0.2.5/32"},
+		// Zero host bits must STILL fail width guardrails (fixes bypass where prefix == network).
+		{"0.0.0.0/0", false, ""},
+		{"0.0.0.0/0", true, ""},
+		{"10.0.0.0/8", false, ""},
+		{"10.0.0.0/8", true, ""},
+		{"192.0.0.0/15", false, ""},
+		{"192.168.0.0/16", false, "192.168.0.0/16"},
+		{"::/0", false, ""},
+		{"::/0", true, ""},
+		{"2001::/16", false, ""},
+		{"2001:db8::/32", false, "2001:db8::/32"},
+		{"::ffff:10.0.0.0/104", false, ""},
+		{"::ffff:10.0.0.0/104", true, ""},
+		{"::ffff:0:0/80", false, ""},
 	} {
 		got, err := taskScopeNetwork(tc.input, tc.mask)
 		if got != tc.want || (err != nil) != (tc.want == "") {
 			t.Errorf("taskScopeNetwork(%q, %t) = (%q, %v), want %q", tc.input, tc.mask, got, err, tc.want)
+		}
+	}
+}
+
+func TestTaskScopeUpsertQueryMonotonicManualUpgrade(t *testing.T) {
+	manualQ := taskScopeUpsertQuery("manual")
+	if !strings.Contains(manualQ, "DO UPDATE SET") || !strings.Contains(manualQ, "source = 'manual'") || !strings.Contains(manualQ, "WHERE task_scope.source <> 'manual'") {
+		t.Fatalf("manual upsert query must monotonically upgrade source to manual: %s", manualQ)
+	}
+	if !strings.Contains(manualQ, "ON CONFLICT (task_id, kind, COALESCE(domain,''), COALESCE(net::text,''), COALESCE(company_id,0), COALESCE(value,''))") {
+		t.Fatalf("manual upsert query must target uq_task_scope_v2 index expressions: %s", manualQ)
+	}
+	for _, src := range []string{"agent", "auto"} {
+		q := taskScopeUpsertQuery(src)
+		if !strings.Contains(q, "ON CONFLICT DO NOTHING") || strings.Contains(q, "DO UPDATE") {
+			t.Fatalf("%s upsert query must stay ON CONFLICT DO NOTHING: %s", src, q)
+		}
+	}
+}
+
+func TestTaskScope_ManualUpgradeOnConflict(t *testing.T) {
+	d, err := Open(testDSN(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	task, err := d.CreateTask("manual upgrade", "fixture", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.DeleteTask(task.ID)
+	as := d.Assets()
+
+	// 1. Agent writes sub.example.com first.
+	if _, err := as.AddAgentScope(task.ID, "subdomain", "sub.example.com", "agent note", "agent"); err != nil {
+		t.Fatal(err)
+	}
+	manual, err := as.ListManualTaskScope(task.ID)
+	if err != nil || len(manual) != 0 {
+		t.Fatalf("expected 0 manual scopes after agent insert, got %+v (err=%v)", manual, err)
+	}
+
+	// 2. Manual writes same domain -> must upgrade source from agent to manual.
+	if _, err := as.AddAgentScope(task.ID, "subdomain", "sub.example.com", "operator approved", "manual"); err != nil {
+		t.Fatal(err)
+	}
+	manual, err = as.ListManualTaskScope(task.ID)
+	if err != nil || len(manual) != 1 || manual[0].Source != "manual" || manual[0].Reason != "operator approved" {
+		t.Fatalf("expected upgraded manual scope, got %+v (err=%v)", manual, err)
+	}
+
+	// 3. Agent/auto writes same domain -> must NOT downgrade manual.
+	if _, err := as.AddAgentScope(task.ID, "subdomain", "sub.example.com", "agent overwrite", "agent"); err != nil {
+		t.Fatal(err)
+	}
+	if err := as.AddAutoScope(task.ID, "subdomain", "sub.example.com", "", ""); err != nil {
+		t.Fatal(err)
+	}
+	manual, err = as.ListManualTaskScope(task.ID)
+	if err != nil || len(manual) != 1 || manual[0].Source != "manual" || manual[0].Reason != "operator approved" {
+		t.Fatalf("manual scope must not downgrade, got %+v (err=%v)", manual, err)
+	}
+}
+
+func TestTaskScope_CIDRWidthZeroHostBits(t *testing.T) {
+	as := &AssetStore{}
+	for _, src := range []string{"agent", "manual"} {
+		for _, cidr := range []string{"0.0.0.0/0", "10.0.0.0/8", "::/0", "2001::/16", "::ffff:10.0.0.0/104"} {
+			if _, err := as.AddAgentScope(1, "cidr", cidr, "fixture", src); err == nil {
+				t.Errorf("AddAgentScope(cidr=%q, source=%q) expected over-broad error, got nil", cidr, src)
+			}
 		}
 	}
 }

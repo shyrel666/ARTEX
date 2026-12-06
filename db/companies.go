@@ -41,7 +41,15 @@ type ScopeRule struct {
 	Net       string `json:"net,omitempty"`
 	Value     string `json:"value,omitempty"`
 	Raw       string `json:"raw"`
+	Source    string `json:"source"`
 	Reason    string `json:"reason,omitempty"`
+}
+
+func normalizeCompanyScopeSource(source string) string {
+	if strings.TrimSpace(source) == "agent" {
+		return "agent"
+	}
+	return "manual"
 }
 
 // CompanyStore operates on the companies + company_scope tables.
@@ -296,12 +304,26 @@ ORDER BY c.name`)
 
 // GetScope returns all scope rules for a company.
 func (s *CompanyStore) GetScope(companyID int64) ([]ScopeRule, error) {
-	rows, err := s.db.Query(`
+	return s.getScope(companyID, false)
+}
+
+// GetManualScope returns only source='manual' scope rules for a company
+// (excluding agent-added entries, used by strict task scope compilation).
+func (s *CompanyStore) GetManualScope(companyID int64) ([]ScopeRule, error) {
+	return s.getScope(companyID, true)
+}
+
+func (s *CompanyStore) getScope(companyID int64, manualOnly bool) ([]ScopeRule, error) {
+	query := `
 SELECT id, company_id, kind,
-       COALESCE(domain,''), COALESCE(net::text,''), COALESCE(value,''), raw, COALESCE(reason,'')
+       COALESCE(domain,''), COALESCE(net::text,''), COALESCE(value,''), raw, COALESCE(source,'manual'), COALESCE(reason,'')
 FROM company_scope
-WHERE company_id = $1
-ORDER BY id`, companyID)
+WHERE company_id = $1`
+	if manualOnly {
+		query += ` AND source = 'manual'`
+	}
+	query += ` ORDER BY id`
+	rows, err := s.db.Query(query, companyID)
 	if err != nil {
 		return nil, err
 	}
@@ -309,7 +331,7 @@ ORDER BY id`, companyID)
 	out := make([]ScopeRule, 0)
 	for rows.Next() {
 		var r ScopeRule
-		if err := rows.Scan(&r.ID, &r.CompanyID, &r.Kind, &r.Domain, &r.Net, &r.Value, &r.Raw, &r.Reason); err != nil {
+		if err := rows.Scan(&r.ID, &r.CompanyID, &r.Kind, &r.Domain, &r.Net, &r.Value, &r.Raw, &r.Source, &r.Reason); err != nil {
 			return nil, err
 		}
 		out = append(out, r)
@@ -317,17 +339,26 @@ ORDER BY id`, companyID)
 	return out, rows.Err()
 }
 
-// AddScope parses and inserts scope lines for a company, then reattributes assets.
+// AddScope parses and inserts manual scope lines for a company, then reattributes assets.
 // Returns counts of added, skipped, and invalid lines.
 func (s *CompanyStore) AddScope(companyID int64, lines []string, reason string) (added, skipped, invalid int, errors []string) {
+	return s.AddScopeWithSource(companyID, lines, reason, "manual")
+}
+
+// AddScopeWithSource parses and inserts scope lines tagged with source ("manual" or "agent").
+func (s *CompanyStore) AddScopeWithSource(companyID int64, lines []string, reason, source string) (added, skipped, invalid int, errors []string) {
 	inputs := make([]ScopeInput, 0, len(lines))
 	for _, line := range lines {
 		inputs = append(inputs, ScopeInput{Value: line})
 	}
-	return s.AddScopeInputs(companyID, inputs, reason)
+	added, skipped, invalid, validationErrors, err := s.AddScopeInputsCheckedWithSource(companyID, inputs, reason, source)
+	if err != nil {
+		validationErrors = append(validationErrors, err.Error())
+	}
+	return added, skipped, invalid, validationErrors
 }
 
-// AddScopeInputs inserts structured scope rules. Empty kinds use the automatic
+// AddScopeInputs inserts structured manual scope rules. Empty kinds use the automatic
 // CIDR/IP/ICP/domain/keyword classification used by AddScope.
 func (s *CompanyStore) AddScopeInputs(companyID int64, inputs []ScopeInput, reason string) (added, skipped, invalid int, errors []string) {
 	added, skipped, invalid, validationErrors, err := s.AddScopeInputsChecked(companyID, inputs, reason)
@@ -337,9 +368,16 @@ func (s *CompanyStore) AddScopeInputs(companyID int64, inputs []ScopeInput, reas
 	return added, skipped, invalid, validationErrors
 }
 
-// AddScopeInputsChecked inserts structured scope rules while keeping input
+// AddScopeInputsChecked inserts structured manual scope rules while keeping input
 // validation separate from storage and transaction errors.
 func (s *CompanyStore) AddScopeInputsChecked(companyID int64, inputs []ScopeInput, reason string) (
+	added, skipped, invalid int, validationErrors []string, err error,
+) {
+	return s.AddScopeInputsCheckedWithSource(companyID, inputs, reason, "manual")
+}
+
+// AddScopeInputsCheckedWithSource inserts structured scope rules tagged with source ("manual" or "agent").
+func (s *CompanyStore) AddScopeInputsCheckedWithSource(companyID int64, inputs []ScopeInput, reason, source string) (
 	added, skipped, invalid int, validationErrors []string, err error,
 ) {
 	if err := ValidateCompanyScopeInputBounds(inputs); err != nil {
@@ -366,7 +404,7 @@ func (s *CompanyStore) AddScopeInputsChecked(companyID int64, inputs []ScopeInpu
 		}
 		return 0, 0, invalid, errors, nil
 	}
-	added, skipped, needsAttribution, err := insertScopeRulesTx(tx, companyID, rules, reason)
+	added, skipped, needsAttribution, err := insertScopeRulesTxWithSource(tx, companyID, rules, reason, source)
 	if err != nil {
 		return 0, 0, invalid, errors, err
 	}
@@ -443,8 +481,14 @@ func LockCompanyScopeMutationForTest(ctx context.Context, tx *sql.Tx) error {
 func insertScopeRulesTx(tx *sql.Tx, companyID int64, rules []ParsedScope, reason string) (
 	added, skipped int, needsAttribution bool, err error,
 ) {
+	return insertScopeRulesTxWithSource(tx, companyID, rules, reason, "manual")
+}
+
+func insertScopeRulesTxWithSource(tx *sql.Tx, companyID int64, rules []ParsedScope, reason, source string) (
+	added, skipped int, needsAttribution bool, err error,
+) {
 	for _, rule := range rules {
-		inserted, insertErr := insertScopeRuleTx(tx, companyID, rule, reason)
+		inserted, insertErr := insertScopeRuleTxWithSource(tx, companyID, rule, reason, source)
 		if insertErr != nil {
 			return 0, 0, false, insertErr
 		}
@@ -458,29 +502,41 @@ func insertScopeRulesTx(tx *sql.Tx, companyID int64, rules []ParsedScope, reason
 	return added, skipped, needsAttribution, nil
 }
 
-// insertScopeRuleTx inserts a scope rule. inserted=false means a duplicate was
-// ignored by ON CONFLICT, not an error.
+// insertScopeRuleTx inserts a manual scope rule. inserted=false means a duplicate
+// manual row was ignored by ON CONFLICT, not an error.
 func insertScopeRuleTx(tx *sql.Tx, companyID int64, rule ParsedScope, reason string) (inserted bool, err error) {
+	return insertScopeRuleTxWithSource(tx, companyID, rule, reason, "manual")
+}
+
+// insertScopeRuleTxWithSource inserts a scope rule tagged with source. When
+// source is "manual", conflicts with prior "agent" rows monotonically upgrade
+// to "manual"; "agent" writes stay ON CONFLICT DO NOTHING and never downgrade.
+func insertScopeRuleTxWithSource(tx *sql.Tx, companyID int64, rule ParsedScope, reason, source string) (inserted bool, err error) {
+	src := normalizeCompanyScopeSource(source)
+	conflictAction := "DO NOTHING"
+	if src == "manual" {
+		conflictAction = "DO UPDATE SET source = 'manual', reason = COALESCE(NULLIF(EXCLUDED.reason,''), company_scope.reason) WHERE company_scope.source <> 'manual'"
+	}
 	var res interface{ RowsAffected() (int64, error) }
 	switch rule.Kind {
 	case "domain":
 		res, err = tx.Exec(`
-INSERT INTO company_scope(company_id, kind, domain, raw, reason)
-VALUES ($1, 'domain', $2, $3, $4)
-ON CONFLICT ON CONSTRAINT uq_sv2_domain DO NOTHING`,
-			companyID, rule.Domain, rule.Raw, reason)
+INSERT INTO company_scope(company_id, kind, domain, raw, source, reason)
+VALUES ($1, 'domain', $2, $3, $4, $5)
+ON CONFLICT ON CONSTRAINT uq_sv2_domain `+conflictAction,
+			companyID, rule.Domain, rule.Raw, src, reason)
 	case "ip", "cidr":
 		res, err = tx.Exec(`
-INSERT INTO company_scope(company_id, kind, net, raw, reason)
-VALUES ($1, $2, $3::cidr, $4, $5)
-ON CONFLICT ON CONSTRAINT uq_sv2_net DO NOTHING`,
-			companyID, rule.Kind, rule.Net, rule.Raw, reason)
+INSERT INTO company_scope(company_id, kind, net, raw, source, reason)
+VALUES ($1, $2, $3::cidr, $4, $5, $6)
+ON CONFLICT ON CONSTRAINT uq_sv2_net `+conflictAction,
+			companyID, rule.Kind, rule.Net, rule.Raw, src, reason)
 	case "icp", "keyword":
 		res, err = tx.Exec(`
-INSERT INTO company_scope(company_id, kind, value, raw, reason)
-VALUES ($1, $2, $3, $4, $5)
-ON CONFLICT (company_id, kind, value) WHERE kind IN ('icp','keyword') DO NOTHING`,
-			companyID, rule.Kind, rule.Value, rule.Raw, reason)
+INSERT INTO company_scope(company_id, kind, value, raw, source, reason)
+VALUES ($1, $2, $3, $4, $5, $6)
+ON CONFLICT (company_id, kind, value) WHERE kind IN ('icp','keyword') `+conflictAction,
+			companyID, rule.Kind, rule.Value, rule.Raw, src, reason)
 	default:
 		return false, fmt.Errorf("unsupported company scope kind %q", rule.Kind)
 	}

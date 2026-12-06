@@ -3,8 +3,10 @@ package server
 import (
 	"fmt"
 	"net/http"
+	"strings"
 
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/scope"
 )
 
 // 任务级资产拦截/允许规则的 CRUD。规则按 task_id 归属，仅对该任务生效：
@@ -18,7 +20,8 @@ type taskInterceptRuleReq struct {
 	Note    string `json:"note"`
 }
 
-// validateTaskInterceptRuleReq 归一并校验；复用全局规则的 kind/pattern 校验器。
+// validateTaskInterceptRuleReq 归一并校验任务级拦截/允许规则；委托 scope.ParseRule：
+// 支持 suffix_domain 与可选 :port，exact_domain 拒绝 '*'，action=allow 拒绝 fuzzy_* 及过宽 CIDR。
 func validateTaskInterceptRuleReq(req *taskInterceptRuleReq) error {
 	if req.Action == "" {
 		req.Action = "block"
@@ -26,12 +29,9 @@ func validateTaskInterceptRuleReq(req *taskInterceptRuleReq) error {
 	if req.Action != "block" && req.Action != "allow" {
 		return fmt.Errorf("action 必须是 block 或 allow")
 	}
-	v := assetInterceptRuleReq{Enabled: req.Enabled, Kind: req.Kind, Pattern: req.Pattern, Note: req.Note}
-	if err := validateAssetInterceptRuleReq(&v); err != nil {
-		return err
-	}
-	req.Pattern = v.Pattern // 已 trim
-	return nil
+	req.Pattern = strings.TrimSpace(req.Pattern)
+	_, err := scope.ParseRule(0, "", scope.Action(req.Action), scope.RuleKind(req.Kind), req.Pattern, req.Note)
+	return err
 }
 
 // buildTaskInterceptRules 校验创建任务时录入的任务级规则并转换为 db 输入形态。

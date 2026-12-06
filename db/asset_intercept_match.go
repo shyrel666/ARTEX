@@ -6,6 +6,8 @@ import (
 	"net/netip"
 	"net/url"
 	"strings"
+
+	"github.com/Autumn-27/artex/scope"
 )
 
 // 资产拦截规则的匹配/执行层。asset_intercept.go 只负责规则存储，这里负责把
@@ -17,6 +19,8 @@ func AssetInterceptKindLabel(kind string) string {
 	switch kind {
 	case "exact_domain":
 		return "域名(全等)"
+	case "suffix_domain":
+		return "子域通配"
 	case "exact_ip":
 		return "IP(全等)"
 	case "exact_url":
@@ -50,16 +54,62 @@ func matchOne(r AssetInterceptRule, domains, ips, urls []string) (string, bool) 
 	}
 	switch r.Kind {
 	case "exact_domain":
-		want := DomainKey(p)
+		compiled, err := scope.ParseRule(r.ID, "", scope.ActionBlock, scope.KindExactDomain, p, r.Note)
+		if err != nil {
+			want := DomainKey(p)
+			for _, d := range domains {
+				if want != "" && DomainKey(d) == want {
+					return d, true
+				}
+			}
+			return "", false
+		}
+		if !compiled.Port.Any() {
+			for _, u := range urls {
+				if t, uerr := scope.NormalizeURL(u); uerr == nil && !t.IP.IsValid() && t.Host == compiled.Domain && compiled.Port.Match(t.Port) {
+					return u, true
+				}
+			}
+			return "", false
+		}
 		for _, d := range domains {
-			if want != "" && DomainKey(d) == want {
+			if DomainKey(d) == compiled.Domain {
+				return d, true
+			}
+		}
+	case "suffix_domain":
+		compiled, err := scope.ParseRule(r.ID, "", scope.ActionBlock, scope.KindSuffixDomain, p, r.Note)
+		if err != nil {
+			return "", false
+		}
+		if !compiled.Port.Any() {
+			for _, u := range urls {
+				if t, uerr := scope.NormalizeURL(u); uerr == nil && !t.IP.IsValid() && scope.MatchSuffixDomain(t.Host, compiled.Domain, false) && compiled.Port.Match(t.Port) {
+					return u, true
+				}
+			}
+			return "", false
+		}
+		for _, d := range domains {
+			if scope.MatchSuffixDomain(DomainKey(d), compiled.Domain, false) {
 				return d, true
 			}
 		}
 	case "exact_ip":
-		want := parseIPStripZone(p)
+		compiled, err := scope.ParseRule(r.ID, "", scope.ActionBlock, scope.KindExactIP, p, r.Note)
+		if err != nil {
+			return "", false
+		}
+		if !compiled.Port.Any() {
+			for _, u := range urls {
+				if t, uerr := scope.NormalizeURL(u); uerr == nil && t.IP.IsValid() && t.IP == compiled.IP && compiled.Port.Match(t.Port) {
+					return u, true
+				}
+			}
+			return "", false
+		}
 		for _, ip := range ips {
-			if want != nil && want.Equal(parseIPStripZone(ip)) {
+			if addr, aerr := netip.ParseAddr(strings.TrimSpace(ip)); aerr == nil && addr.WithZone("").Unmap() == compiled.IP {
 				return ip, true
 			}
 		}
@@ -78,8 +128,9 @@ func matchOne(r AssetInterceptRule, domains, ips, urls []string) (string, bool) 
 			}
 		}
 	case "fuzzy_ip":
+		lp := strings.ToLower(p)
 		for _, ip := range ips {
-			if ip != "" && strings.Contains(ip, p) {
+			if ip != "" && strings.Contains(strings.ToLower(ip), lp) {
 				return ip, true
 			}
 		}
@@ -91,24 +142,25 @@ func matchOne(r AssetInterceptRule, domains, ips, urls []string) (string, bool) 
 			}
 		}
 	case "cidr":
-		_, ipnet, err := net.ParseCIDR(p)
+		compiled, err := scope.ParseRule(r.ID, "", scope.ActionBlock, scope.KindCIDR, p, r.Note)
 		if err != nil {
 			return "", false
 		}
+		if !compiled.Port.Any() {
+			for _, u := range urls {
+				if t, uerr := scope.NormalizeURL(u); uerr == nil && t.IP.IsValid() && compiled.Prefix.Contains(t.IP) && compiled.Port.Match(t.Port) {
+					return u, true
+				}
+			}
+			return "", false
+		}
 		for _, ip := range ips {
-			if pip := parseIPStripZone(ip); pip != nil && ipnet.Contains(pip) {
+			if addr, aerr := netip.ParseAddr(strings.TrimSpace(ip)); aerr == nil && compiled.Prefix.Contains(addr.WithZone("").Unmap()) {
 				return ip, true
 			}
 		}
 	}
 	return "", false
-}
-
-func parseIPStripZone(s string) net.IP {
-	if addr, err := netip.ParseAddr(strings.TrimSpace(s)); err == nil {
-		return net.ParseIP(addr.WithZone("").String())
-	}
-	return nil
 }
 
 // MatchAssetInterceptRules 返回第一条命中给定 域名/IP/URL 候选串的启用规则，及命中的具体值。
