@@ -1,6 +1,7 @@
 package server
 
 import (
+	"errors"
 	"net/url"
 	"strings"
 
@@ -9,6 +10,8 @@ import (
 )
 
 const storedLLMKeyWithheldMsg = "未提供 API Key：已保存的 API Key 仅允许发送到原配置的端点和代理，修改 provider、base_url 或 proxy 时请重新输入 API Key"
+
+var errStoredLLMKeyWithheld = errors.New(storedLLMKeyWithheldMsg)
 
 // sameLLMEndpoint reports whether two provider/base URL pairs resolve to the
 // same API endpoint after agent.ConfigFrom normalization.

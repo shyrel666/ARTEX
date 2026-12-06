@@ -181,8 +181,9 @@ func IsPublicSuffix(dom string) bool {
 }
 
 // ParseRule validates and compiles a single scope rule. It rejects wildcards in
-// exact_domain, public suffixes / malformed wildcards in suffix_domain, any
-// fuzzy_* kind when action == ActionAllow, and overly broad CIDRs when
+// exact_domain, malformed wildcards in suffix_domain, public suffixes (including
+// private sections such as github.io) in suffix_domain when action == ActionAllow,
+// any fuzzy_* kind when action == ActionAllow, and overly broad CIDRs when
 // action == ActionAllow (IPv4 < /16, IPv6 < /32).
 func ParseRule(id int64, source string, action Action, kind RuleKind, pattern, note string) (Rule, error) {
 	if action != ActionAllow && action != ActionBlock {
@@ -257,8 +258,8 @@ func ParseRule(id int64, source string, action Action, kind RuleKind, pattern, n
 		if err != nil {
 			return Rule{}, fmt.Errorf("suffix_domain 域名部分无效：%w", err)
 		}
-		if IsPublicSuffix(dom) {
-			return Rule{}, fmt.Errorf("suffix_domain 不能使用公共后缀或顶级域名：%s", p)
+		if action == ActionAllow && IsPublicSuffix(dom) {
+			return Rule{}, fmt.Errorf("suffix_domain 允许规则(allow)不能使用公共后缀或顶级域名：%s", p)
 		}
 		r.Domain = dom
 		r.IncludeApex = false

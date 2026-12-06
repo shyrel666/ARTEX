@@ -2,8 +2,13 @@ package db
 
 import (
 	"context"
+	"database/sql"
+	"database/sql/driver"
 	"encoding/json"
 	"errors"
+	"io"
+	"strings"
+	"sync"
 	"testing"
 )
 
@@ -193,4 +198,202 @@ func indexOf(s, sub string) int {
 		}
 	}
 	return -1
+}
+
+type profileTxTestState struct {
+	mu           sync.Mutex
+	existing     *LLMProfile
+	beginCount   int
+	commitCount  int
+	rollbackCnt  int
+	selectInTx   []string
+	updateInTx   []string
+	directExecs  []string
+}
+
+type profileTxConnector struct{ st *profileTxTestState }
+type profileTxDriver struct{}
+type profileTxConn struct {
+	st   *profileTxTestState
+	inTx bool
+}
+type profileTx struct{ c *profileTxConn }
+
+func (profileTxDriver) Open(string) (driver.Conn, error) { return nil, errors.New("unused") }
+func (c *profileTxConnector) Driver() driver.Driver      { return profileTxDriver{} }
+func (c *profileTxConnector) Connect(context.Context) (driver.Conn, error) {
+	return &profileTxConn{st: c.st}, nil
+}
+
+func (c *profileTxConn) Prepare(string) (driver.Stmt, error) { return nil, errors.New("unused") }
+func (c *profileTxConn) Close() error                        { return nil }
+func (c *profileTxConn) Begin() (driver.Tx, error)           { return c.BeginTx(context.Background(), driver.TxOptions{}) }
+func (c *profileTxConn) BeginTx(context.Context, driver.TxOptions) (driver.Tx, error) {
+	c.st.mu.Lock()
+	c.st.beginCount++
+	c.st.mu.Unlock()
+	c.inTx = true
+	return &profileTx{c: c}, nil
+}
+func (c *profileTxConn) CheckNamedValue(*driver.NamedValue) error { return nil }
+func (c *profileTxConn) QueryContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Rows, error) {
+	c.st.mu.Lock()
+	defer c.st.mu.Unlock()
+	if c.inTx {
+		c.st.selectInTx = append(c.st.selectInTx, query)
+	}
+	if c.st.existing == nil {
+		return &profileSingleRow{done: true}, nil
+	}
+	p := *c.st.existing
+	return &profileSingleRow{p: p}, nil
+}
+func (c *profileTxConn) ExecContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Result, error) {
+	c.st.mu.Lock()
+	defer c.st.mu.Unlock()
+	if c.inTx {
+		c.st.updateInTx = append(c.st.updateInTx, query)
+	} else {
+		c.st.directExecs = append(c.st.directExecs, query)
+	}
+	return driver.RowsAffected(1), nil
+}
+
+func (tx *profileTx) Commit() error {
+	tx.c.st.mu.Lock()
+	tx.c.st.commitCount++
+	tx.c.st.mu.Unlock()
+	tx.c.inTx = false
+	return nil
+}
+func (tx *profileTx) Rollback() error {
+	tx.c.st.mu.Lock()
+	tx.c.st.rollbackCnt++
+	tx.c.st.mu.Unlock()
+	tx.c.inTx = false
+	return nil
+}
+
+type profileSingleRow struct {
+	p    LLMProfile
+	done bool
+}
+
+func (r *profileSingleRow) Columns() []string {
+	return []string{
+		"id", "name", "format", "base_url", "proxy", "model", "api_key",
+		"rate_per_second", "rate_per_minute", "context_window_k", "reasoning_effort",
+		"is_default", "priority", "pool_exclude", "thinking_type", "streaming",
+		"max_tokens", "max_tokens_field", "session_header_key",
+		"retry_connect_attempts", "retry_connect_interval_ms",
+		"retry_empty_attempts", "retry_empty_interval_ms",
+		"retry_stream_attempts", "retry_stream_interval_ms",
+	}
+}
+func (r *profileSingleRow) Close() error { return nil }
+func (r *profileSingleRow) Next(dest []driver.Value) error {
+	if r.done {
+		return io.EOF
+	}
+	r.done = true
+	vals := []driver.Value{
+		r.p.ID, r.p.Name, r.p.Format, r.p.BaseURL, r.p.Proxy, r.p.Model, r.p.APIKey,
+		r.p.RatePerSecond, r.p.RatePerMinute, int64(r.p.ContextWindowK), r.p.ReasoningEffort,
+		r.p.IsDefault, int64(r.p.Priority), r.p.PoolExclude, r.p.ThinkingType, r.p.Streaming,
+		int64(r.p.MaxTokens), r.p.MaxTokensField, r.p.SessionHeaderKey,
+		int64(r.p.Retry.Connect.Attempts), int64(r.p.Retry.Connect.IntervalMS),
+		int64(r.p.Retry.Empty.Attempts), int64(r.p.Retry.Empty.IntervalMS),
+		int64(r.p.Retry.Stream.Attempts), int64(r.p.Retry.Stream.IntervalMS),
+	}
+	copy(dest, vals)
+	return nil
+}
+
+func TestSaveProfileChecked_AtomicForUpdateOnEmptyKey(t *testing.T) {
+	stored := &LLMProfile{
+		ID:      7,
+		Name:    "prod",
+		Format:  "openai",
+		BaseURL: "https://api.example.com/v1",
+		Model:   "gpt-4o",
+		APIKey:  "sk-secret",
+	}
+
+	t.Run("rejects route mismatch inside FOR UPDATE tx and rolls back without UPDATE", func(t *testing.T) {
+		st := &profileTxTestState{existing: stored}
+		raw := sql.OpenDB(&profileTxConnector{st: st})
+		defer raw.Close()
+		d := &DB{DB: raw}
+
+		sentinel := errors.New("route changed")
+		_, err := d.SaveProfileChecked(context.Background(), &LLMProfile{
+			ID:      7,
+			Name:    "prod",
+			Format:  "openai",
+			BaseURL: "https://attacker.example/v1",
+			Model:   "gpt-4o",
+			APIKey:  "",
+		}, func(existing *LLMProfile) error {
+			if existing.APIKey != "sk-secret" || existing.BaseURL != "https://api.example.com/v1" {
+				t.Fatalf("unexpected locked row passed to callback: %+v", existing)
+			}
+			return sentinel
+		})
+		if !errors.Is(err, sentinel) {
+			t.Fatalf("err = %v, want %v", err, sentinel)
+		}
+		if st.beginCount != 1 || st.rollbackCnt != 1 || st.commitCount != 0 {
+			t.Fatalf("tx counts = begin:%d commit:%d rollback:%d, want 1/0/1", st.beginCount, st.commitCount, st.rollbackCnt)
+		}
+		if len(st.selectInTx) != 1 || !strings.Contains(strings.ToUpper(st.selectInTx[0]), "FOR UPDATE") {
+			t.Fatalf("expected SELECT ... FOR UPDATE in tx, got %v", st.selectInTx)
+		}
+		if len(st.updateInTx) != 0 || len(st.directExecs) != 0 {
+			t.Fatalf("expected zero UPDATEs on rejected check, got inTx=%v direct=%v", st.updateInTx, st.directExecs)
+		}
+	})
+
+	t.Run("commits SELECT FOR UPDATE and UPDATE atomically in one tx when check passes", func(t *testing.T) {
+		st := &profileTxTestState{existing: stored}
+		raw := sql.OpenDB(&profileTxConnector{st: st})
+		defer raw.Close()
+		d := &DB{DB: raw}
+
+		id, err := d.SaveProfileChecked(context.Background(), &LLMProfile{
+			ID:      7,
+			Name:    "prod-renamed",
+			Format:  "openai",
+			BaseURL: "https://api.example.com/v1",
+			Model:   "gpt-4o-mini",
+			APIKey:  "",
+		}, func(existing *LLMProfile) error {
+			return nil
+		})
+		if err != nil || id != 7 {
+			t.Fatalf("SaveProfileChecked = (%d, %v), want (7, nil)", id, err)
+		}
+		if st.beginCount != 1 || st.commitCount != 1 || st.rollbackCnt != 0 {
+			t.Fatalf("tx counts = begin:%d commit:%d rollback:%d, want 1/1/0", st.beginCount, st.commitCount, st.rollbackCnt)
+		}
+		if len(st.selectInTx) != 1 || !strings.Contains(strings.ToUpper(st.selectInTx[0]), "FOR UPDATE") {
+			t.Fatalf("expected SELECT ... FOR UPDATE in tx, got %v", st.selectInTx)
+		}
+		if len(st.updateInTx) != 1 || !strings.Contains(strings.ToUpper(st.updateInTx[0]), "UPDATE LLM_PROFILES") {
+			t.Fatalf("expected UPDATE llm_profiles in same tx, got %v", st.updateInTx)
+		}
+	})
+
+	t.Run("missing profile returns ErrLLMProfileNotFound and rolls back", func(t *testing.T) {
+		st := &profileTxTestState{existing: nil}
+		raw := sql.OpenDB(&profileTxConnector{st: st})
+		defer raw.Close()
+		d := &DB{DB: raw}
+
+		if _, err := d.SaveProfileChecked(context.Background(), &LLMProfile{ID: 999, APIKey: ""}, nil); !errors.Is(err, ErrLLMProfileNotFound) {
+			t.Fatalf("err = %v, want %v", err, ErrLLMProfileNotFound)
+		}
+		if st.beginCount != 1 || st.rollbackCnt != 1 || st.commitCount != 0 || len(st.updateInTx) != 0 {
+			t.Fatalf("unexpected tx state for missing profile: %+v", st)
+		}
+	})
 }

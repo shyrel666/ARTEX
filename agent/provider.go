@@ -469,9 +469,23 @@ func rejectLLMRedirect(resp *http.Response, reason llmRedirectError) error {
 	return reason
 }
 
-func llmDefaultPort(u *url.URL) bool {
-	port := u.Port()
-	return port == "" || (u.Scheme == "https" && port == "443") || (u.Scheme == "http" && port == "80")
+func llmEffectivePort(u *url.URL) (string, bool) {
+	if u == nil {
+		return "", false
+	}
+	var defaultPort string
+	switch strings.ToLower(u.Scheme) {
+	case "http":
+		defaultPort = "80"
+	case "https":
+		defaultPort = "443"
+	default:
+		return "", false
+	}
+	if port := u.Port(); port != "" {
+		return port, true
+	}
+	return defaultPort, true
 }
 
 // Match net/http's ASCII fast path and IDNA lookup for DNS names. An IPv6
@@ -495,20 +509,27 @@ func llmRedirectHost(host string) (string, bool) {
 }
 
 // CheckLLMRedirect restricts HTTP redirects on LLM API requests (including
-// model discovery requests carrying stored credentials) to the same host,
-// equivalent port, and non-downgrading scheme so Authorization / X-Api-Key
-// headers can never leak across origins.
+// model discovery requests carrying stored credentials) to the exact same origin
+// — identical scheme, normalized host, and effective port (http→80 / https→443)
+// — so Authorization / X-Api-Key headers can never leak across origins or
+// cross-scheme HTTP→HTTPS redirects.
 func CheckLLMRedirect(req *http.Request, via []*http.Request) error {
 	if len(via) >= 10 {
 		return rejectLLMRedirect(req.Response, "llm: too many redirects")
 	}
+	if req == nil || req.URL == nil || len(via) == 0 || via[len(via)-1] == nil || via[len(via)-1].URL == nil {
+		return rejectLLMRedirect(nil, "llm: redirect to a different host, port, or scheme")
+	}
 	from, to := via[len(via)-1].URL, req.URL
-	fromHost, fromOK := llmRedirectHost(from.Hostname())
-	toHost, toOK := llmRedirectHost(to.Hostname())
-	samePort := from.Port() == to.Port() || (from.Scheme == to.Scheme && llmDefaultPort(from) && llmDefaultPort(to))
-	if !fromOK || !toOK || fromHost != toHost || !samePort ||
-		(to.Scheme != "https" && (to.Scheme != "http" || from.Scheme == "https")) {
-		return rejectLLMRedirect(req.Response, "llm: redirect to a different host or insecure scheme")
+	fromScheme := strings.ToLower(from.Scheme)
+	toScheme := strings.ToLower(to.Scheme)
+	fromHost, fromHostOK := llmRedirectHost(from.Hostname())
+	toHost, toHostOK := llmRedirectHost(to.Hostname())
+	fromPort, fromPortOK := llmEffectivePort(from)
+	toPort, toPortOK := llmEffectivePort(to)
+	if !fromHostOK || !toHostOK || !fromPortOK || !toPortOK ||
+		fromScheme != toScheme || fromHost != toHost || fromPort != toPort {
+		return rejectLLMRedirect(req.Response, "llm: redirect to a different host, port, or scheme")
 	}
 	return nil
 }

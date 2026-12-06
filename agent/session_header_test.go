@@ -90,6 +90,47 @@ func TestLLMRedirectScope(t *testing.T) {
 	}
 }
 
+func TestLLMRedirectRejectsCrossSchemeUpgradeAndChecksEffectivePort(t *testing.T) {
+	cases := []struct {
+		name  string
+		from  string
+		to    string
+		allow bool
+	}{
+		{"http to https default ports rejected", "http://api.example.com/v1/models", "https://api.example.com/v1/models", false},
+		{"http:80 to https:443 rejected", "http://api.example.com:80/v1/models", "https://api.example.com:443/v1/models", false},
+		{"http:443 to https implicit 443 rejected", "http://api.example.com:443/v1/models", "https://api.example.com/v1/models", false},
+		{"http:8443 to https:8443 rejected", "http://api.example.com:8443/v1/models", "https://api.example.com:8443/v1/models", false},
+		{"https to http downgrade rejected", "https://api.example.com/v1/models", "http://api.example.com/v1/models", false},
+		{"http implicit to explicit 80 allowed", "http://api.example.com/v1/models", "http://api.example.com:80/v2/models", true},
+		{"http explicit 80 to implicit allowed", "http://api.example.com:80/v1/models", "http://api.example.com/v2/models", true},
+		{"https implicit to explicit 443 allowed", "https://api.example.com/v1/models", "https://api.example.com:443/v2/models", true},
+		{"https explicit 443 to implicit allowed", "https://api.example.com:443/v1/models", "https://api.example.com/v2/models", true},
+		{"http different port rejected", "http://api.example.com/v1/models", "http://api.example.com:8080/v2/models", false},
+		{"http custom to default rejected", "http://api.example.com:8080/v1/models", "http://api.example.com/v2/models", false},
+		{"https custom port preserved allowed", "https://api.example.com:8443/v1/models", "https://api.example.com:8443/v2/models", true},
+		{"https custom to default rejected", "https://api.example.com:8443/v1/models", "https://api.example.com/v2/models", false},
+		{"scheme case normalized allowed", "HTTPS://API.EXAMPLE.COM/v1/models", "https://api.example.com:443/v2/models", true},
+		{"non-http scheme rejected", "https://api.example.com/v1/models", "ftp://api.example.com/v2/models", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fromReq, err := http.NewRequestWithContext(t.Context(), http.MethodGet, tc.from, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			toReq, err := http.NewRequestWithContext(t.Context(), http.MethodGet, tc.to, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = CheckLLMRedirect(toReq, []*http.Request{fromReq})
+			if (err == nil) != tc.allow {
+				t.Fatalf("CheckLLMRedirect(%q -> %q) = %v, want allow=%t", tc.from, tc.to, err, tc.allow)
+			}
+		})
+	}
+}
+
 func TestLLMRedirectDNSIdentity(t *testing.T) {
 	client, err := quotaAwareHTTPClient("", "")
 	if err != nil {

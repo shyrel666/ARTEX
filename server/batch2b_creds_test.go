@@ -2,12 +2,17 @@ package server
 
 import (
 	"context"
+	"database/sql"
+	"database/sql/driver"
 	"encoding/json"
+	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -446,7 +451,123 @@ func TestSetLLMRejectsRouteChangeWithoutNewKey(t *testing.T) {
 	}
 }
 
+type saveProfileTxState struct {
+	mu           sync.Mutex
+	profiles     map[int64]*pgdb.LLMProfile
+	beginCount   int
+	commitCount  int
+	rollbackCnt  int
+	forUpdateCnt int
+	updateCount  int
+}
+
+type saveProfileConnector struct{ st *saveProfileTxState }
+type saveProfileDriver struct{}
+type saveProfileConn struct {
+	st   *saveProfileTxState
+	inTx bool
+}
+type saveProfileTx struct{ c *saveProfileConn }
+
+func (saveProfileDriver) Open(string) (driver.Conn, error) { return nil, errors.New("unused") }
+func (c *saveProfileConnector) Driver() driver.Driver      { return saveProfileDriver{} }
+func (c *saveProfileConnector) Connect(context.Context) (driver.Conn, error) {
+	return &saveProfileConn{st: c.st}, nil
+}
+func (c *saveProfileConn) Prepare(string) (driver.Stmt, error) { return nil, errors.New("unused") }
+func (c *saveProfileConn) Close() error                        { return nil }
+func (c *saveProfileConn) Begin() (driver.Tx, error) {
+	return c.BeginTx(context.Background(), driver.TxOptions{})
+}
+func (c *saveProfileConn) BeginTx(context.Context, driver.TxOptions) (driver.Tx, error) {
+	c.st.mu.Lock()
+	c.st.beginCount++
+	c.st.mu.Unlock()
+	c.inTx = true
+	return &saveProfileTx{c: c}, nil
+}
+func (c *saveProfileConn) CheckNamedValue(*driver.NamedValue) error { return nil }
+func (c *saveProfileConn) QueryContext(_ context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
+	c.st.mu.Lock()
+	defer c.st.mu.Unlock()
+	upper := strings.ToUpper(query)
+	if c.inTx && strings.Contains(upper, "FOR UPDATE") {
+		c.st.forUpdateCnt++
+	}
+	if strings.Contains(upper, "WHERE ID=$1") && len(args) >= 1 {
+		id, _ := args[0].Value.(int64)
+		if p := c.st.profiles[id]; p != nil {
+			return &saveProfileRow{p: *p}, nil
+		}
+	}
+	return &saveProfileRow{done: true}, nil
+}
+func (c *saveProfileConn) ExecContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Result, error) {
+	c.st.mu.Lock()
+	defer c.st.mu.Unlock()
+	if strings.Contains(strings.ToUpper(query), "UPDATE LLM_PROFILES") {
+		c.st.updateCount++
+	}
+	return driver.RowsAffected(1), nil
+}
+func (tx *saveProfileTx) Commit() error {
+	tx.c.st.mu.Lock()
+	tx.c.st.commitCount++
+	tx.c.st.mu.Unlock()
+	tx.c.inTx = false
+	return nil
+}
+func (tx *saveProfileTx) Rollback() error {
+	tx.c.st.mu.Lock()
+	tx.c.st.rollbackCnt++
+	tx.c.st.mu.Unlock()
+	tx.c.inTx = false
+	return nil
+}
+
+type saveProfileRow struct {
+	p    pgdb.LLMProfile
+	done bool
+}
+
+func (r *saveProfileRow) Columns() []string {
+	return []string{
+		"id", "name", "format", "base_url", "proxy", "model", "api_key",
+		"rate_per_second", "rate_per_minute", "context_window_k", "reasoning_effort",
+		"is_default", "priority", "pool_exclude", "thinking_type", "streaming",
+		"max_tokens", "max_tokens_field", "session_header_key",
+		"retry_connect_attempts", "retry_connect_interval_ms",
+		"retry_empty_attempts", "retry_empty_interval_ms",
+		"retry_stream_attempts", "retry_stream_interval_ms",
+	}
+}
+func (r *saveProfileRow) Close() error { return nil }
+func (r *saveProfileRow) Next(dest []driver.Value) error {
+	if r.done {
+		return io.EOF
+	}
+	r.done = true
+	vals := []driver.Value{
+		r.p.ID, r.p.Name, r.p.Format, r.p.BaseURL, r.p.Proxy, r.p.Model, r.p.APIKey,
+		r.p.RatePerSecond, r.p.RatePerMinute, int64(r.p.ContextWindowK), r.p.ReasoningEffort,
+		r.p.IsDefault, int64(r.p.Priority), r.p.PoolExclude, r.p.ThinkingType, r.p.Streaming,
+		int64(r.p.MaxTokens), r.p.MaxTokensField, r.p.SessionHeaderKey,
+		int64(r.p.Retry.Connect.Attempts), int64(r.p.Retry.Connect.IntervalMS),
+		int64(r.p.Retry.Empty.Attempts), int64(r.p.Retry.Empty.IntervalMS),
+		int64(r.p.Retry.Stream.Attempts), int64(r.p.Retry.Stream.IntervalMS),
+	}
+	copy(dest, vals)
+	return nil
+}
+
 func TestPGSaveProfileRejectsRouteChangeWithoutNewKey(t *testing.T) {
+	newTestServer := func(profiles map[int64]*pgdb.LLMProfile) (*Server, *saveProfileTxState) {
+		st := &saveProfileTxState{profiles: profiles}
+		raw := sql.OpenDB(&saveProfileConnector{st: st})
+		t.Cleanup(func() { _ = raw.Close() })
+		return &Server{m: &Manager{pg: &pgdb.DB{DB: raw}}}, st
+	}
+
 	stored := &pgdb.LLMProfile{
 		ID:      7,
 		Name:    "prod",
@@ -455,14 +576,6 @@ func TestPGSaveProfileRejectsRouteChangeWithoutNewKey(t *testing.T) {
 		Proxy:   "",
 		Model:   "gpt-4o",
 		APIKey:  "sk-profile-secret",
-	}
-	s := &Server{
-		profileLookup: func(id int64) (*pgdb.LLMProfile, error) {
-			if id == 7 {
-				return stored, nil
-			}
-			return nil, nil
-		},
 	}
 
 	cases := []struct {
@@ -489,13 +602,64 @@ func TestPGSaveProfileRejectsRouteChangeWithoutNewKey(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			s, st := newTestServer(map[int64]*pgdb.LLMProfile{7: stored})
 			rec := httptest.NewRecorder()
 			s.pgSaveProfile(rec, httptest.NewRequest(http.MethodPost, "/api/llm/profiles", strings.NewReader(tc.body)))
 			if rec.Code != http.StatusBadRequest {
 				t.Fatalf("pgSaveProfile(%s) status = %d, want 400 (body=%s)", tc.name, rec.Code, rec.Body.String())
 			}
+			if st.beginCount != 1 || st.forUpdateCnt != 1 || st.rollbackCnt != 1 || st.commitCount != 0 || st.updateCount != 0 {
+				t.Fatalf("pgSaveProfile(%s) tx state = %+v, want atomic FOR UPDATE + rollback without UPDATE", tc.name, st)
+			}
 		})
 	}
+
+	t.Run("same_route_empty_key_commits_atomically", func(t *testing.T) {
+		s, st := newTestServer(map[int64]*pgdb.LLMProfile{7: stored})
+		rec := httptest.NewRecorder()
+		body := `{"id":7,"name":"prod-v2","format":"openai","base_url":"https://api.example.com/v1/chat/completions","model":"gpt-4o-mini","api_key":""}`
+		s.pgSaveProfile(rec, httptest.NewRequest(http.MethodPost, "/api/llm/profiles", strings.NewReader(body)))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
+		}
+		if st.beginCount != 1 || st.forUpdateCnt != 1 || st.commitCount != 1 || st.rollbackCnt != 0 || st.updateCount != 1 {
+			t.Fatalf("tx state = %+v, want single FOR UPDATE + UPDATE + commit", st)
+		}
+	})
+
+	t.Run("keyless_existing_profile_allows_route_change_atomically", func(t *testing.T) {
+		keyless := &pgdb.LLMProfile{
+			ID:      8,
+			Name:    "draft",
+			Format:  "openai",
+			BaseURL: "https://old.example/v1",
+			Model:   "gpt-4o",
+			APIKey:  "",
+		}
+		s, st := newTestServer(map[int64]*pgdb.LLMProfile{8: keyless})
+		rec := httptest.NewRecorder()
+		body := `{"id":8,"name":"draft","format":"anthropic","base_url":"https://new.example","model":"claude-sonnet-4","api_key":""}`
+		s.pgSaveProfile(rec, httptest.NewRequest(http.MethodPost, "/api/llm/profiles", strings.NewReader(body)))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
+		}
+		if st.beginCount != 1 || st.forUpdateCnt != 1 || st.commitCount != 1 || st.updateCount != 1 {
+			t.Fatalf("tx state = %+v, want atomic FOR UPDATE + UPDATE + commit", st)
+		}
+	})
+
+	t.Run("missing_profile_returns_404", func(t *testing.T) {
+		s, st := newTestServer(map[int64]*pgdb.LLMProfile{})
+		rec := httptest.NewRecorder()
+		body := `{"id":999,"name":"missing","format":"openai","base_url":"https://api.example.com/v1","model":"gpt-4o","api_key":""}`
+		s.pgSaveProfile(rec, httptest.NewRequest(http.MethodPost, "/api/llm/profiles", strings.NewReader(body)))
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("status = %d, want 404 (body=%s)", rec.Code, rec.Body.String())
+		}
+		if st.rollbackCnt != 1 || st.updateCount != 0 {
+			t.Fatalf("tx state = %+v, want rollback without UPDATE", st)
+		}
+	})
 }
 
 func TestPGListModelsBlocksCrossOriginRedirect(t *testing.T) {

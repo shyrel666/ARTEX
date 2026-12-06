@@ -524,12 +524,30 @@ func TestEvalResolvedIPsPrivateVsExplicitAllow(t *testing.T) {
 }
 
 func TestSuffixDomainRejectsPrivatePublicSuffixes(t *testing.T) {
-	for _, dom := range []string{"com", "co.uk", "github.io", "appspot.com", "s3.amazonaws.com", "local"} {
+	for _, dom := range []string{"com", "co.uk", "gov.cn", "github.io", "appspot.com", "s3.amazonaws.com", "local"} {
 		if !IsPublicSuffix(dom) {
 			t.Errorf("IsPublicSuffix(%q) = false, want true", dom)
 		}
 		if got, err := ParseRule(1, "task_allow", ActionAllow, KindSuffixDomain, "*."+dom, ""); err == nil {
-			t.Errorf("ParseRule(suffix_domain, *.%s) = %+v, want error", dom, got)
+			t.Errorf("ParseRule(allow, suffix_domain, *.%s) = %+v, want error", dom, got)
+		}
+		blk, err := ParseRule(1, "global_block", ActionBlock, KindSuffixDomain, "*."+dom, "block suffix")
+		if err != nil {
+			t.Errorf("ParseRule(block, suffix_domain, *.%s) unexpected error: %v", dom, err)
+			continue
+		}
+		pol := CompilePolicy(1, 1, Options{Strict: false}, []Rule{blk}, nil)
+		if d := pol.EvalHostPort("victim."+dom+":443", "https"); d.Allowed || d.Code != "deny_block_rule" {
+			t.Errorf("block *.%s should deny victim.%s, got %+v", dom, dom, d)
+		}
+		if d := pol.EvalHostPort("evil"+dom+":443", "https"); !d.Allowed {
+			t.Errorf("block *.%s must respect label boundary for evil%s, got %+v", dom, dom, d)
+		}
+	}
+	// Block rules must still reject malformed wildcards.
+	for _, bad := range []string{"*.", "*", "*example.com", "a.*.example.com", "*.*.github.io", "github.io"} {
+		if got, err := ParseRule(3, "global_block", ActionBlock, KindSuffixDomain, bad, ""); err == nil {
+			t.Errorf("ParseRule(block, suffix_domain, %q) = %+v, want error", bad, got)
 		}
 	}
 	for _, dom := range []string{"example.com", "app.github.io", "corp.co.uk", "portal.test"} {
@@ -537,7 +555,7 @@ func TestSuffixDomainRejectsPrivatePublicSuffixes(t *testing.T) {
 			t.Errorf("IsPublicSuffix(%q) = true, want false", dom)
 		}
 		if _, err := ParseRule(2, "task_allow", ActionAllow, KindSuffixDomain, "*."+dom, ""); err != nil {
-			t.Errorf("ParseRule(suffix_domain, *.%s) unexpected error: %v", dom, err)
+			t.Errorf("ParseRule(allow, suffix_domain, *.%s) unexpected error: %v", dom, err)
 		}
 	}
 }

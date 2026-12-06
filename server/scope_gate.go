@@ -40,20 +40,25 @@ type ScopeGateStatusDTO struct {
 }
 
 // DefaultStrictScope returns the persisted global default for new tasks when
-// createTask omits strict_scope (defaults to false for backward compatibility).
-func (m *Manager) DefaultStrictScope() bool {
+// strict_scope is omitted. Missing configuration falls back to (false, nil);
+// real database errors are returned so callers abort task creation rather than
+// silently downgrading to non-strict mode.
+func (m *Manager) DefaultStrictScope() (bool, error) {
 	if m == nil || m.pg == nil {
-		return false
+		return false, nil
 	}
 	v, ok, err := m.pg.GetSetting(settingDefaultStrictScope)
-	if err != nil || !ok {
-		return false
+	if err != nil {
+		return false, fmt.Errorf("read %s setting: %w", settingDefaultStrictScope, err)
+	}
+	if !ok {
+		return false, nil
 	}
 	switch strings.ToLower(strings.TrimSpace(v)) {
 	case "true", "1", "yes", "on":
-		return true
+		return true, nil
 	default:
-		return false
+		return false, nil
 	}
 }
 
@@ -376,6 +381,13 @@ func (m *Manager) CompileTaskScopePolicy(taskID int64) (*scope.Policy, error) {
 	return compileTaskScopePolicyFromData(taskID, m.gateVer.Add(1), globalBlocks, taskBlocks, taskAllows, manualScopes, companyScopes), nil
 }
 
+func (m *Manager) compileTaskScopePolicy(taskID int64) (*scope.Policy, error) {
+	if m != nil && m.compilePolicyHook != nil {
+		return m.compilePolicyHook(taskID)
+	}
+	return m.CompileTaskScopePolicy(taskID)
+}
+
 // EnsureTaskGate lazily starts (or reuses) the isolated loopback TaskGate for
 // a strict-scope task. Start/refresh/close operations are serialized per taskID.
 // Any initialization or policy-compilation error is returned to callers so
@@ -400,12 +412,14 @@ func (m *Manager) EnsureTaskGate(taskID int64) (*traffic.TaskGate, error) {
 		m.gateMu.Unlock()
 		return g, nil
 	}
+	epoch := m.gatePolicyEpoch
 	m.gateMu.Unlock()
 
+	canCompile := m.compilePolicyHook != nil || (m.pg != nil && m.assets != nil)
 	var pol *scope.Policy
-	if m.pg != nil && m.assets != nil {
+	if canCompile {
 		var err error
-		pol, err = m.CompileTaskScopePolicy(taskID)
+		pol, err = m.compileTaskScopePolicy(taskID)
 		if err != nil {
 			return nil, err
 		}
@@ -423,20 +437,38 @@ func (m *Manager) EnsureTaskGate(taskID int64) (*traffic.TaskGate, error) {
 		return nil, err
 	}
 
-	m.serversMu.Lock()
-	closing = m.closing
-	m.serversMu.Unlock()
-	if closing {
-		_ = g.Close()
-		return nil, fmt.Errorf("manager is closing")
-	}
+	for {
+		m.serversMu.Lock()
+		closing = m.closing
+		m.serversMu.Unlock()
+		if closing {
+			_ = g.Close()
+			return nil, fmt.Errorf("manager is closing")
+		}
 
-	m.gateMu.Lock()
-	if m.gates == nil {
-		m.gates = map[int64]*traffic.TaskGate{}
+		m.gateMu.Lock()
+		if m.gatePolicyEpoch == epoch {
+			if m.gates == nil {
+				m.gates = map[int64]*traffic.TaskGate{}
+			}
+			m.gates[taskID] = g
+			m.gateMu.Unlock()
+			break
+		}
+		epoch = m.gatePolicyEpoch
+		m.gateMu.Unlock()
+
+		// Global rules or company scopes mutated while the gate was starting;
+		// recompile the latest policy before publishing the gate.
+		if canCompile {
+			freshPol, err := m.compileTaskScopePolicy(taskID)
+			if err != nil {
+				_ = g.Close()
+				return nil, err
+			}
+			g.UpdatePolicy(freshPol)
+		}
 	}
-	m.gates[taskID] = g
-	m.gateMu.Unlock()
 	log.Printf("[scope-gate] task #%d 专属门禁代理已启动: %s (allow=%d, block=%d)",
 		taskID, g.ProxyAddr(), len(g.Policy().AllowRules), len(g.Policy().BlockRules))
 	return g, nil
@@ -520,7 +552,7 @@ func (m *Manager) RefreshTaskGatePolicy(taskID int64) error {
 	if g == nil {
 		return nil
 	}
-	pol, err := m.CompileTaskScopePolicy(taskID)
+	pol, err := m.compileTaskScopePolicy(taskID)
 	if err != nil {
 		g.UpdatePolicy(nil)
 		log.Printf("[scope-gate] task #%d 策略热刷新失败，已切为全拒绝（fail-closed）: %v", taskID, err)
@@ -533,12 +565,15 @@ func (m *Manager) RefreshTaskGatePolicy(taskID int64) error {
 }
 
 // RefreshAllTaskGatePolicies recompiles policies for every active TaskGate
-// (called when global asset_intercept_rules or company scopes mutate).
+// (called when global asset_intercept_rules or company scopes mutate) and
+// advances the global policy change epoch so concurrent EnsureTaskGate startups
+// recompile before registering.
 func (m *Manager) RefreshAllTaskGatePolicies() error {
 	if m == nil {
 		return nil
 	}
 	m.gateMu.Lock()
+	m.gatePolicyEpoch++
 	ids := make([]int64, 0, len(m.gates))
 	for id := range m.gates {
 		ids = append(ids, id)
@@ -614,6 +649,10 @@ func (m *Manager) SetTaskStrictScope(taskID string, strict bool) (*Task, error) 
 		})
 	}
 	m.taskStateMu.Unlock()
+
+	// Unconditionally evict cached task agents before starting/refreshing/closing
+	// the gate so a subsequent gate failure can never leave a stale bundle cached.
+	m.evictTaskAgents(id)
 
 	if strict {
 		if _, err := m.EnsureTaskGate(id); err != nil {
@@ -879,6 +918,9 @@ func (s *Server) updateTaskStrictScope(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	task, err := s.m.SetTaskStrictScope(taskID, *req.StrictScope)
+	if id, e := strconv.ParseInt(taskID, 10, 64); e == nil && id > 0 {
+		s.invalidateTaskAgent(id)
+	}
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
@@ -887,7 +929,6 @@ func (s *Server) updateTaskStrictScope(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "task not found")
 		return
 	}
-	s.invalidateTaskAgents()
 	dto := taskDTO(task, s.resolvedTaskStatus(task))
 	if id, e := strconv.ParseInt(task.ID, 10, 64); e == nil && dto.StrictScope {
 		dto.ScopeGateStatus = s.m.ScopeGateStatus(id)

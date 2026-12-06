@@ -66,7 +66,7 @@ var reAgentKey = regexp.MustCompile(`^[a-z][a-z0-9_]*$`)
 
 // pgReady returns the PG handle, or writes 503 and returns nil if unavailable.
 func (s *Server) pg(w http.ResponseWriter) *db.DB {
-	if s.m.pg == nil {
+	if s.m == nil || s.m.pg == nil {
 		writeErr(w, 503, "管理后台数据源(PostgreSQL)未连接")
 		return nil
 	}
@@ -1793,6 +1793,10 @@ func (s *Server) pgListProfiles(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) pgSaveProfile(w http.ResponseWriter, r *http.Request) {
+	pg := s.pg(w)
+	if pg == nil {
+		return
+	}
 	// APIKey has json:"-" on db.LLMProfile so it is never leaked to the UI on
 	// read; accept it here via a sibling field for create/update. Streaming is a
 	// *bool shadowing the embedded json:"streaming": an absent field must default
@@ -1808,25 +1812,12 @@ func (s *Server) pgSaveProfile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	p := body.LLMProfile
-	p.APIKey = strings.TrimSpace(body.APIKey)
-	p.Streaming = body.Streaming == nil || *body.Streaming
-	if p.ID > 0 && p.APIKey == "" {
-		existing, err := s.lookupProfile(p.ID)
-		if err != nil {
-			writeErr(w, 500, err.Error())
-			return
-		}
-		if existing != nil && strings.TrimSpace(existing.APIKey) != "" {
-			if !sameLLMRoute(p.Format, p.BaseURL, p.Proxy, existing.Format, existing.BaseURL, existing.Proxy) {
-				writeErr(w, 400, storedLLMKeyWithheldMsg)
-				return
-			}
-		}
-	}
-	pg := s.pg(w)
-	if pg == nil {
+	if p.ID < 0 {
+		writeErr(w, 400, "invalid profile id")
 		return
 	}
+	p.APIKey = strings.TrimSpace(body.APIKey)
+	p.Streaming = body.Streaming == nil || *body.Streaming
 	// 输出上限:负数无意义,归零(= 不发送该字段)。字段名开关只有 Chat Completions
 	// 用得上——anthropic 与 openai-responses 各自定死了字段名,存下来只会误导后续读者,
 	// 故非 openai 格式一律清空。未知取值同样清空,避免把 DB CHECK 的报错甩给用户。
@@ -1836,9 +1827,27 @@ func (s *Server) pgSaveProfile(w http.ResponseWriter, r *http.Request) {
 	if p.Format != "openai" || p.MaxTokensField != llm.MaxTokensFieldCompletion {
 		p.MaxTokensField = ""
 	}
-	id, err := pg.SaveProfile(&p)
+	var routeCheck func(existing *db.LLMProfile) error
+	if p.ID > 0 && p.APIKey == "" {
+		routeCheck = func(existing *db.LLMProfile) error {
+			if existing != nil && strings.TrimSpace(existing.APIKey) != "" {
+				if !sameLLMRoute(p.Format, p.BaseURL, p.Proxy, existing.Format, existing.BaseURL, existing.Proxy) {
+					return errStoredLLMKeyWithheld
+				}
+			}
+			return nil
+		}
+	}
+	id, err := pg.SaveProfileChecked(r.Context(), &p, routeCheck)
 	if err != nil {
-		writeErr(w, 500, err.Error())
+		switch {
+		case errors.Is(err, errStoredLLMKeyWithheld):
+			writeErr(w, 400, storedLLMKeyWithheldMsg)
+		case errors.Is(err, db.ErrLLMProfileNotFound):
+			writeErr(w, 404, err.Error())
+		default:
+			writeErr(w, 500, err.Error())
+		}
 		return
 	}
 	// Editing a profile rebuilds any task pinned to it on its next round. Reapply

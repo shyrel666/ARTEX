@@ -10,6 +10,10 @@ func TestValidateAssetInterceptRuleReq_StrictKinds(t *testing.T) {
 		{Kind: "suffix_domain", Pattern: "*.example.com"},
 		{Kind: "suffix_domain", Pattern: "*.example.com:8443"},
 		{Kind: "suffix_domain", Pattern: "*.example.com:8000-8090"},
+		{Kind: "suffix_domain", Pattern: "*.github.io"},  // public/private suffix permitted for block rules
+		{Kind: "suffix_domain", Pattern: "*.co.uk"},      // ICANN public suffix permitted for block rules
+		{Kind: "suffix_domain", Pattern: "*.gov.cn"},     // public suffix permitted for block rules
+		{Kind: "suffix_domain", Pattern: "*.com"},        // bare TLD suffix permitted for block rules
 		{Kind: "exact_ip", Pattern: "203.0.113.5"},
 		{Kind: "exact_ip", Pattern: "203.0.113.5:8080"},
 		{Kind: "exact_ip", Pattern: "2001:db8::1"},
@@ -37,8 +41,8 @@ func TestValidateAssetInterceptRuleReq_StrictKinds(t *testing.T) {
 		{Kind: "exact_domain", Pattern: "foo*.example.com"},
 		{Kind: "exact_domain", Pattern: "192.0.2.1"},
 		{Kind: "exact_domain", Pattern: "2130706433"},
-		{Kind: "suffix_domain", Pattern: "*.com"},
-		{Kind: "suffix_domain", Pattern: "*.co.uk"},
+		{Kind: "suffix_domain", Pattern: "*."},
+		{Kind: "suffix_domain", Pattern: "*"},
 		{Kind: "suffix_domain", Pattern: "*example.com"},
 		{Kind: "suffix_domain", Pattern: "a.*.example.com"},
 		{Kind: "suffix_domain", Pattern: "example.com"},
@@ -78,6 +82,18 @@ func TestValidateTaskInterceptRuleReq_AllowRejectsFuzzyAndBroadCIDR(t *testing.T
 	reqWild := taskInterceptRuleReq{Action: "allow", Kind: "exact_domain", Pattern: "*.example.com"}
 	if err := validateTaskInterceptRuleReq(&reqWild); err == nil {
 		t.Fatal("allow + exact_domain wildcard must be rejected")
+	}
+	// allow forbids public suffixes (including private suffixes like *.github.io),
+	// whereas block retains compiling and enforcing suffix blacklists.
+	for _, pat := range []string{"*.com", "*.co.uk", "*.gov.cn", "*.github.io", "*.appspot.com"} {
+		reqAllow := taskInterceptRuleReq{Action: "allow", Kind: "suffix_domain", Pattern: pat}
+		if err := validateTaskInterceptRuleReq(&reqAllow); err == nil {
+			t.Errorf("allow + public suffix %s must be rejected", pat)
+		}
+		reqBlock := taskInterceptRuleReq{Action: "block", Kind: "suffix_domain", Pattern: pat}
+		if err := validateTaskInterceptRuleReq(&reqBlock); err != nil {
+			t.Errorf("block + public suffix %s unexpected error: %v", pat, err)
+		}
 	}
 
 	// allow accepts structured rules including optional ports

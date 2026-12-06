@@ -1647,9 +1647,16 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	interceptRules = append(interceptRules, portAllowRules...)
-	strictScope := s.m.DefaultStrictScope()
+	var strictScope bool
 	if req.StrictScope != nil {
 		strictScope = *req.StrictScope
+	} else {
+		var err error
+		strictScope, err = s.m.DefaultStrictScope()
+		if err != nil {
+			writeErr(w, 500, "读取默认严格范围配置失败: "+err.Error())
+			return
+		}
 	}
 	t, err := s.m.CreateTaskWithOptions(req.Description, req.Goal, db.TaskCreateOptions{
 		Name: strings.TrimSpace(req.Name), CategoryID: req.CategoryID,
@@ -3509,10 +3516,14 @@ func (s *Server) settingsPayload() map[string]any {
 	if concLimit == 0 {
 		concLimit = defaultConcurrencyLimit // 关闭时也回显一个合理默认值给 UI
 	}
+	defaultStrict, err := s.m.DefaultStrictScope()
+	if err != nil {
+		log.Printf("[settings] 读取 default_strict_scope 失败: %v", err)
+	}
 	return map[string]any{
 		"traffic_capture":          s.m.TrafficEnabled(),
 		"agent_traffic_binding":    s.m.pg.GetBool(settingAgentTrafficBinding, false),
-		"default_strict_scope":     s.m.DefaultStrictScope(),
+		"default_strict_scope":     defaultStrict,
 		"llm_record":               s.m.LLMRecordEnabled(),
 		"web_search_enabled":       on,
 		"web_search_backend":       backend,

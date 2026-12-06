@@ -517,8 +517,12 @@ func (s *Server) toolSpawnTask() actool.CoreTool {
 			// Strict-scope inheritance: ALWAYS include real caller task (when invoked
 			// inside a task session) alongside parent_ref and source_task_ids.
 			callerTID := agent.RunInfoFrom(ctx).TaskID
+			defaultStrict, defErr := s.m.DefaultStrictScope()
+			if defErr != nil {
+				return actool.Errorf(fmt.Sprintf("读取默认严格范围配置失败: %v", defErr)), nil
+			}
 			strictScope, inheritedScopes, inheritedRules, scopeErr := resolveSpawnTaskScope(
-				callerTID, a.ParentRef, sourceIDs, s.m.DefaultStrictScope(), s.loadSpawnScopeSource,
+				callerTID, a.ParentRef, sourceIDs, defaultStrict, s.loadSpawnScopeSource,
 			)
 			if scopeErr != nil {
 				return actool.Errorf(scopeErr.Error()), nil

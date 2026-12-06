@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -637,6 +638,42 @@ func TestCompilePolicy_RejectsPublicSuffixRootAndCompanyDomains(t *testing.T) {
 	}
 }
 
+func TestCompilePolicy_BlockRuleEnforcesPublicSuffixWhileAllowRejectsIt(t *testing.T) {
+	globalBlocks := []db.AssetInterceptRule{
+		{ID: 1, Enabled: true, Kind: "suffix_domain", Pattern: "*.github.io", Note: "block pages"},
+		{ID: 2, Enabled: true, Kind: "suffix_domain", Pattern: "*.gov.cn", Note: "block gov"},
+	}
+	taskBlocks := []db.AssetInterceptRule{
+		{ID: 3, Enabled: true, Action: "block", Kind: "suffix_domain", Pattern: "*.co.uk", Note: "block uk"},
+	}
+	taskAllows := []db.AssetInterceptRule{
+		{ID: 4, Enabled: true, Action: "allow", Kind: "exact_domain", Pattern: "app.github.io"},
+		{ID: 5, Enabled: true, Action: "allow", Kind: "exact_domain", Pattern: "ok.corp.co.uk"},
+		{ID: 6, Enabled: true, Action: "allow", Kind: "exact_domain", Pattern: "safe.example.com"},
+		{ID: 7, Enabled: true, Action: "allow", Kind: "suffix_domain", Pattern: "*.github.io"}, // must be rejected
+	}
+	pol := compileTaskScopePolicyFromData(11, 1, globalBlocks, taskBlocks, taskAllows, nil, nil)
+	if len(pol.BlockRules) != 3 {
+		t.Fatalf("BlockRules len = %d, want 3 (notes=%v)", len(pol.BlockRules), pol.CompileNotes)
+	}
+	for _, note := range pol.CompileNotes {
+		if strings.Contains(note, "拦截规则") {
+			t.Fatalf("valid public-suffix block rule must not be skipped: %v", pol.CompileNotes)
+		}
+	}
+	if !strings.Contains(strings.Join(pol.CompileNotes, "\n"), "*.github.io") {
+		t.Fatalf("expected invalid allow *.github.io to be recorded in CompileNotes, got %v", pol.CompileNotes)
+	}
+	for _, blocked := range []string{"app.github.io:443", "portal.gov.cn:443", "ok.corp.co.uk:443"} {
+		if d := pol.EvalHostPort(blocked, "https"); d.Allowed || d.Code != "deny_block_rule" {
+			t.Errorf("expected deny_block_rule for %q, got %+v", blocked, d)
+		}
+	}
+	if d := pol.EvalHostPort("safe.example.com:443", "https"); !d.Allowed {
+		t.Errorf("safe.example.com should be allowed, got %+v", d)
+	}
+}
+
 func TestParseInitialManualScopes_PortPathCIDRAndPublicSuffix(t *testing.T) {
 	// Port-bearing entries must become port-restricted allow rules (never widened to all ports).
 	scopes, rules, err := parseInitialManualScopes([]db.ScopeInput{
@@ -860,5 +897,275 @@ func TestSpawnTask_MandatoryCallerStrictScopeAndRuleEnabledOR(t *testing.T) {
 	// 4. Missing caller task -> fail-closed error.
 	if _, _, _, err := resolveSpawnTaskScope(404, "99", nil, false, loader); !errors.Is(err, sql.ErrNoRows) {
 		t.Fatalf("missing caller task must fail closed with error, got %v", err)
+	}
+}
+
+type scopeGateTestConnector struct {
+	queryFn func(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error)
+	execFn  func(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error)
+}
+
+func (c *scopeGateTestConnector) Connect(context.Context) (driver.Conn, error) {
+	return &scopeGateTestConn{c: c}, nil
+}
+func (c *scopeGateTestConnector) Driver() driver.Driver { return scopeGateTestDriver{} }
+
+type scopeGateTestDriver struct{}
+
+func (scopeGateTestDriver) Open(string) (driver.Conn, error) { return nil, errors.New("unused") }
+
+type scopeGateTestConn struct{ c *scopeGateTestConnector }
+
+func (c *scopeGateTestConn) Prepare(string) (driver.Stmt, error) { return nil, errors.New("unused") }
+func (c *scopeGateTestConn) Close() error                        { return nil }
+func (c *scopeGateTestConn) Begin() (driver.Tx, error)           { return nil, errors.New("unused") }
+func (c *scopeGateTestConn) CheckNamedValue(*driver.NamedValue) error {
+	return nil
+}
+func (c *scopeGateTestConn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
+	if c.c.queryFn != nil {
+		return c.c.queryFn(ctx, query, args)
+	}
+	return &spyRows{}, nil
+}
+func (c *scopeGateTestConn) ExecContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
+	if c.c.execFn != nil {
+		return c.c.execFn(ctx, query, args)
+	}
+	return driver.RowsAffected(1), nil
+}
+
+func openScopeGateTestDB(t *testing.T, conn *scopeGateTestConnector) *db.DB {
+	t.Helper()
+	raw := sql.OpenDB(conn)
+	t.Cleanup(func() { _ = raw.Close() })
+	return &db.DB{DB: raw}
+}
+
+func TestSetTaskStrictScope_UnconditionallyEvictsAgentCacheOnGateFailure(t *testing.T) {
+	// 1. EnsureTaskGate fails (empty dir -> no CA dir) after DB + in-memory strict_scope=true commit.
+	pg := openScopeGateTestDB(t, &scopeGateTestConnector{
+		execFn: func(_ context.Context, query string, _ []driver.NamedValue) (driver.Result, error) {
+			if strings.Contains(query, "UPDATE tasks SET strict_scope") {
+				return driver.RowsAffected(1), nil
+			}
+			return driver.RowsAffected(0), nil
+		},
+	})
+	task := &Task{ID: "42", StrictScope: false}
+	m := &Manager{
+		dir:   "", // causes EnsureTaskGate to fail
+		pg:    pg,
+		tasks: map[string]*Task{"42": task},
+	}
+	s := &Server{
+		m:          m,
+		taskAgents: map[string]*taskAgentBundle{"42": {}},
+	}
+	m.servers = map[*Server]struct{}{s: {}}
+
+	if _, err := m.SetTaskStrictScope("42", true); err == nil {
+		t.Fatal("expected EnsureTaskGate error when manager dir is empty")
+	}
+	s.taskAgentMu.Lock()
+	_, stillCached := s.taskAgents["42"]
+	gen := s.taskAgentGen["42"]
+	s.taskAgentMu.Unlock()
+	if stillCached {
+		t.Fatal("SetTaskStrictScope must evict cached task agent even when EnsureTaskGate fails")
+	}
+	if gen == 0 {
+		t.Fatal("SetTaskStrictScope must bump taskAgentGen even when EnsureTaskGate fails")
+	}
+	if got := s.agentsForTask(task); got != nil {
+		t.Fatalf("agentsForTask after failed strict_scope enable must fail closed (nil), got %+v", got)
+	}
+
+	// 2. HTTP handler updateTaskStrictScope must also evict cache even if server isn't in m.servers
+	//    and SetTaskStrictScope returns an error during gate startup/refresh.
+	task2 := &Task{ID: "43", StrictScope: false}
+	m2 := &Manager{
+		dir:   "",
+		pg:    pg,
+		tasks: map[string]*Task{"43": task2},
+	}
+	s2 := &Server{
+		m:          m2,
+		taskAgents: map[string]*taskAgentBundle{"43": {}},
+	}
+	req := httptest.NewRequest(http.MethodPut, "/api/tasks/43/strict-scope", strings.NewReader(`{"strict_scope":true}`))
+	req.SetPathValue("id", "43")
+	rec := httptest.NewRecorder()
+	s2.updateTaskStrictScope(rec, req)
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("updateTaskStrictScope status = %d, want 500 (body=%s)", rec.Code, rec.Body.String())
+	}
+	s2.taskAgentMu.Lock()
+	_, stillCached2 := s2.taskAgents["43"]
+	s2.taskAgentMu.Unlock()
+	if stillCached2 {
+		t.Fatal("updateTaskStrictScope must evict task agent cache even when SetTaskStrictScope fails")
+	}
+
+	// 3. Even if EnsureTaskGate succeeds and RefreshTaskGatePolicy fails (DB unavailable for compile),
+	//    cached agent bundle is already evicted.
+	task3 := &Task{ID: "44", StrictScope: false}
+	m3 := &Manager{
+		dir:   t.TempDir(),
+		pg:    pg, // assets == nil -> EnsureTaskGate skips compile, RefreshTaskGatePolicy fails
+		tasks: map[string]*Task{"44": task3},
+	}
+	defer m3.CloseAllTaskGates()
+	s3 := &Server{
+		m:          m3,
+		taskAgents: map[string]*taskAgentBundle{"44": {}},
+	}
+	m3.servers = map[*Server]struct{}{s3: {}}
+	if _, err := m3.SetTaskStrictScope("44", true); err == nil {
+		t.Fatal("expected RefreshTaskGatePolicy error when assets store is nil")
+	}
+	s3.taskAgentMu.Lock()
+	_, stillCached3 := s3.taskAgents["44"]
+	s3.taskAgentMu.Unlock()
+	if stillCached3 {
+		t.Fatal("SetTaskStrictScope must evict cached task agent even when RefreshTaskGatePolicy fails")
+	}
+}
+
+func TestEnsureTaskGate_RecompilesWhenGlobalPolicyEpochChangesDuringStartup(t *testing.T) {
+	allowVictim, err := scope.ParseRule(1, "task_allow", scope.ActionAllow, scope.KindExactDomain, "victim.example.com", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	blockVictim, err := scope.ParseRule(2, "global_block", scope.ActionBlock, scope.KindExactDomain, "victim.example.com", "global deny")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Global rule refresh during gate startup bumps epoch -> EnsureTaskGate must recompile before registering.
+	var compiles atomic.Int32
+	m := &Manager{dir: t.TempDir()}
+	defer m.CloseAllTaskGates()
+	m.compilePolicyHook = func(taskID int64) (*scope.Policy, error) {
+		n := compiles.Add(1)
+		if n == 1 {
+			// Simulate a concurrent global rule / company scope refresh occurring after
+			// initial policy compile and before EnsureTaskGate registers m.gates[taskID].
+			if err := m.RefreshAllTaskGatePolicies(); err != nil {
+				t.Errorf("RefreshAllTaskGatePolicies during startup: %v", err)
+			}
+			return scope.CompilePolicy(taskID, 1, scope.Options{Strict: true}, nil, []scope.Rule{allowVictim}), nil
+		}
+		return scope.CompilePolicy(taskID, 2, scope.Options{Strict: true}, []scope.Rule{blockVictim}, []scope.Rule{allowVictim}), nil
+	}
+
+	g, err := m.EnsureTaskGate(61)
+	if err != nil {
+		t.Fatalf("EnsureTaskGate: %v", err)
+	}
+	if compiles.Load() != 2 {
+		t.Fatalf("compile count = %d, want 2 (initial + epoch-triggered recompile)", compiles.Load())
+	}
+	if dec := g.Policy().EvalHostPort("victim.example.com:443", "https"); dec.Allowed || dec.Code != "deny_block_rule" {
+		t.Fatalf("gate published stale pre-epoch policy: %+v, want deny_block_rule", dec)
+	}
+
+	// 2. If recompile after epoch change fails, EnsureTaskGate must fail closed,
+	//    close the newly opened gate, and leave m.gates[taskID] unregistered.
+	var failCompiles atomic.Int32
+	mFail := &Manager{dir: t.TempDir()}
+	defer mFail.CloseAllTaskGates()
+	mFail.compilePolicyHook = func(taskID int64) (*scope.Policy, error) {
+		if failCompiles.Add(1) == 1 {
+			_ = mFail.RefreshAllTaskGatePolicies()
+			return scope.CompilePolicy(taskID, 1, scope.Options{Strict: true}, nil, []scope.Rule{allowVictim}), nil
+		}
+		return nil, errors.New("simulated recompile db failure")
+	}
+	if gFail, err := mFail.EnsureTaskGate(62); err == nil || gFail != nil {
+		t.Fatalf("EnsureTaskGate expected recompile failure, got (%v, %v)", gFail, err)
+	}
+	mFail.gateMu.Lock()
+	_, registered := mFail.gates[62]
+	mFail.gateMu.Unlock()
+	if registered {
+		t.Fatal("failed epoch recompile must not register gate in m.gates")
+	}
+}
+
+func TestDefaultStrictScope_DistinguishesNotFoundFromDBError(t *testing.T) {
+	// 1. Missing setting row -> (false, nil).
+	pgMissing := openScopeGateTestDB(t, &scopeGateTestConnector{
+		queryFn: func(_ context.Context, _ string, _ []driver.NamedValue) (driver.Rows, error) {
+			return &spyRows{cols: []string{"value"}}, nil
+		},
+	})
+	mMissing := &Manager{pg: pgMissing}
+	if got, err := mMissing.DefaultStrictScope(); err != nil || got {
+		t.Fatalf("missing setting: got (%v, %v), want (false, nil)", got, err)
+	}
+
+	// 2. Stored "true" -> (true, nil); stored "false" -> (false, nil).
+	pgTrue := openScopeGateTestDB(t, &scopeGateTestConnector{
+		queryFn: func(_ context.Context, _ string, _ []driver.NamedValue) (driver.Rows, error) {
+			return &spyRows{cols: []string{"value"}, data: [][]driver.Value{{"true"}}}, nil
+		},
+	})
+	if got, err := (&Manager{pg: pgTrue}).DefaultStrictScope(); err != nil || !got {
+		t.Fatalf("true setting: got (%v, %v), want (true, nil)", got, err)
+	}
+	pgFalse := openScopeGateTestDB(t, &scopeGateTestConnector{
+		queryFn: func(_ context.Context, _ string, _ []driver.NamedValue) (driver.Rows, error) {
+			return &spyRows{cols: []string{"value"}, data: [][]driver.Value{{"false"}}}, nil
+		},
+	})
+	if got, err := (&Manager{pg: pgFalse}).DefaultStrictScope(); err != nil || got {
+		t.Fatalf("false setting: got (%v, %v), want (false, nil)", got, err)
+	}
+
+	// 3. Real DB error -> returns error (never silently downgrades to false).
+	dbErr := errors.New("simulated postgres timeout")
+	var taskInsertCalled atomic.Bool
+	pgBroken := openScopeGateTestDB(t, &scopeGateTestConnector{
+		queryFn: func(_ context.Context, query string, _ []driver.NamedValue) (driver.Rows, error) {
+			if strings.Contains(query, "FROM settings") {
+				return nil, dbErr
+			}
+			taskInsertCalled.Store(true)
+			return nil, errors.New("unexpected query after default_strict_scope failure: " + query)
+		},
+		execFn: func(_ context.Context, query string, _ []driver.NamedValue) (driver.Result, error) {
+			taskInsertCalled.Store(true)
+			return nil, errors.New("unexpected exec after default_strict_scope failure: " + query)
+		},
+	})
+	mBroken := &Manager{pg: pgBroken}
+	if got, err := mBroken.DefaultStrictScope(); err == nil || !errors.Is(err, dbErr) || got {
+		t.Fatalf("DB error: got (%v, %v), want (false, %v)", got, err, dbErr)
+	}
+
+	// 4. createTask with omitted strict_scope must abort with 500 instead of downgrading.
+	sBroken := &Server{m: mBroken}
+	req := httptest.NewRequest(http.MethodPost, "/api/tasks", strings.NewReader(`{"description":"desc","goal":"goal"}`))
+	rec := httptest.NewRecorder()
+	sBroken.createTask(rec, req)
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("createTask on default_strict_scope DB error status = %d, want 500 (body=%s)", rec.Code, rec.Body.String())
+	}
+	if taskInsertCalled.Load() {
+		t.Fatal("createTask must abort before creating task when default_strict_scope read fails")
+	}
+
+	// 5. spawn_task tool must also abort on default_strict_scope DB error.
+	spawnTool := sBroken.toolSpawnTask()
+	res, err := spawnTool.Call(context.Background(), json.RawMessage(`{"description":"sub desc","goal":"sub goal"}`), nil)
+	if err != nil {
+		t.Fatalf("toolSpawnTask returned unexpected Go error: %v", err)
+	}
+	if !res.IsError || !strings.Contains(contentBlocksText(res.Content), "读取默认严格范围配置失败") {
+		t.Fatalf("toolSpawnTask must abort on default_strict_scope DB error, got: %+v", res)
+	}
+	if taskInsertCalled.Load() {
+		t.Fatal("toolSpawnTask must abort before creating task when default_strict_scope read fails")
 	}
 }

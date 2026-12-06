@@ -20,6 +20,7 @@ import (
 )
 
 type taskAgentBundle struct {
+	strictScope    bool
 	runtime        *taskLLMRuntime // goal decomposition runtime
 	plannerRuntime *taskLLMRuntime
 	workerRuntime  *taskLLMRuntime
@@ -569,8 +570,9 @@ func (s *Server) invalidateTaskAgent(taskID int64) {
 func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 	taskID, _ := strconv.ParseInt(t.ID, 10, 64)
 	for attempt := 0; attempt < 3; attempt++ {
+		wantStrict := t.lifecycleSnapshot().StrictScope
 		s.taskAgentMu.Lock()
-		if bundle := s.taskAgents[t.ID]; bundle != nil {
+		if bundle := s.taskAgents[t.ID]; bundle != nil && bundle.strictScope == wantStrict {
 			s.taskAgentMu.Unlock()
 			return bundle
 		}
@@ -650,7 +652,8 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 		main.SetSteerWork(s.engine.SteerWork) // steer_work：人对运行中 work 实时纠偏
 
 		s.taskAgentMu.Lock()
-		if bundle := s.taskAgents[t.ID]; bundle != nil {
+		curStrict := t.lifecycleSnapshot().StrictScope
+		if bundle := s.taskAgents[t.ID]; bundle != nil && bundle.strictScope == curStrict {
 			s.taskAgentMu.Unlock()
 			return bundle
 		}
@@ -658,8 +661,8 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 		if s.taskAgentGen != nil {
 			curGen = s.taskAgentGen[t.ID]
 		}
-		if s.taskAgentEpoch != epoch || curGen != gen {
-			// Gate or global cache was invalidated while resolving proxyInfo; retry.
+		if s.taskAgentEpoch != epoch || curGen != gen || proxyInfo.StrictScope != curStrict {
+			// Gate, strict_scope, or global cache was invalidated while resolving proxyInfo; retry.
 			s.taskAgentMu.Unlock()
 			continue
 		}
@@ -682,7 +685,8 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 		}
 		pl.SetCompactor(t.compactor)
 		bundle := &taskAgentBundle{
-			runtime: goalRuntime, plannerRuntime: plannerRuntime, workerRuntime: workerRuntime,
+			strictScope: proxyInfo.StrictScope,
+			runtime:     goalRuntime, plannerRuntime: plannerRuntime, workerRuntime: workerRuntime,
 			mainRuntime: mainRuntime, pl: pl, wk: wk, main: main,
 		}
 		if s.taskAgents == nil {
