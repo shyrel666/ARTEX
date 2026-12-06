@@ -24,6 +24,7 @@ type taskTemplateRequest struct {
 	Goal           *string                `json:"goal"`
 	CategoryID     *int64                 `json:"category_id"`
 	InterceptRules []taskInterceptRuleReq `json:"intercept_rules"`
+	StrictScope    *bool                  `json:"strict_scope"`
 }
 
 // decodeTaskTemplateRequest decodes the body into req and returns the set of
@@ -131,6 +132,7 @@ func (s *Server) pgCreateTaskTemplate(w http.ResponseWriter, r *http.Request) {
 		Goal:           stringValue(req.Goal),
 		CategoryID:     req.CategoryID,
 		InterceptRules: rules,
+		StrictScope:    req.StrictScope != nil && *req.StrictScope,
 	})
 	if err != nil {
 		writeTaskTemplateErr(w, err)
@@ -160,11 +162,11 @@ func (s *Server) pgUpdateTaskTemplate(w http.ResponseWriter, r *http.Request) {
 	}
 	_, catPresent := present["category_id"]
 	_, rulesPresent := present["intercept_rules"]
-	if req.Name == nil && req.Description == nil && req.Goal == nil && !catPresent && !rulesPresent {
-		writeErr(w, http.StatusBadRequest, "至少需要提供 name、description、goal、category_id 或 intercept_rules")
+	if req.Name == nil && req.Description == nil && req.Goal == nil && !catPresent && !rulesPresent && req.StrictScope == nil {
+		writeErr(w, http.StatusBadRequest, "至少需要提供 name、description、goal、category_id、intercept_rules 或 strict_scope")
 		return
 	}
-	patch := db.TaskTemplatePatch{Name: req.Name, Description: req.Description, Goal: req.Goal}
+	patch := db.TaskTemplatePatch{Name: req.Name, Description: req.Description, Goal: req.Goal, StrictScope: req.StrictScope}
 	if catPresent {
 		patch.SetCategoryID = true
 		patch.CategoryID = req.CategoryID

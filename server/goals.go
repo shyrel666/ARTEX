@@ -11,6 +11,7 @@ import (
 
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/intercept"
 )
 
 type goalSpec struct {
@@ -444,8 +445,15 @@ func (s *Server) createGoals(ctx context.Context, t *Task, emit func(db.Activity
 	}
 	taskID, _ := strconv.ParseInt(t.ID, 10, 64)
 	s.engine.BeginLLMCall(t.ID)
-	goalRuntime := s.agentsForTask(t).runtime
-	decomposed := agent.DecomposeGoalsWithProvider(agent.WithHooks(ctx, s.agentHooks), goalRuntime, s.m.dir, t.Goal, t.Description, as, t.Store, taskID, goalRuntime.nonStreaming(), goalRuntime.maxTokens(), emit)
+	goalRuntime := &taskLLMRuntime{s: s, taskID: t.ID, agentKey: "goals"}
+	if b := s.agentsForTask(t); b != nil && b.runtime != nil {
+		goalRuntime = b.runtime
+	}
+	goalCtx := agent.WithHooks(ctx, s.agentHooks)
+	if t.lifecycleSnapshot().StrictScope {
+		goalCtx = intercept.WithStrictScope(goalCtx, true)
+	}
+	decomposed := agent.DecomposeGoalsWithProvider(goalCtx, goalRuntime, s.m.dir, t.Goal, t.Description, as, t.Store, taskID, goalRuntime.nonStreaming(), goalRuntime.maxTokens(), emit)
 	s.engine.EndLLMCall(t.ID)
 	for _, g := range decomposed {
 		if strings.TrimSpace(g.Text) != "" {

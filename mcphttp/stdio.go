@@ -8,6 +8,9 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"runtime"
+	"sort"
+	"strings"
 	"sync"
 	"time"
 )
@@ -40,6 +43,14 @@ func NewStdio(ctx context.Context, server, command string, env map[string]string
 // subsequent roundTrip calls pass the caller's ctx through unchanged. When
 // timeout > 0, timeout applies uniformly to the handshake and each roundTrip.
 func NewStdioWithTimeout(ctx context.Context, server, command string, env map[string]string, timeout time.Duration, args ...string) (*Client, error) {
+	return NewStdioWithForcedEnv(ctx, server, command, env, nil, timeout, args...)
+}
+
+// NewStdioWithForcedEnv starts an MCP subprocess combining os.Environ(), user
+// env (m.Env), and forceEnv (such as strict task proxy variables). On Windows,
+// keys are deduplicated case-insensitively; on all platforms, forceEnv always
+// overrides any case-variant key supplied by os.Environ() or env.
+func NewStdioWithForcedEnv(ctx context.Context, server, command string, env map[string]string, forceEnv []string, timeout time.Duration, args ...string) (*Client, error) {
 	if timeout < 0 {
 		timeout = 0
 	}
@@ -53,11 +64,8 @@ func NewStdioWithTimeout(ctx context.Context, server, command string, env map[st
 		return nil, err
 	}
 	cmd := exec.Command(command, args...)
-	if len(env) > 0 {
-		cmd.Env = os.Environ()
-		for key, value := range env {
-			cmd.Env = append(cmd.Env, key+"="+value)
-		}
+	if len(env) > 0 || len(forceEnv) > 0 {
+		cmd.Env = MergeEnv(os.Environ(), env, forceEnv)
 	}
 	transport, err := startStdio(ctx, cmd, timeout)
 	if err != nil {
@@ -69,6 +77,104 @@ func NewStdioWithTimeout(ctx context.Context, server, command string, env map[st
 		return nil, err
 	}
 	return c, nil
+}
+
+// MergeEnv combines base ("KEY=VALUE"), user-configured env map, and forceEnv
+// overrides ("KEY=VALUE") so forceEnv always wins over base and userEnv.
+// On Windows keys are deduplicated case-insensitively; on Unix exact keys are
+// preserved except that any case-variant of a key in forceEnv is stripped from
+// base and userEnv before appending forceEnv.
+func MergeEnv(base []string, userEnv map[string]string, forceEnv []string) []string {
+	userSlice := sortedEnvSlice(userEnv)
+	if runtime.GOOS == "windows" {
+		return MergeEnvFold(base, userSlice, forceEnv)
+	}
+	forcedUpper := make(map[string]bool, len(forceEnv))
+	for _, e := range forceEnv {
+		if k, _, ok := strings.Cut(e, "="); ok && k != "" {
+			forcedUpper[strings.ToUpper(k)] = true
+		}
+	}
+	out := make([]string, 0, len(base)+len(userSlice)+len(forceEnv))
+	idx := make(map[string]int, len(base)+len(userSlice)+len(forceEnv))
+	put := func(entry string, skipForced bool) {
+		k, _, ok := strings.Cut(entry, "=")
+		if !ok || k == "" {
+			return
+		}
+		if skipForced && forcedUpper[strings.ToUpper(k)] {
+			return
+		}
+		if pos, exists := idx[k]; exists {
+			out[pos] = entry
+			return
+		}
+		idx[k] = len(out)
+		out = append(out, entry)
+	}
+	for _, e := range base {
+		put(e, true)
+	}
+	for _, e := range userSlice {
+		put(e, true)
+	}
+	for _, e := range forceEnv {
+		put(e, false)
+	}
+	return out
+}
+
+// MergeEnvFold merges base with override layers using case-insensitive key
+// deduplication (Windows CreateProcess semantics). Later entries overwrite
+// earlier ones; if a duplicate key carries the identical value, an existing
+// all-uppercase name (e.g. HTTP_PROXY) is preserved for ergonomics.
+func MergeEnvFold(base []string, layers ...[]string) []string {
+	out := make([]string, 0, len(base))
+	idx := make(map[string]int, len(base))
+	apply := func(entry string) {
+		k, v, ok := strings.Cut(entry, "=")
+		if !ok || k == "" {
+			return
+		}
+		uk := strings.ToUpper(k)
+		if pos, exists := idx[uk]; exists {
+			prevK, prevV, _ := strings.Cut(out[pos], "=")
+			if prevV == v && prevK == uk && k != uk {
+				return
+			}
+			out[pos] = entry
+			return
+		}
+		idx[uk] = len(out)
+		out = append(out, entry)
+	}
+	for _, e := range base {
+		apply(e)
+	}
+	for _, layer := range layers {
+		for _, e := range layer {
+			apply(e)
+		}
+	}
+	return out
+}
+
+func sortedEnvSlice(m map[string]string) []string {
+	if len(m) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		if k != "" {
+			keys = append(keys, k)
+		}
+	}
+	sort.Strings(keys)
+	out := make([]string, 0, len(keys))
+	for _, k := range keys {
+		out = append(out, k+"="+m[k])
+	}
+	return out
 }
 
 func startStdio(ctx context.Context, cmd *exec.Cmd, timeout time.Duration) (*stdioTransport, error) {

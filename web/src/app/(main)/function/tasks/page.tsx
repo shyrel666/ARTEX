@@ -35,6 +35,7 @@ import {
   PlusIcon,
   SaveIcon,
   SearchIcon,
+  ShieldCheckIcon,
   SlidersHorizontalIcon,
   StarIcon,
   TagsIcon,
@@ -3086,6 +3087,8 @@ function CreateTaskSheet({
   const [heartbeatMin, setHeartbeatMin] = React.useState("10"); // planner 心跳(分钟);默认10,下限10(与后端一致)
   const [seedFirstIntent, setSeedFirstIntent] = React.useState(false); // 创建时下发种子意图,worker 免等首轮 planner 直接开跑;默认关闭,走标准先规划再执行
   const [coverageEnabled, setCoverageEnabled] = React.useState(true); // 资产覆盖度功能;默认开。关闭=不计算/展示覆盖度、不累积范围、隐藏范围类工具(company 关联不受影响)
+  const [strictScope, setStrictScope] = React.useState(false); // 严格范围门禁：仅放行人工授权白名单，默认关闭
+  const [manualScopesText, setManualScopesText] = React.useState(""); // 严格模式下创建时一次性录入的初始人工白名单
   const [interceptRules, setInterceptRules] = React.useState<AssetInterceptRuleInput[]>([]); // 任务级资产拦截规则(仅本任务生效,不进全局表)
   // 方式1 文件上传:建任务前把文件暂存到 drafts/<draftId>/uploads/,拿回绝对路径追加进描述。
   const [uploading, setUploading] = React.useState(false);
@@ -3141,6 +3144,10 @@ function CreateTaskSheet({
     try {
       const timeoutSec = Math.max(0, Math.floor(Number(timeoutMin) || 0)) * 60;
       const heartbeatSec = Math.max(10, Math.floor(Number(heartbeatMin) || 10)) * 60; // 下限 10min，与后端归一一致
+      const manualScopes = manualScopesText
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter(Boolean);
       await api.createTask({
         name: name.trim(),
         categoryId: categoryID,
@@ -3153,6 +3160,8 @@ function CreateTaskSheet({
         seedFirstIntent,
         planHeartbeatSeconds: heartbeatSec,
         coverageEnabled,
+        strictScope,
+        manualScopes,
         interceptRules: interceptRules
           .map((r) => ({ ...r, pattern: r.pattern.trim() }))
           .filter((r) => r.pattern !== ""),
@@ -3170,6 +3179,8 @@ function CreateTaskSheet({
       setHeartbeatMin("10");
       setSeedFirstIntent(false);
       setCoverageEnabled(true);
+      setStrictScope(false);
+      setManualScopesText("");
       setInterceptRules([]);
       setUploadCount(0);
       draftIdRef.current = "";
@@ -3215,6 +3226,9 @@ function CreateTaskSheet({
                 setGoal(template.goal);
                 setCategoryID(template.category_id ?? undefined);
                 setInterceptRules(template.intercept_rules ?? []);
+                if (template.strict_scope !== undefined) {
+                  setStrictScope(Boolean(template.strict_scope));
+                }
                 setUploadCount(0);
               }}
               portalContainer={sheetContentRef}
@@ -3309,6 +3323,48 @@ function CreateTaskSheet({
                 创建任务时会将所选企业当前已有资产加入“测试资产”，并将域名、IP、CIDR、ICP 和企业关键词提供给 Agent
                 作为范围上下文；不会自动生成意图或强制改变执行目标。
               </FieldDescription>
+            </Field>
+            <Field>
+              <div className="flex items-center justify-between gap-3 rounded-lg border px-3 py-2.5">
+                <div className="flex flex-col gap-0.5">
+                  <Label htmlFor="strict-scope" className="flex items-center gap-1.5 text-sm font-medium">
+                    <ShieldCheckIcon className="size-4 text-sky-500" />
+                    严格范围门禁（非白名单拒绝出站）
+                  </Label>
+                  <p className="text-muted-foreground text-xs">
+                    仅人工录入的测试范围、关联企业人工范围与「允许」规则生效；未配置白名单时将拒绝全部出站，且自动禁用 WebFetch / Monitor / web_search。
+                  </p>
+                </div>
+                <Switch id="strict-scope" checked={strictScope} onCheckedChange={setStrictScope} />
+              </div>
+              {strictScope && (
+                <div className="mt-2 grid gap-2 rounded-lg border border-sky-500/30 bg-sky-500/5 p-3">
+                  <Label htmlFor="manual-scopes" className="text-xs font-medium">
+                    初始人工白名单（可选，每行一条：根域 / 子域 / IP / CIDR）
+                  </Label>
+                  <Textarea
+                    id="manual-scopes"
+                    rows={4}
+                    className="min-h-24 font-mono text-xs"
+                    placeholder={"example.com\napp.example.com\n203.0.113.10\n192.168.1.0/24"}
+                    value={manualScopesText}
+                    onChange={(e) => setManualScopesText(e.target.value)}
+                  />
+                  <p className="text-muted-foreground text-xs">
+                    {(() => {
+                      const lines = manualScopesText
+                        .split(/\r?\n/)
+                        .map((s) => s.trim())
+                        .filter(Boolean);
+                      const hasAllowRule = interceptRules.some((r) => r.action === "allow" && r.pattern.trim() !== "");
+                      if (lines.length === 0 && companyIDs.length === 0 && !hasAllowRule) {
+                        return "提示：当前未配置初始白名单、关联企业或允许规则，任务启动后将拒绝所有出站请求（创建后也可在总览页补充）。";
+                      }
+                      return `已填写 ${lines.length} 条初始人工白名单；如需限制特定端口（如 example.com:8443）或子域通配，可在下方规则添加「允许」规则。`;
+                    })()}
+                  </p>
+                </div>
+              )}
             </Field>
             <Field>
               <FieldLabel htmlFor="task-intercept-rules">任务级资产拦截 / 允许规则（可选）</FieldLabel>

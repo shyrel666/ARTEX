@@ -2,7 +2,9 @@ package server
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"strconv"
@@ -248,6 +250,127 @@ func (s *Server) toolListLLMProfiles() actool.CoreTool {
 		})
 }
 
+type spawnScopeSource struct {
+	TaskID       int64
+	StrictScope  bool
+	ManualScopes []db.TaskScope
+	Rules        []db.AssetInterceptRule
+}
+
+// resolveSpawnScopeInheritance implements least-privilege strict-scope inheritance
+// for spawn_task:
+//   - Strict parent (parent_ref): force strict_scope=true, copy all manual
+//     task_scope rows and all parent intercept rules (block + allow), plus any
+//     additional block rules from source_task_ids (never widening allowlists).
+//   - No strict parent, but >=1 strict source_task_ids: force strict_scope=true,
+//     merge only block rules from all sources, leave manual scopes and allow
+//     rules EMPTY (fail-closed, Decision 4).
+//   - Neither parent nor any source is strict: inherit defaultStrict with no
+//     copied scopes/rules.
+func resolveSpawnScopeInheritance(parent *spawnScopeSource, sources []spawnScopeSource, defaultStrict bool) (strict bool, manualScopes []db.TaskScope, rules []db.TaskInterceptRuleInput) {
+	seenRule := map[string]bool{}
+	addRule := func(r db.AssetInterceptRule) {
+		action := r.Action
+		if action != "allow" {
+			action = "block"
+		}
+		key := action + "\x00" + r.Kind + "\x00" + strings.TrimSpace(r.Pattern)
+		if seenRule[key] {
+			return
+		}
+		seenRule[key] = true
+		rules = append(rules, db.TaskInterceptRuleInput{
+			Enabled: r.Enabled,
+			Action:  action,
+			Kind:    r.Kind,
+			Pattern: r.Pattern,
+			Note:    r.Note,
+		})
+	}
+
+	if parent != nil && parent.StrictScope {
+		strict = true
+		reason := fmt.Sprintf("继承自父任务 #%d", parent.TaskID)
+		for _, ts := range parent.ManualScopes {
+			if ts.Source != "manual" {
+				continue
+			}
+			cp := ts
+			cp.ID = 0
+			cp.TaskID = 0
+			cp.Source = "manual"
+			cp.Reason = reason
+			manualScopes = append(manualScopes, cp)
+		}
+		for _, r := range parent.Rules {
+			addRule(r)
+		}
+		for _, src := range sources {
+			for _, r := range src.Rules {
+				if r.Action != "allow" {
+					addRule(r)
+				}
+			}
+		}
+		return strict, manualScopes, rules
+	}
+
+	anyStrictSource := false
+	for _, src := range sources {
+		if src.StrictScope {
+			anyStrictSource = true
+			break
+		}
+	}
+	if anyStrictSource {
+		strict = true
+		// Least-privilege (Decision 4): merge block rules only, allowlist empty (fail-closed).
+		if parent != nil {
+			for _, r := range parent.Rules {
+				if r.Action != "allow" {
+					addRule(r)
+				}
+			}
+		}
+		for _, src := range sources {
+			for _, r := range src.Rules {
+				if r.Action != "allow" {
+					addRule(r)
+				}
+			}
+		}
+		return true, nil, rules
+	}
+
+	return defaultStrict, nil, nil
+}
+
+func (s *Server) loadSpawnScopeSource(taskID int64) (*spawnScopeSource, error) {
+	if taskID <= 0 {
+		return nil, nil
+	}
+	strict, err := s.m.taskStrictScopeChecked(taskID)
+	if err != nil {
+		return nil, err
+	}
+	src := &spawnScopeSource{TaskID: taskID, StrictScope: strict}
+	if as := s.m.Assets(); as != nil {
+		rules, err := as.ListTaskInterceptRules(taskID)
+		if err != nil {
+			return nil, err
+		}
+		src.Rules = rules
+		if strict {
+			scopes, err := as.ListManualTaskScope(taskID)
+			if err != nil {
+				return nil, err
+			}
+			src.ManualScopes = scopes
+		}
+	}
+	return src, nil
+}
+
 func (s *Server) toolSpawnTask() actool.CoreTool {
 	return wrTool("spawn_task",
 		"新建一个子任务并启动探索引擎，返回 task_id。用于把一件事(如一道题/一个目标)派成独立任务。parent_ref 可选：填当前编排关联的父任务 id 做父子关联。",
@@ -261,7 +384,7 @@ func (s *Server) toolSpawnTask() actool.CoreTool {
 			"plan_heartbeat_seconds": map[string]any{"type": "integer", "description": "可选：planner 心跳触发间隔(秒)。距上轮规划结束/任务开始满该值且期间无触发 → 触发一轮规划(兜底死锁 + 唤醒去监督飞行中的 worker)。留空或 0 = 默认 600(10min)；"},
 			"seed_first_intent":      map[string]any{"type": "boolean", "description": "可选：对于简单任务可开启，创建时直接下发一条种子意图(内容=描述+目标)让 worker 免等首轮 planner 直接开跑测试；默认 false(走标准先规划再执行)。"},
 		}, "description", "goal"),
-		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
+		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {
 				Description          string          `json:"description"`
 				Goal                 string          `json:"goal"`
@@ -315,11 +438,43 @@ func (s *Server) toolSpawnTask() actool.CoreTool {
 			if pin != nil {
 				llmIDs = []int64{*pin}
 			}
+			// Strict-scope inheritance: explicit parent_ref (or caller's own task if
+			// invoked from inside a task session) plus source_task_ids.
+			var parentSrc *spawnScopeSource
+			effectiveParentRef := strings.TrimSpace(a.ParentRef)
+			if effectiveParentRef == "" {
+				if callerTID := agent.RunInfoFrom(ctx).TaskID; callerTID > 0 {
+					effectiveParentRef = strconv.FormatInt(callerTID, 10)
+				}
+			}
+			if effectiveParentRef != "" {
+				if pid, perr := strconv.ParseInt(effectiveParentRef, 10, 64); perr == nil && pid > 0 {
+					ps, lerr := s.loadSpawnScopeSource(pid)
+					if lerr != nil && !errors.Is(lerr, sql.ErrNoRows) {
+						return actool.Errorf(fmt.Sprintf("读取父任务 #%d 范围策略失败（fail-closed）: %v", pid, lerr)), nil
+					}
+					parentSrc = ps
+				}
+			}
+			srcSnapshots := make([]spawnScopeSource, 0, len(sourceIDs))
+			for _, sid := range sourceIDs {
+				ss, lerr := s.loadSpawnScopeSource(sid)
+				if lerr != nil {
+					return actool.Errorf(fmt.Sprintf("读取来源任务 #%d 范围策略失败（fail-closed）: %v", sid, lerr)), nil
+				}
+				if ss != nil {
+					srcSnapshots = append(srcSnapshots, *ss)
+				}
+			}
+			strictScope, inheritedScopes, inheritedRules := resolveSpawnScopeInheritance(parentSrc, srcSnapshots, s.m.DefaultStrictScope())
 			t, err := s.m.CreateTaskWithOptions(a.Description, a.Goal, db.TaskCreateOptions{
 				SourceTaskIDs:        sourceIDs,
 				LLMProfileIDs:        llmIDs,
 				TimeoutSeconds:       a.TimeoutSeconds,
 				PlanHeartbeatSeconds: a.PlanHeartbeatSeconds,
+				StrictScope:          &strictScope,
+				InitialManualScopes:  inheritedScopes,
+				InterceptRules:       inheritedRules,
 			})
 			if err != nil {
 				return actool.Errorf(err.Error()), nil

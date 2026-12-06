@@ -20,7 +20,14 @@ import {
   XIcon,
 } from "lucide-react";
 
+import {
+  ASSET_INTERCEPT_KIND_OPTIONS,
+  isFuzzyInterceptKind,
+  normalizeKindForAction,
+} from "@/components/asset-intercept-rules-editor";
 import { StatusBadge } from "@/components/status-badge";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
@@ -34,6 +41,7 @@ import type {
   AssetInterceptRule,
   Finding,
   ModelTokenStat,
+  ScopeGateStatus,
   Stats,
   Task,
   TaskConstraint,
@@ -104,8 +112,9 @@ function StatCard({
   );
 }
 
-export function OverviewTab({ taskId }: { taskId: string }) {
+export function OverviewTab({ taskId, onTaskUpdated }: { taskId: string; onTaskUpdated?: () => void }) {
   const [task, setTask] = React.useState<Task | null>(null);
+  const [scopeRevision, setScopeRevision] = React.useState(0);
   const [stats, setStats] = React.useState<Stats | null>(null);
   const [intents, setIntents] = React.useState<TaskNode[]>([]);
   const [findings, setFindings] = React.useState<Finding[]>([]);
@@ -298,6 +307,8 @@ export function OverviewTab({ taskId }: { taskId: string }) {
       await api.addTaskScope(taskId, scopeKind, value);
       setScopeValueInput("");
       await loadScope();
+      setScopeRevision((n) => n + 1);
+      onTaskUpdated?.();
     } catch (e) {
       setScopeErr(e instanceof Error ? e.message : "添加失败");
     } finally {
@@ -309,6 +320,8 @@ export function OverviewTab({ taskId }: { taskId: string }) {
     setScope((prev) => prev.filter((s) => s.id !== row.id));
     try {
       await api.deleteTaskScope(taskId, row.id);
+      setScopeRevision((n) => n + 1);
+      onTaskUpdated?.();
     } catch {
       await loadScope(); // 删除失败：重新拉取还原
     }
@@ -699,7 +712,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
           )}
         </CardContent>
       </Card>
-      <TaskInterceptRulesCard taskId={taskId} />
+      <TaskInterceptRulesCard taskId={taskId} scopeRevision={scopeRevision} onTaskUpdated={onTaskUpdated} />
       {coverage && coverage.enabled && coverage.scope_rows > 0 && (
         <Card>
           <CardHeader>
@@ -1049,24 +1062,25 @@ export function OverviewTab({ taskId }: { taskId: string }) {
   );
 }
 
-const TASK_RULE_KIND_OPTIONS: { value: AssetInterceptKind; label: string; placeholder: string }[] = [
-  { value: "exact_domain", label: "域名(全等)", placeholder: "example.gov.cn" },
-  { value: "exact_ip", label: "IP(全等)", placeholder: "203.0.113.10" },
-  { value: "exact_url", label: "URL(全等)", placeholder: "https://example.com/login" },
-  { value: "fuzzy_domain", label: "域名(模糊)", placeholder: ".gov.cn" },
-  { value: "fuzzy_ip", label: "IP(模糊)", placeholder: "203.0.113." },
-  { value: "fuzzy_url", label: "URL(模糊)", placeholder: "/admin" },
-  { value: "cidr", label: "CIDR 网段", placeholder: "192.168.0.0/16" },
-];
-
 const TASK_RULE_KIND_LABEL: Record<AssetInterceptKind, string> = Object.fromEntries(
-  TASK_RULE_KIND_OPTIONS.map((o) => [o.value, o.label]),
+  ASSET_INTERCEPT_KIND_OPTIONS.map((o) => [o.value, o.label]),
 ) as Record<AssetInterceptKind, string>;
 
-// TaskInterceptRulesCard 在任务详情总览里管理「任务级资产拦截 / 允许规则」：
-// 列表 + 新增 + 行内编辑 + 删除 + 启用开关。规则仅本任务生效，不进全局表。
-function TaskInterceptRulesCard({ taskId }: { taskId: string }) {
+// TaskInterceptRulesCard 在任务详情总览里管理「任务级资产拦截 / 允许规则」与严格范围门禁开关：
+// 列表 + 新增 + 行内编辑 + 删除 + 启用开关 + 严格模式状态与空白名单告警。
+function TaskInterceptRulesCard({
+  taskId,
+  scopeRevision,
+  onTaskUpdated,
+}: {
+  taskId: string;
+  scopeRevision: number;
+  onTaskUpdated?: () => void;
+}) {
   const [rules, setRules] = React.useState<AssetInterceptRule[]>([]);
+  const [strictScope, setStrictScope] = React.useState(false);
+  const [gateStatus, setGateStatus] = React.useState<ScopeGateStatus | null>(null);
+  const [togglingStrict, setTogglingStrict] = React.useState(false);
   const [busy, setBusy] = React.useState(false);
   const [err, setErr] = React.useState("");
   const [newAction, setNewAction] = React.useState<"block" | "allow">("block");
@@ -1081,15 +1095,35 @@ function TaskInterceptRulesCard({ taskId }: { taskId: string }) {
 
   const load = React.useCallback(async () => {
     try {
-      setRules(await api.taskInterceptRules(taskId));
+      const resp = await api.taskInterceptRulesState(taskId);
+      setRules(resp.rules);
+      setStrictScope(resp.strict_scope);
+      setGateStatus(resp.scope_gate_status ?? null);
     } catch {
       // 忽略瞬时错误
     }
   }, [taskId]);
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: scopeRevision 变化时需重新拉取门禁编译状态
   React.useEffect(() => {
     void load();
-  }, [load]);
+  }, [load, scopeRevision]);
+
+  async function toggleStrict(next: boolean) {
+    setTogglingStrict(true);
+    setErr("");
+    try {
+      const updated = await api.setTaskStrictScope(taskId, next);
+      setStrictScope(Boolean(updated.strict_scope));
+      setGateStatus(updated.scope_gate_status ?? null);
+      await load();
+      onTaskUpdated?.();
+    } catch (e) {
+      setErr((e as Error).message);
+    } finally {
+      setTogglingStrict(false);
+    }
+  }
 
   async function add() {
     if (!newPattern.trim()) return;
@@ -1106,6 +1140,7 @@ function TaskInterceptRulesCard({ taskId }: { taskId: string }) {
       setNewPattern("");
       setNewNote("");
       await load();
+      onTaskUpdated?.();
     } catch (e) {
       setErr((e as Error).message);
     } finally {
@@ -1136,6 +1171,7 @@ function TaskInterceptRulesCard({ taskId }: { taskId: string }) {
       });
       setEditId(null);
       await load();
+      onTaskUpdated?.();
     } catch (e) {
       setErr((e as Error).message);
     } finally {
@@ -1147,6 +1183,8 @@ function TaskInterceptRulesCard({ taskId }: { taskId: string }) {
     setRules((prev) => prev.filter((x) => x.id !== r.id));
     try {
       await api.deleteTaskInterceptRule(taskId, r.id);
+      await load();
+      onTaskUpdated?.();
     } catch {
       await load();
     }
@@ -1156,33 +1194,96 @@ function TaskInterceptRulesCard({ taskId }: { taskId: string }) {
     setRules((prev) => prev.map((x) => (x.id === r.id ? { ...x, enabled: !x.enabled } : x)));
     try {
       await api.toggleTaskInterceptRule(taskId, r.id, !r.enabled);
+      await load();
+      onTaskUpdated?.();
     } catch {
       await load();
     }
   }
 
-  const placeholder = TASK_RULE_KIND_OPTIONS.find((o) => o.value === newKind)?.placeholder ?? "";
+  const placeholder = ASSET_INTERCEPT_KIND_OPTIONS.find((o) => o.value === newKind)?.placeholder ?? "";
 
   return (
     <Card>
       <CardHeader>
-        <CardTitle className="flex items-center gap-2 text-base">
-          <ShieldCheckIcon className="size-4 text-sky-500" /> 任务级资产拦截 / 允许
-          <span className="text-muted-foreground text-xs font-normal">
-            （仅本任务生效，不进全局；先拦截后允许，共 {rules.length} 条）
-          </span>
-        </CardTitle>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <CardTitle className="flex flex-wrap items-center gap-2 text-base">
+            <ShieldCheckIcon className="size-4 text-sky-500" /> 任务级资产拦截 / 允许
+            <span className="text-muted-foreground text-xs font-normal">
+              （仅本任务生效，不进全局；先拦截后允许，共 {rules.length} 条）
+            </span>
+          </CardTitle>
+          <div className="flex items-center gap-2">
+            {strictScope ? (
+              <Badge variant={gateStatus && gateStatus.allow_count === 0 ? "destructive" : "default"}>
+                严格范围门禁 · {gateStatus?.gate_active ? "门禁运行中" : "已启用"}
+              </Badge>
+            ) : (
+              <Badge variant="outline">严格范围门禁：关</Badge>
+            )}
+            <Switch
+              checked={strictScope}
+              disabled={togglingStrict}
+              aria-label="切换严格范围门禁"
+              onCheckedChange={(v) => void toggleStrict(v)}
+            />
+          </div>
+        </div>
       </CardHeader>
       <CardContent className="flex flex-col gap-3">
+        {strictScope && gateStatus && (
+          <div className="text-muted-foreground flex flex-wrap items-center gap-2 text-xs">
+            <span>
+              当前生效策略：放行白名单 <strong className="text-foreground tabular-nums">{gateStatus.allow_count}</strong>{" "}
+              条（含人工测试范围与关联企业人工范围）、拦截黑名单{" "}
+              <strong className="text-foreground tabular-nums">{gateStatus.block_count}</strong> 条（含全局黑名单）。
+            </span>
+          </div>
+        )}
+        {strictScope && gateStatus && gateStatus.allow_count === 0 && (
+          <Alert variant="destructive">
+            <AlertTriangleIcon className="size-4" />
+            <AlertTitle>当前白名单为空，所有出站将被拒绝</AlertTitle>
+            <AlertDescription>
+              严格范围门禁处于 fail-closed 状态：仅人工录入的测试范围、关联企业人工范围与下方「允许」规则生效，Agent 自动发现的范围与模糊允许规则不生效。请添加授权目标后再继续测试。
+            </AlertDescription>
+          </Alert>
+        )}
+        {strictScope && gateStatus?.compile_notes && gateStatus.compile_notes.length > 0 && (
+          <Alert>
+            <ShieldAlertIcon className="size-4" />
+            <AlertTitle>策略编译提示（{gateStatus.compile_notes.length} 条）</AlertTitle>
+            <AlertDescription>
+              <ul className="list-disc space-y-0.5 pl-4 text-xs">
+                {gateStatus.compile_notes.map((note, idx) => (
+                  // biome-ignore lint/suspicious/noArrayIndexKey: 编译提示为只读顺序列表
+                  <li key={idx}>{note}</li>
+                ))}
+              </ul>
+            </AlertDescription>
+          </Alert>
+        )}
         {/* 新增表单 */}
         <div className="flex flex-wrap items-center gap-2">
-          <NativeSelect size="sm" value={newAction} onChange={(e) => setNewAction(e.target.value as "block" | "allow")}>
+          <NativeSelect
+            size="sm"
+            value={newAction}
+            onChange={(e) => {
+              const nextAction = e.target.value as "block" | "allow";
+              setNewAction(nextAction);
+              setNewKind((prev) => normalizeKindForAction(nextAction, prev));
+            }}
+          >
             <NativeSelectOption value="block">拦截</NativeSelectOption>
             <NativeSelectOption value="allow">允许</NativeSelectOption>
           </NativeSelect>
           <NativeSelect size="sm" value={newKind} onChange={(e) => setNewKind(e.target.value as AssetInterceptKind)}>
-            {TASK_RULE_KIND_OPTIONS.map((o) => (
-              <NativeSelectOption key={o.value} value={o.value}>
+            {ASSET_INTERCEPT_KIND_OPTIONS.map((o) => (
+              <NativeSelectOption
+                key={o.value}
+                value={o.value}
+                disabled={newAction === "allow" && isFuzzyInterceptKind(o.value)}
+              >
                 {o.label}
               </NativeSelectOption>
             ))}
@@ -1218,7 +1319,11 @@ function TaskInterceptRulesCard({ taskId }: { taskId: string }) {
                   <NativeSelect
                     size="sm"
                     value={editAction}
-                    onChange={(e) => setEditAction(e.target.value as "block" | "allow")}
+                    onChange={(e) => {
+                      const nextAction = e.target.value as "block" | "allow";
+                      setEditAction(nextAction);
+                      setEditKind((prev) => normalizeKindForAction(nextAction, prev));
+                    }}
                   >
                     <NativeSelectOption value="block">拦截</NativeSelectOption>
                     <NativeSelectOption value="allow">允许</NativeSelectOption>
@@ -1228,8 +1333,12 @@ function TaskInterceptRulesCard({ taskId }: { taskId: string }) {
                     value={editKind}
                     onChange={(e) => setEditKind(e.target.value as AssetInterceptKind)}
                   >
-                    {TASK_RULE_KIND_OPTIONS.map((o) => (
-                      <NativeSelectOption key={o.value} value={o.value}>
+                    {ASSET_INTERCEPT_KIND_OPTIONS.map((o) => (
+                      <NativeSelectOption
+                        key={o.value}
+                        value={o.value}
+                        disabled={editAction === "allow" && isFuzzyInterceptKind(o.value)}
+                      >
                         {o.label}
                       </NativeSelectOption>
                     ))}

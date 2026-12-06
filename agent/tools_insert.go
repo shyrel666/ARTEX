@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/intercept"
 	actool "github.com/Autumn-27/norma/tool"
 )
 
@@ -383,7 +384,9 @@ func (t *ToolSet) insertAssets() actool.CoreTool {
 				} else if domainIP := net.ParseIP(db.DomainKey(asset.Domain)); domainIP != nil && !domainIP.Equal(net.ParseIP(scopeIP)) {
 					scopeIP = ""
 				}
-				_ = t.as.AddAutoScope(taskID, typ, asset.Domain, asset.URL, scopeIP)
+				if !t.strictScope {
+					_ = t.as.AddAutoScope(taskID, typ, asset.Domain, asset.URL, scopeIP)
+				}
 			}
 
 			return jsonResult(map[string]any{
@@ -409,7 +412,10 @@ func (t *ToolSet) addCompanyScope() actool.CoreTool {
 			"reason":  str("归属依据(证据/来源)，务必填写"),
 			"logo":    str("公司图标 URL(可选；仅新建公司时生效)"),
 		}, "company", "scope"),
-		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
+		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
+			if t.strictScope || intercept.StrictScopeFromContext(ctx) {
+				return actool.Errorf("严格范围模式下禁止 Agent 调用 add_company_scope，请联系操作员在后台人工维护企业范围"), nil
+			}
 			if t.cs == nil {
 				return actool.Errorf("add_company_scope 未启用: CompanyStore 未初始化"), nil
 			}
@@ -430,7 +436,7 @@ func (t *ToolSet) addCompanyScope() actool.CoreTool {
 				return actool.Errorf("创建/获取公司失败: " + err.Error()), nil
 			}
 			lines := splitLines(a.Scope)
-			added, skipped, invalid, errMsgs := t.cs.AddScope(companyID, lines, a.Reason)
+			added, skipped, invalid, errMsgs := t.cs.AddScopeWithSource(companyID, lines, a.Reason, "agent")
 			out := map[string]any{
 				"company_id": companyID,
 				"added":      added,
@@ -463,7 +469,10 @@ func (t *ToolSet) addTaskScope() actool.CoreTool {
 			"value":   str("[单条] 公司名或id / 域名 / IP / CIDR / ICP / 关键词"),
 			"reason":  str("加入依据(用于审计)，务必填写"),
 		}),
-		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
+		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
+			if t.strictScope || intercept.StrictScopeFromContext(ctx) {
+				return actool.Errorf("严格范围模式下仅允许操作员在任务设置中人工修改白名单"), nil
+			}
 			if t.as == nil {
 				return actool.Errorf("add_task_scope 未启用: AssetStore 未初始化"), nil
 			}

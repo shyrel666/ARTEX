@@ -203,6 +203,9 @@ func newServer(ctx context.Context, m *Manager, skillDir, dataDir, keyDir string
 			return nil, nil
 		}
 		b := s.agentsForTask(t)
+		if b == nil {
+			return nil, nil
+		}
 		return b.pl, b.wk
 	})
 	// Global readiness (Ready()/llm_configured): a global active LLM provider is
@@ -327,9 +330,10 @@ func (s *Server) buildAgentHooks() *agent.Hooks {
 			}
 			return a.TaskTimeoutWrapupMaxTurns, true
 		},
-		ToolAugment:                  buildToolAugment(pg, s.skillDir, s.hostTools),
+		ToolAugment:                  buildToolAugmentWithManager(pg, s.skillDir, s.hostTools, s.m),
 		FindingTrafficBindingEnabled: buildFindingTrafficBindingEnabled(pg),
 		ToolResolve:                  buildToolResolve(pg, s.m.Assets()),
+		ScopePolicyForTask:           s.m.TaskGatePolicy,
 	}
 }
 
@@ -776,6 +780,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("DELETE /api/task-templates/{id}", s.pgDeleteTaskTemplate)
 	mux.HandleFunc("GET /api/tasks/{id}", s.getTask)
 	mux.HandleFunc("PATCH /api/tasks/{id}", s.updateTaskMetadata)
+	mux.HandleFunc("PUT /api/tasks/{id}/strict-scope", s.updateTaskStrictScope)
 	mux.HandleFunc("PATCH /api/tasks/{id}/category", s.updateTaskCategory)
 	// 任务级资产拦截/允许规则
 	mux.HandleFunc("GET /api/tasks/{id}/intercept-rules", s.taskInterceptListRules)
@@ -1572,6 +1577,8 @@ type createTaskReq struct {
 	PlanHeartbeatSeconds int      `json:"plan_heartbeat_seconds"`      // planner 心跳触发间隔(秒);0/省略=默认600(10min);下限=默认=600,低于自动抬到600
 	SeedFirstIntent      *bool    `json:"seed_first_intent,omitempty"` // 创建时直接下发一条种子意图(内容=描述+目标),让 worker 免等首轮 planner 直接开跑;省略/null=默认关闭,走标准先规划再执行。显式传 true 才开(CTF 常一 work 解决时可省掉开跑前的 planner 轮)。
 	CoverageEnabled      *bool    `json:"coverage_enabled,omitempty"`  // 资产覆盖度功能;省略/null=默认开(true)。false=关闭覆盖度计算/展示/自动累积范围+隐藏 add_task_scope/list_untested_assets。company 关联不受影响。
+	StrictScope          *bool    `json:"strict_scope,omitempty"`      // 严格范围门禁;省略/null=继承 settings.default_strict_scope(默认 false)。
+	ManualScopes         companyScopeInputs `json:"manual_scopes,omitempty"` // 创建时一次性录入的人工白名单(task_scope source='manual')。
 	// InterceptRules 任务级资产拦截/允许规则(创建时录入,存 task_intercept_rules,不进全局表)。
 	InterceptRules []taskInterceptRuleReq `json:"intercept_rules,omitempty"`
 }
@@ -1625,12 +1632,23 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "任务级拦截规则无效："+err.Error())
 		return
 	}
+	manualScopes, err := parseInitialManualScopes(req.ManualScopes)
+	if err != nil {
+		writeErr(w, 400, "初始人工白名单无效："+err.Error())
+		return
+	}
+	strictScope := s.m.DefaultStrictScope()
+	if req.StrictScope != nil {
+		strictScope = *req.StrictScope
+	}
 	t, err := s.m.CreateTaskWithOptions(req.Description, req.Goal, db.TaskCreateOptions{
 		Name: strings.TrimSpace(req.Name), CategoryID: req.CategoryID,
 		SourceTaskIDs: sourceIDs, CompanyIDs: req.CompanyIDs, LLMProfileIDs: req.LLMProfileIDs,
 		TimeoutSeconds: req.TimeoutSeconds, PlanHeartbeatSeconds: req.PlanHeartbeatSeconds,
-		CoverageEnabled: req.CoverageEnabled,
-		InterceptRules:  interceptRules,
+		CoverageEnabled:     req.CoverageEnabled,
+		StrictScope:         &strictScope,
+		InitialManualScopes: manualScopes,
+		InterceptRules:      interceptRules,
 	})
 	if err != nil {
 		if errors.Is(err, db.ErrTaskCategoryInvalid) || errors.Is(err, db.ErrTaskCategoryNotFound) {
@@ -1853,6 +1871,9 @@ func (s *Server) getTask(w http.ResponseWriter, r *http.Request) {
 	taskID, _ := strconv.ParseInt(t.ID, 10, 64)
 	blocker, _ := s.m.PG().TaskArchiveBlocker(taskID)
 	applyTaskArchiveBlockerID(&dto, blocker)
+	if dto.StrictScope {
+		dto.ScopeGateStatus = s.m.ScopeGateStatus(taskID)
+	}
 	writeJSON(w, 200, dto)
 }
 
@@ -1987,6 +2008,7 @@ func (s *Server) taskScopeAdd(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err.Error())
 		return
 	}
+	_ = s.m.RefreshTaskGatePolicy(taskID)
 	writeJSON(w, 200, ts)
 }
 
@@ -2016,6 +2038,7 @@ func (s *Server) taskScopeDelete(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "scope row not found")
 		return
 	}
+	_ = s.m.RefreshTaskGatePolicy(taskID)
 	writeJSON(w, 200, map[string]bool{"ok": true})
 }
 
@@ -3904,7 +3927,9 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 	s.engine.emitActivity(t, humanTurn)
 	var ma *agent.MainAgent
 	if s.taskRuntimeAvailable(t, "mainagent") {
-		ma = s.agentsForTask(t).main
+		if b := s.agentsForTask(t); b != nil {
+			ma = b.main
+		}
 	}
 	if ma != nil {
 		// Run the agent on a per-turn cancellable ctx (NOT r.Context()): the turn can

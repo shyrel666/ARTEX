@@ -303,6 +303,11 @@ func (e *Engine) StopTask(taskID string) {
 	if e.bc != nil {
 		e.bc.CloseTask(taskID)
 	}
+	if e.m != nil {
+		if n, err := strconv.ParseInt(taskID, 10, 64); err == nil && n > 0 {
+			e.m.CloseTaskGate(n)
+		}
+	}
 
 	e.execMu.Lock()
 	if cancel := e.execCancel[taskID]; cancel != nil {

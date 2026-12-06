@@ -71,6 +71,7 @@ import type {
   NotificationMeta,
   PromptVar,
   PromptVersion,
+  ScopeGateStatus,
   SessionTokenUsage,
   Settings,
   Severity,
@@ -259,6 +260,8 @@ export const api = {
     seedFirstIntent?: boolean;
     planHeartbeatSeconds?: number;
     coverageEnabled?: boolean;
+    strictScope?: boolean;
+    manualScopes?: string[];
     interceptRules?: AssetInterceptRuleInput[];
   }) =>
     post<Task>("/tasks", {
@@ -273,6 +276,8 @@ export const api = {
       seed_first_intent: input.seedFirstIntent ?? false,
       plan_heartbeat_seconds: input.planHeartbeatSeconds ?? 0, // 0 = 后端归一到默认 600(10min)
       coverage_enabled: input.coverageEnabled ?? true, // 默认开;false=关闭资产覆盖度功能
+      ...(input.strictScope !== undefined ? { strict_scope: input.strictScope } : {}),
+      ...(input.manualScopes && input.manualScopes.length > 0 ? { manual_scopes: input.manualScopes } : {}),
       intercept_rules: input.interceptRules ?? [], // 任务级资产拦截规则
     }),
   taskCategories: () => get<{ categories: TaskCategory[] }>("/task-categories").then((r) => arr(r.categories)),
@@ -412,6 +417,18 @@ export const api = {
   // ---- 任务级资产拦截/允许规则（总览）----
   taskInterceptRules: (id: string) =>
     get<{ rules: AssetInterceptRule[] | null }>(`/tasks/${id}/intercept-rules`).then((r) => arr(r.rules)),
+  taskInterceptRulesState: (id: string) =>
+    get<{
+      rules: AssetInterceptRule[] | null;
+      strict_scope?: boolean;
+      scope_gate_status?: ScopeGateStatus;
+    }>(`/tasks/${id}/intercept-rules`).then((r) => ({
+      rules: arr(r.rules),
+      strict_scope: Boolean(r.strict_scope),
+      scope_gate_status: r.scope_gate_status,
+    })),
+  setTaskStrictScope: (id: string, strictScope: boolean) =>
+    put<Task>(`/tasks/${encodeURIComponent(id)}/strict-scope`, { strict_scope: strictScope }),
   createTaskInterceptRule: (id: string, rule: AssetInterceptRuleInput) =>
     post<AssetInterceptRule>(`/tasks/${id}/intercept-rules`, rule),
   updateTaskInterceptRule: (id: string, ruleId: number, rule: AssetInterceptRuleInput) =>

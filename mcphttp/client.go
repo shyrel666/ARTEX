@@ -98,10 +98,23 @@ func normalizeHeaders(headers map[string]string) (map[string]string, error) {
 	return out, nil
 }
 
+// ClientOptions configures HTTP/SSE MCP client transport behavior.
+type ClientOptions struct {
+	Insecure       bool          // skip TLS verification (implies DirectLoopback / Proxy=nil)
+	DirectLoopback bool          // set transport.Proxy = nil without weakening TLS verification
+	Timeout        time.Duration // <= 0 uses default 120s timeout
+}
+
 func newHTTPClient(timeout time.Duration, insecure bool) *http.Client {
+	return newHTTPClientWithDirect(timeout, insecure, false)
+}
+
+func newHTTPClientWithDirect(timeout time.Duration, insecure, direct bool) *http.Client {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
-	if insecure {
+	if direct || insecure {
 		transport.Proxy = nil
+	}
+	if insecure {
 		transport.TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
 	}
 	return &http.Client{
@@ -181,17 +194,24 @@ func New(ctx context.Context, server, url string, headers map[string]string, ins
 // NewWithTimeout connects to a remote Streamable HTTP MCP endpoint with a
 // custom per-request timeout. When timeout <= 0, the default 120s timeout is used.
 func NewWithTimeout(ctx context.Context, server, url string, headers map[string]string, insecure bool, timeout time.Duration) (*Client, error) {
+	return NewWithOptions(ctx, server, url, headers, ClientOptions{Insecure: insecure, Timeout: timeout})
+}
+
+// NewWithOptions connects to a Streamable HTTP MCP endpoint with explicit
+// ClientOptions (e.g. DirectLoopback to bypass environment HTTP_PROXY for
+// managed loopback servers like jadx-mcp without disabling TLS verification).
+func NewWithOptions(ctx context.Context, server, url string, headers map[string]string, opts ClientOptions) (*Client, error) {
 	cleanHeaders, err := normalizeHeaders(headers)
 	if err != nil {
 		return nil, err
 	}
-	hc := newHTTPClient(effectiveTimeout(timeout), insecure)
+	hc := newHTTPClientWithDirect(effectiveTimeout(opts.Timeout), opts.Insecure, opts.DirectLoopback)
 	c := &Client{
 		server:   server,
 		url:      url,
 		headers:  cleanHeaders,
 		http:     hc,
-		timeout:  timeout,
+		timeout:  opts.Timeout,
 		protocol: protocolVersion,
 	}
 	if err := c.initialize(ctx); err != nil {
@@ -213,12 +233,18 @@ func NewSSE(ctx context.Context, server, sseURL string, headers map[string]strin
 // /sse event stream intentionally has no http.Client.Timeout so it remains
 // long-lived. When timeout <= 0, the default 120s timeout is used.
 func NewSSEWithTimeout(ctx context.Context, server, sseURL string, headers map[string]string, insecure bool, timeout time.Duration) (*Client, error) {
+	return NewSSEWithOptions(ctx, server, sseURL, headers, ClientOptions{Insecure: insecure, Timeout: timeout})
+}
+
+// NewSSEWithOptions connects to the legacy MCP SSE transport with explicit ClientOptions.
+func NewSSEWithOptions(ctx context.Context, server, sseURL string, headers map[string]string, opts ClientOptions) (*Client, error) {
 	cleanHeaders, err := normalizeHeaders(headers)
 	if err != nil {
 		return nil, err
 	}
+	timeout := opts.Timeout
 	reqTimeout := effectiveTimeout(timeout)
-	hc := newHTTPClient(0, insecure) // the SSE stream is intentionally long-lived.
+	hc := newHTTPClientWithDirect(0, opts.Insecure, opts.DirectLoopback) // the SSE stream is intentionally long-lived.
 	handshakeCtx, cancelHandshake := context.WithTimeout(ctx, reqTimeout)
 	defer cancelHandshake()
 	streamCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))

@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Autumn-27/artex/agent"
@@ -59,6 +60,7 @@ type Task struct {
 	TimeoutSeconds       int                    `json:"timeout_seconds"`
 	PlanHeartbeatSeconds int                    `json:"plan_heartbeat_seconds"` // planner 心跳触发间隔(秒)
 	CoverageEnabled      bool                   `json:"coverage_enabled"`       // 资产覆盖度功能开关(创建时定,默认开)
+	StrictScope          bool                   `json:"strict_scope"`           // 严格范围门禁开关(默认关)
 	FirstRunAt           int64                  `json:"first_run_at,omitempty"`
 	DeadlineAt           int64                  `json:"deadline_at,omitempty"`
 	Store                *pgdb.ExplorationStore `json:"-"`
@@ -95,6 +97,7 @@ type taskLifecycleState struct {
 	CompanyIDs    []int64
 	CategoryID    *int64
 	CategoryName  string
+	StrictScope   bool
 }
 
 func (t *Task) lifecycleSnapshot() taskLifecycleState {
@@ -122,6 +125,7 @@ func (t *Task) lifecycleSnapshotLocked() taskLifecycleState {
 		CompanyIDs:    append([]int64(nil), t.CompanyIDs...),
 		CategoryID:    cloneInt64Ptr(t.CategoryID),
 		CategoryName:  t.CategoryName,
+		StrictScope:   t.StrictScope,
 	}
 }
 
@@ -146,6 +150,7 @@ func (t *Task) updateLifecycle(update func(*taskLifecycleState)) {
 	t.CompanyIDs = append(t.CompanyIDs[:0], state.CompanyIDs...)
 	t.CategoryID = cloneInt64Ptr(state.CategoryID)
 	t.CategoryName = state.CategoryName
+	t.StrictScope = state.StrictScope
 	t.lifecycleMu.Unlock()
 }
 
@@ -255,6 +260,10 @@ type Manager struct {
 	// capture is on it becomes the MITM's upstream; when capture is off it is
 	// injected into agent bash env / WebFetch directly. See ProxyAddr.
 	globalProxy string
+
+	gateMu  sync.Mutex
+	gates   map[int64]*traffic.TaskGate // key = PG task_id（仅严格模式活跃任务）
+	gateVer atomic.Uint64               // 全局单调策略版本号
 }
 
 // Settings keys the UI toggles at runtime.
@@ -825,6 +834,7 @@ func (m *Manager) Close() error {
 			s.Close()
 		}
 		m.enrich.Close()
+		m.CloseAllTaskGates()
 		m.mu.Lock()
 		defer m.mu.Unlock()
 		if m.traffic != nil {
@@ -872,6 +882,7 @@ func taskFromPG(pt *pgdb.Task, store *pgdb.ExplorationStore, ic *intercept.Inter
 		CompanyIDs:     append([]int64(nil), pt.CompanyIDs...),
 		TimeoutSeconds: pt.TimeoutSeconds, PlanHeartbeatSeconds: pt.PlanHeartbeatSeconds,
 		CoverageEnabled: pt.CoverageEnabled,
+		StrictScope:     pt.StrictScope,
 		FirstRunAt:      unixOrZero(pt.FirstRunAt), DeadlineAt: unixOrZero(pt.DeadlineAt),
 		Store: store, Guard: guard.NewWithInterceptor(ic), notify: make(chan struct{}, 1),
 	}
@@ -1451,6 +1462,9 @@ func (m *Manager) setTaskStatusGuarded(id, status string, commit func(int64) (bo
 		})
 	}
 	m.mu.Unlock()
+	if pgdb.IsTerminal(status) {
+		m.CloseTaskGate(n)
+	}
 	return true, nil
 }
 
@@ -1482,6 +1496,9 @@ func (m *Manager) SetTaskStatus(id, status string) error {
 		})
 	}
 	m.mu.Unlock()
+	if pgdb.IsTerminal(status) {
+		m.CloseTaskGate(n)
+	}
 	return nil
 }
 
@@ -1612,6 +1629,7 @@ func (m *Manager) forgetTask(id string, numericID int64) {
 		}
 	}
 	m.mu.Unlock()
+	m.CloseTaskGate(numericID)
 }
 
 type stagedTaskPath struct {

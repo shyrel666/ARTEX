@@ -555,6 +555,27 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 	if bundle := s.taskAgents[t.ID]; bundle != nil {
 		return bundle
 	}
+	taskID, _ := strconv.ParseInt(t.ID, 10, 64)
+	proxyInfo, err := s.m.ProxyInfoForTask(taskID)
+	if err != nil {
+		log.Printf("[scope-gate] task #%s 严格范围门禁代理不可用，已中止本轮执行（fail-closed）: %v", t.ID, err)
+		if s.engine != nil {
+			s.engine.emitActivity(t, db.Activity{
+				Worker:  "system",
+				Kind:    "error",
+				IsError: true,
+				Summary: "严格范围门禁代理启动失败，已中止执行（fail-closed）",
+				Detail:  err.Error(),
+			})
+		}
+		return nil
+	}
+	wsFor := func(role string) agent.WebSearchOpts {
+		if proxyInfo.StrictScope {
+			return agent.WebSearchOpts{Enabled: false}
+		}
+		return s.webSearchFor(role)
+	}
 	goalRuntime := &taskLLMRuntime{s: s, taskID: t.ID, agentKey: "goals"}
 	plannerRuntime := &taskLLMRuntime{s: s, taskID: t.ID, agentKey: "planner"}
 	workerRuntime := &taskLLMRuntime{s: s, taskID: t.ID, agentKey: "worker"}
@@ -569,8 +590,10 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 	wk.SetMaxTokens(workerRuntime.maxTokens)       // 同上,输出上限也跟随当前激活 profile
 	wk.SetNoaEnabled(s.m.NoaCompactionEnabled)     // 实验功能:noa 上下文压缩(平台级开关,每 run 读)
 	wk.SetRunTimeout(time.Duration(s.agentRunSeconds("worker")) * time.Second)
-	wk.SetProxy(s.m.ProxyAddr(), s.m.ProxyCACert())
-	wk.SetWebSearch(s.webSearchFor("worker"))
+	wk.SetProxy(proxyInfo.ProxyAddr, proxyInfo.CACertPath)
+	wk.SetStrictScope(proxyInfo.StrictScope)
+	wk.SetTrafficRecording(proxyInfo.TrafficRecording)
+	wk.SetWebSearch(wsFor("worker"))
 	wk.SetConstraintInject(s.constraintInjectWorker) // 操作约束注入 worker(可配置,默认开)
 	pl := agent.NewPlanner(plannerRuntime, "task-router", s.m.dir, tx, plannerRuntime.CompactionWindow(), s.agentMaxTurns("planner"))
 	pl.SetHooks(s.agentHooks)
@@ -581,8 +604,10 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 	pl.SetNoaEnabled(s.m.NoaCompactionEnabled) // 实验功能:noa 上下文压缩(平台级开关,每 run 读)
 	pl.SetKillWork(s.engine.KillWork)
 	pl.SetSteerWork(s.engine.SteerWork)
-	pl.SetProxy(s.m.ProxyAddr(), s.m.ProxyCACert())
-	pl.SetWebSearch(s.webSearchFor("planner"))
+	pl.SetProxy(proxyInfo.ProxyAddr, proxyInfo.CACertPath)
+	pl.SetStrictScope(proxyInfo.StrictScope)
+	pl.SetTrafficRecording(proxyInfo.TrafficRecording)
+	pl.SetWebSearch(wsFor("planner"))
 	pl.SetConstraintInject(s.constraintInjectPlanner) // 操作约束注入 planner(可配置,默认开)
 	// Its task router resolves profiles dynamically. Keep the same compactor
 	// across bundle invalidations so running work and cooldown stay task-owned.
@@ -609,8 +634,10 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 	main.SetNonStreaming(mainRuntime.nonStreaming)
 	main.SetMaxTokens(mainRuntime.maxTokens)
 	main.SetNoaEnabled(s.m.NoaCompactionEnabled) // 实验功能:noa 上下文压缩(平台级开关,每 run 读)
-	main.SetProxy(s.m.ProxyAddr(), s.m.ProxyCACert())
-	main.SetWebSearch(s.webSearchFor("mainagent"))
+	main.SetProxy(proxyInfo.ProxyAddr, proxyInfo.CACertPath)
+	main.SetStrictScope(proxyInfo.StrictScope)
+	main.SetTrafficRecording(proxyInfo.TrafficRecording)
+	main.SetWebSearch(wsFor("mainagent"))
 	main.SetSteerWork(s.engine.SteerWork) // steer_work：人对运行中 work 实时纠偏
 	bundle := &taskAgentBundle{
 		runtime: goalRuntime, plannerRuntime: plannerRuntime, workerRuntime: workerRuntime,

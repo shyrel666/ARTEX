@@ -190,7 +190,7 @@ func TestHTTPToolRecordingProxyAddress(t *testing.T) {
 	}
 	defer proxy.Close()
 	s := &Server{m: &Manager{traffic: proxy, trafficOn: true}}
-	tr, err := s.httpProxyTransport(httpExec{UseRecordingProxy: true})
+	tr, err := s.httpProxyTransport(t.Context(), httpExec{UseRecordingProxy: true})
 	if err != nil {
 		t.Fatal(err)
 	}

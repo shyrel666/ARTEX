@@ -64,6 +64,9 @@ type ToolSet struct {
 	// auto-scope hook (insertAssets) is skipped, and add_task_scope/list_untested_assets
 	// are filtered out of the agent's tool list. The scope field stays regardless.
 	coverageDisabled bool
+	// strictScope disables agent-side scope writes (add_task_scope,
+	// add_company_scope, AddAutoScope) and enables add_intent URL pre-checks.
+	strictScope bool
 	// ownerNode is the exploration node that writes attach to: assets this run
 	// touches get anchored to it as lineage/provenance (NOT visibility — the asset
 	// graph is global and shared). Worker = its claimed intent; planner = begin root.
@@ -186,6 +189,9 @@ func (t *ToolSet) SetTaskID(id int64) { t.taskID = id }
 // either way, because task_scope is the task's range boundary (the filter basis for
 // asset queries), not merely a coverage denominator.
 func (t *ToolSet) SetCoverageEnabled(enabled bool) { t.coverageDisabled = !enabled }
+
+// SetStrictScope marks whether the owning task enforces strict scope.
+func (t *ToolSet) SetStrictScope(enabled bool) { t.strictScope = enabled }
 
 // CoverageDisabled reports whether the coverage feature is off for this task.
 func (t *ToolSet) CoverageDisabled() bool { return t.coverageDisabled }
@@ -1111,6 +1117,15 @@ func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
 				fmt.Fprintf(&b, "\n - %s", h.Describe())
 			}
 			return 0, fmt.Errorf("%s", b.String())
+		}
+	}
+	if t.strictScope && t.taskID > 0 && t.hooks != nil && t.hooks.ScopePolicyForTask != nil {
+		if pol := t.hooks.ScopePolicyForTask(t.taskID); pol != nil {
+			for _, rawURL := range extractSummaryURLs(it.Summary) {
+				if dec := pol.EvalURL(rawURL); !dec.Allowed {
+					return 0, fmt.Errorf("严格范围预检拒绝：意图「%s」包含未授权 URL %s（%s: %s）", it.Summary, rawURL, dec.Code, dec.Reason)
+				}
+			}
 		}
 	}
 	payload := map[string]any{"summary": it.Summary}

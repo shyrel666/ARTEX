@@ -11,6 +11,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"regexp"
 	"strings"
 	"sync"
@@ -79,6 +80,11 @@ func (g *Guard) preToolUse(ctx context.Context, ev hook.Event) hook.Result {
 		call = fwd
 		approvalInput = canonicalFwd
 		wrapper = &outer
+	}
+	if intercept.StrictScopeFromContext(ctx) && isStrictScopeBlockedTool(call.Name) {
+		return g.block(call.Name, systemBlockMessage(
+			fmt.Sprintf("严格范围门禁已禁用 %s 工具；HTTP 探测请通过 Bash（如 curl）进行，范围变更仅允许操作员在任务设置中人工配置", call.Name),
+		), shellCommand(call))
 	}
 	if g.interceptor != nil {
 		approvalInput, err = applyConfiguredInput(ctx, &call, wrapper, parsedOuter, approvalInput, &canonicalOuter)
@@ -291,6 +297,19 @@ func systemBlockMessage(reason string) string {
 		"原因：" + reason + "。此操作被禁止。"
 }
 
+var strictScopeBlockedToolSet = map[string]bool{
+	"Monitor":           true,
+	"WebFetch":          true,
+	"web_search":        true,
+	"WebSearch":         true,
+	"add_task_scope":    true,
+	"add_company_scope": true,
+}
+
+func isStrictScopeBlockedTool(name string) bool {
+	return strictScopeBlockedToolSet[strings.TrimSpace(name)]
+}
+
 var reBlocked = regexp.MustCompile(`(?i)\b(403|forbidden|waf|blocked|rate.?limit|429|captcha|denied)\b`)
 
 // postToolUse is the Observer failure-attribution hook (G5): it classifies tool
@@ -298,6 +317,10 @@ var reBlocked = regexp.MustCompile(`(?i)\b(403|forbidden|waf|blocked|rate.?limit
 // of giving up at a WAF.
 func (g *Guard) postToolUse(_ context.Context, ev hook.Event) hook.Result {
 	if ev.ToolName != "Bash" {
+		return hook.Result{}
+	}
+	// Do not misattribute ARTEX's own strict scope gate 403 responses as a target-side WAF block.
+	if bytes.Contains(ev.Result, []byte("ARTEX 严格范围门禁")) {
 		return hook.Result{}
 	}
 	class := "ok"

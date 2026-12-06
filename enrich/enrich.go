@@ -44,6 +44,9 @@ type Engine struct {
 	as     *db.AssetStore
 	resolv *dnsx.DNSX
 	client *http.Client
+	// Gate, when set, guards outbound DNS/HTTP enrichment calls against scope
+	// policy (returns false to skip the target).
+	Gate func(taskID int64, target string) bool
 
 	jobs    chan job
 	cool    sync.Map // dedup/cooldown: "kind:id" -> time.Time (last run)
@@ -185,7 +188,7 @@ func itoa(n int64) string { return strconv.FormatInt(n, 10) }
 // ---- DNS ----
 
 func (e *Engine) doDNS(id int64, host string) {
-	if e.resolv == nil {
+	if e.resolv == nil || (e.Gate != nil && !e.Gate(0, host)) {
 		return
 	}
 	data, err := e.resolv.QueryMultiple(host)
@@ -243,7 +246,7 @@ var reTitle = regexp.MustCompile(`(?is)<title[^>]*>(.*?)</title>`)
 
 func (e *Engine) doHTTP(id int64, rawURL string) {
 	host := hostOf(rawURL)
-	if host == "" {
+	if host == "" || (e.Gate != nil && !e.Gate(0, rawURL)) {
 		return
 	}
 	req, err := http.NewRequestWithContext(e.ctx, "GET", rawURL, nil)

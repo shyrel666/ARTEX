@@ -5,12 +5,23 @@ import * as React from "react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 
-import { ArchiveIcon, ArrowLeftIcon, BrainIcon, CheckIcon, CircleAlertIcon, PauseIcon, PlayIcon } from "lucide-react";
+import {
+  AlertTriangleIcon,
+  ArchiveIcon,
+  ArrowLeftIcon,
+  BrainIcon,
+  CheckIcon,
+  CircleAlertIcon,
+  PauseIcon,
+  PlayIcon,
+  ShieldCheckIcon,
+} from "lucide-react";
 import { toast } from "sonner";
 
 import { StatusBadge } from "@/components/status-badge";
 import { TaskLLMProfileChain } from "@/components/task-llm-profile-chain";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import { Badge } from "@/components/ui/badge";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -364,6 +375,28 @@ function TaskDetailInner() {
           <code className="hidden rounded bg-muted px-1.5 py-0.5 font-mono text-xs text-muted-foreground sm:inline">
             {task.id}
           </code>
+          {task.strict_scope && (
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Badge
+                  variant={task.scope_gate_status && task.scope_gate_status.allow_count === 0 ? "destructive" : "secondary"}
+                  className="shrink-0 gap-1"
+                >
+                  {task.scope_gate_status && task.scope_gate_status.allow_count === 0 ? (
+                    <AlertTriangleIcon className="size-3" />
+                  ) : (
+                    <ShieldCheckIcon className="size-3" />
+                  )}
+                  严格范围
+                </Badge>
+              </TooltipTrigger>
+              <TooltipContent>
+                {task.scope_gate_status && task.scope_gate_status.allow_count === 0
+                  ? "严格范围门禁已开启，但当前白名单为空，所有出站将被拒绝"
+                  : `严格范围门禁已开启（放行 ${task.scope_gate_status?.allow_count ?? 0} / 拦截 ${task.scope_gate_status?.block_count ?? 0}）`}
+              </TooltipContent>
+            </Tooltip>
+          )}
           <Separator orientation="vertical" className="mx-1 hidden h-4 sm:block" />
           <TaskLLMControl task={task} profiles={profiles} onUpdated={load} />
           <StatusBadge domain={terminal ? "task" : "engine"} value={terminal ? task.status : engineMode} dot />
@@ -421,7 +454,7 @@ function TaskDetailInner() {
           <SessionsTab taskId={id} />
         </TabsContent>
         <TabsContent value="overview" className="mt-0">
-          <OverviewTab taskId={id} />
+          <OverviewTab taskId={id} onTaskUpdated={load} />
         </TabsContent>
         <TabsContent value="graph" className="mt-0">
           <GraphTab taskId={id} />
@@ -442,7 +475,7 @@ function TaskDetailInner() {
           <CoverageGraphTab taskId={id} coverageEnabled={task?.coverage_enabled !== false} />
         </TabsContent>
         <TabsContent value="intercept" className="mt-0">
-          <InterceptTab taskId={id} />
+          <InterceptTab taskId={id} task={task} onTaskUpdated={load} />
         </TabsContent>
         <TabsContent value="report" className="mt-0">
           <ReportTab taskId={id} />

@@ -57,9 +57,12 @@ type Worker struct {
 	prov            llm.Provider
 	model           string
 	workDir         string
-	proxyAddr       string
-	proxyCACert     string            // recording proxy's CA cert path (for WebFetch HTTPS verify)
-	webSearch       WebSearchOpts     // web_search tool backend selection (off by default)
+	proxyAddr           string
+	proxyCACert         string // MITM proxy's CA cert path
+	strictScope         bool   // strict task scope gate mode
+	trafficRecording    bool   // decoupled from proxyCACert: true iff traffic_* tools are registered
+	trafficRecordingSet bool
+	webSearch           WebSearchOpts // web_search tool backend selection (off by default)
 	tx              *transcript.Store // raw LLM conversation persistence (nil = off)
 	window          int               // context window in tokens (for compaction)
 	windowFn        func() int        // optional dynamic task-chain minimum
@@ -186,25 +189,69 @@ func (w *Worker) compactionWindow() int {
 	return w.window
 }
 
-// SetProxy configures the recording proxy address that workers route target
-// traffic through, plus the CA cert path WebFetch trusts to verify HTTPS through
+// SetProxy configures the egress proxy address that workers route target
+// traffic through, plus the CA cert path trusted to verify HTTPS through
 // that MITM proxy. Empty addr disables the hint.
 func (w *Worker) SetProxy(addr, caCert string) { w.proxyAddr, w.proxyCACert = addr, caCert }
+
+// SetStrictScope enables strict scope enforcement for this worker (disables
+// WebFetch, Monitor, web_search, add_task_scope, add_company_scope; clears NO_PROXY).
+func (w *Worker) SetStrictScope(enabled bool) { w.strictScope = enabled }
+
+// SetTrafficRecording explicitly records whether traffic_* capture tools are
+// registered for this worker, decoupling workerTrafficBlock from proxyCACert.
+func (w *Worker) SetTrafficRecording(enabled bool) {
+	w.trafficRecording = enabled
+	w.trafficRecordingSet = true
+}
+
+func (w *Worker) isTrafficRecording() bool {
+	if w.trafficRecordingSet {
+		return w.trafficRecording
+	}
+	return w.proxyCACert != ""
+}
+
+// StrictScopeDisallowedTools returns the tool names denied at permission Stage 1
+// (higher priority than ModeBypass) whenever strict_scope is enabled.
+func StrictScopeDisallowedTools() []string {
+	return []string{"Monitor", "WebFetch", "web_search", "WebSearch", "add_task_scope", "add_company_scope"}
+}
+
+func dropToolsByName(tools []actool.CoreTool, names ...string) []actool.CoreTool {
+	if len(names) == 0 || len(tools) == 0 {
+		return tools
+	}
+	drop := make(map[string]bool, len(names))
+	for _, n := range names {
+		drop[n] = true
+	}
+	out := make([]actool.CoreTool, 0, len(tools))
+	for _, t := range tools {
+		if t != nil && drop[t.Name()] {
+			continue
+		}
+		out = append(out, t)
+	}
+	return out
+}
+
+func strictScopePromptBlock(strict bool) string {
+	if !strict {
+		return ""
+	}
+	return "\n\n**严格范围门禁**：当前任务已启用严格测试范围门禁，未授权目标会被本机门禁代理直接返回 `403 Forbidden`（含 `X-Artex-Scope-Block: 1`，属平台范围限制而非目标 WAF，切勿尝试绕过）。`WebFetch`、`Monitor`、`web_search` 及范围修改工具已停用，HTTP 探测请通过 `Bash`（如 `curl`）进行；如需扩大授权请联系操作员在任务设置中人工修改白名单。"
+}
 
 // SetWebSearch selects the web_search backend for this worker (off by default).
 func (w *Worker) SetWebSearch(o WebSearchOpts) { w.webSearch = o }
 
-// proxyEnv builds the Bash-subprocess env that routes child-command HTTP through
-// the egress proxy (the recording MITM when capture is on, or the global proxy
-// directly when it is off) and, only when a MITM CA is present, makes the common
-// toolchain trust it — so tools need no manual -x/--proxy/-k. Each ecosystem reads
-// a different CA var (verified empirically): SSL_CERT_FILE→curl/urllib/Go/openssl,
-// REQUESTS_CA_BUNDLE→python requests (it ignores SSL_CERT_FILE), CURL_CA_BUNDLE→curl,
-// GIT_SSL_CAINFO→git, NODE_EXTRA_CA_CERTS→node; NODE_USE_ENV_PROXY makes Node 24+
-// honor the proxy vars. ALL_PROXY is set too so a socks5 egress proxy (which curl
-// only reads from ALL_PROXY, not HTTP(S)_PROXY) works in the capture-off path.
-// Empty proxyAddr → nil (direct, unchanged env).
-func proxyEnv(proxyAddr, caCert string) []string {
+// ProxyEnv builds the subprocess env that routes child-command HTTP through the
+// egress proxy and trusts its MITM CA. When clearNoProxy is true (strict scope
+// mode), NO_PROXY and no_proxy are explicitly cleared so inherited host bypass
+// lists (e.g. 127.0.0.1, localhost, 10.0.0.0/8, *) cannot skip the task gate.
+// Exported for reuse by server/mcpdiscover.go.
+func ProxyEnv(proxyAddr, caCert string, clearNoProxy bool) []string {
 	if proxyAddr == "" {
 		return nil
 	}
@@ -213,6 +260,9 @@ func proxyEnv(proxyAddr, caCert string) []string {
 		"http_proxy=" + proxyAddr, "https_proxy=" + proxyAddr,
 		"ALL_PROXY=" + proxyAddr, "all_proxy=" + proxyAddr, // socks5 egress: curl reads only this
 		"NODE_USE_ENV_PROXY=1", // Node 24+: honor HTTP(S)_PROXY in built-in fetch/http
+	}
+	if clearNoProxy {
+		env = append(env, "NO_PROXY=", "no_proxy=")
 	}
 	if caCert != "" {
 		env = append(env,
@@ -224,6 +274,10 @@ func proxyEnv(proxyAddr, caCert string) []string {
 		)
 	}
 	return env
+}
+
+func proxyEnv(proxyAddr, caCert string) []string {
+	return ProxyEnv(proxyAddr, caCert, false)
 }
 
 // workerDefaultTmpl is the built-in EDITABLE body (段 [A]) of the worker system
@@ -293,11 +347,12 @@ func workerSystem(proxyAddr, caCert, dataDir, runDir string) string {
 }
 
 func workerSystemCtx(ctx context.Context, proxyAddr, caCert, dataDir, runDir string) string {
+	return workerSystemCtxWithOptions(ctx, proxyAddr, caCert != "", false, dataDir, runDir)
+}
+
+func workerSystemCtxWithOptions(ctx context.Context, proxyAddr string, recording, strict bool, dataDir, runDir string) string {
 	body := renderSystemCtx(ctx, "worker", workerDefaultTmpl, WorkerVars{ProxyAddr: proxyAddr, DataDir: dataDir, Now: nowStr()})
-	// caCert is present only when the recording MITM is on, which is exactly when
-	// the traffic_* tools are registered — so it gates the traffic-tool note.
-	// Optional finding guidance is added for every role after tool resolution.
-	return body + workerTrafficBlock(caCert != "") + workerArtifactSpec(runDir)
+	return body + workerTrafficBlock(recording) + strictScopePromptBlock(strict) + workerArtifactSpec(runDir)
 }
 
 // renderIntentTask formats the claimed intent for the worker's launch USER message:
@@ -375,6 +430,10 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	tsx.SetTaskID(taskID)
 	coverageEnabled := as == nil || as.CoverageEnabled(taskID)
 	tsx.SetCoverageEnabled(coverageEnabled)
+	tsx.SetStrictScope(w.strictScope)
+	if w.strictScope {
+		ctx = intercept.WithStrictScope(ctx, true)
+	}
 	if as != nil {
 		tsx.SetAssetStore(as, as.Companies())
 	}
@@ -388,6 +447,9 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	// worker 刻意不给 MultiEdit/Glob/Grep：文件精改用 Edit、检索走 Bash(grep/find)，
 	// 收敛工具面、减少低价值调用。其余 SDK 默认工具(Read/Write/Edit/LS/Bash/Sleep)照常。
 	base = append(base, defaultToolsExcept("MultiEdit", "Glob", "Grep")...)
+	if w.strictScope {
+		base = dropToolsByName(base, "add_task_scope", "add_company_scope")
+	}
 	ctx = WithRunInfo(ctx, RunInfo{TaskID: taskID, ExplorationID: explorationID(ts), IntentID: intent.ID})
 	tools, def, cleanup := AugmentTools(ctx, "worker", base)
 	defer cleanup()
@@ -404,7 +466,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	// inherit a parent run's background into the action reviewer.
 	ctx = intercept.WithReviewContext(ctx, runDir, intercept.ReviewBackground{})
 	overview := renderWorkerGraphOverview(tsx.graphOverviewData())
-	sysBody := workerSystemCtx(ctx, w.proxyAddr, w.proxyCACert, w.workDir, runDir)
+	sysBody := workerSystemCtxWithOptions(ctx, w.proxyAddr, w.isTrafficRecording(), w.strictScope, w.workDir, runDir)
 	if w.wantConstraints() {
 		sysBody += constraintBlock(ts) // 操作约束(若有)注入系统提示,worker 执行时严格遵守
 	}
@@ -420,7 +482,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 				// 保守粒度）。upsertTaskScope 的 ON CONFLICT DO NOTHING + uq_task_scope
 				// 唯一索引保证不会重复添加；重跑/重试同样是幂等 no-op。
 				// 资产覆盖度功能关闭时不再累积测试范围(分母)。
-				if coverageEnabled {
+				if coverageEnabled && !w.strictScope {
 					for _, a := range assets {
 						_ = as.AddAutoScope(taskID, a.Type, a.Domain, a.URL, a.IP)
 					}
@@ -445,14 +507,12 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		DeferredTools:   def.Deferred,
 		UnlockSet:       def.Unlock,
 		PermissionMode:  permission.ModeBypass,
-		// WebFetch 走记录代理，其 HTTP 与 curl 一样被留痕；载入代理 CA 让经 MITM
-		// 重签的 HTTPS 证书能【正常校验通过】（而非关掉校验）。proxy 空则直连。
-		EnableWebFetch: true,
+		// WebFetch 走记录代理，其 HTTP 与 curl 一样被留痕；严格模式下禁用以阻断 proxyconnect 直连回退。
+		EnableWebFetch: !w.strictScope,
 		WebFetchProxy:  w.proxyAddr,
 		WebFetchCACert: w.proxyCACert,
-		// 联网搜索(可选)。ddgs 无需 key；brave-free 需 BraveKey；tavily 需 TavilyKey。
-		// WebSearchProxy 是独立的出口代理(http/https/socks5)，与记录流量的 MITM 代理无关；空则直连。
-		EnableWebSearch:       w.webSearch.Enabled,
+		// 联网搜索(可选)；严格模式下默认关闭。
+		EnableWebSearch:       w.webSearch.Enabled && !w.strictScope,
 		WebSearchBackend:      w.webSearch.Backend,
 		BraveSearchAPIKey:     w.webSearch.BraveKey,
 		TavilySearchAPIKey:    w.webSearch.TavilyKey,
@@ -460,8 +520,8 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		DeepSeekSearchAPIKey:  w.webSearch.DeepSeekAPIKey,
 		DeepSeekSearchModel:   w.webSearch.DeepSeekModel,
 		WebSearchProxy:        w.webSearch.Proxy,
-		// Bash 子命令的 HTTP 默认走记录代理 + 信任其 CA（工具无需 -x/-k）。
-		BashEnv:    proxyEnv(w.proxyAddr, w.proxyCACert),
+		// Bash 子命令的 HTTP 默认走代理 + 信任其 CA；严格模式下显式清空 NO_PROXY/no_proxy。
+		BashEnv:    ProxyEnv(w.proxyAddr, w.proxyCACert, w.strictScope),
 		WorkingDir: runDir,
 		MaxTurns:   w.maxTurns, // 0 = unlimited (configurable in agent management)
 		// 墙钟预算,轮边界判,不打断半路;0 = 不限。有任务级 deadline 时夹逼到 min(自身预算,
@@ -478,6 +538,9 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		Todos:         actool.NewTodoStore(),                  // 会话级临时待办（TodoWrite），纯规划用，退出即丢
 		NonStreaming:  w.nonStreaming(),                       // 该 profile 选非流式时走 Provider.Complete
 		MaxTokens:     w.maxTokens(),                          // 0 = 不发上限,由服务端默认值决定
+	}
+	if w.strictScope {
+		opts.DisallowedTools = StrictScopeDisallowedTools()
 	}
 	if hooks != nil { // typed-nil guard: only set when concrete (avoids harness panic)
 		opts.Hooks = hooks

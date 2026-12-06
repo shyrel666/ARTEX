@@ -4,6 +4,7 @@ import (
 	"context"
 	"sync"
 
+	"github.com/Autumn-27/artex/scope"
 	actool "github.com/Autumn-27/norma/tool"
 )
 
@@ -21,6 +22,7 @@ type Hooks struct {
 	WrapupMaxTurnsOverride         func(agentKey string) (int, bool)
 	WrapupTaskTimeoutOverride      func(agentKey string) (string, bool)
 	WrapupTaskTimeoutTurnsOverride func(agentKey string) (int, bool)
+	ScopePolicyForTask             func(taskID int64) *scope.Policy
 }
 
 type hooksCtxKey struct{}

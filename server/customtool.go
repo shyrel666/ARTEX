@@ -17,7 +17,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/mcphttp"
 	"github.com/Autumn-27/artex/traffic"
 	"github.com/Autumn-27/norma/permission"
 	actool "github.com/Autumn-27/norma/tool"
@@ -402,12 +404,13 @@ func execPython(ctx context.Context, interp, key, code string, params map[string
 	defer cancel()
 	c := exec.CommandContext(runCtx, interp, tmp)
 	c.Dir = workDir
-	c.Env = append(os.Environ(), sessionEnv...) // 会话代理 env
-	for k, v := range params {                  // 标量参数镜像成 TOOL_<NAME>
+	toolEnv := make([]string, 0, len(params))
+	for k, v := range params { // 标量参数镜像成 TOOL_<NAME>
 		if sv, ok := scalarStr(v); ok {
-			c.Env = append(c.Env, "TOOL_"+strings.ToUpper(k)+"="+sv)
+			toolEnv = append(toolEnv, "TOOL_"+strings.ToUpper(k)+"="+sv)
 		}
 	}
+	c.Env = mcphttp.MergeEnv(os.Environ(), nil, append(append([]string(nil), toolEnv...), sessionEnv...)) // 去重合并，会话代理 env 优先级最高
 	pj, _ := json.Marshal(params)
 	c.Stdin = bytes.NewReader(pj) // 参数 JSON 走 stdin
 	out, err := c.CombinedOutput()
@@ -446,7 +449,7 @@ func (s *Server) runHTTPTool(ctx context.Context, execRaw json.RawMessage, param
 	for k, v := range spec.Headers {
 		req.Header.Set(k, renderTemplate(v, params, identity))
 	}
-	tr, err := s.httpProxyTransport(spec)
+	tr, err := s.httpProxyTransport(ctx, spec)
 	if err != nil {
 		return actool.Errorf(err.Error()), nil
 	}
@@ -469,9 +472,22 @@ func (s *Server) runHTTPTool(ctx context.Context, execRaw json.RawMessage, param
 	return actool.Text(actool.Capture(tc, string(b))), nil
 }
 
-// httpProxyTransport uses the configured proxy or the recording listener. A nil
-// transport lets HTTP tools with no proxy configuration use the default client.
-func (s *Server) httpProxyTransport(spec httpExec) (*http.Transport, error) {
+// httpProxyTransport forces strict-scope tasks through their dedicated TaskGate
+// (ignoring spec.Proxy and spec.UseRecordingProxy, failing closed if unavailable).
+// Outside strict mode, a nil transport lets unproxied tools use the default client.
+func (s *Server) httpProxyTransport(ctx context.Context, spec httpExec) (*http.Transport, error) {
+	if taskID := agent.RunInfoFrom(ctx).TaskID; taskID > 0 && s.m != nil {
+		info, err := s.m.ProxyInfoForTask(taskID)
+		if err != nil {
+			return nil, fmt.Errorf("严格范围门禁代理不可用，已拒绝 HTTP 工具直连: %w", err)
+		}
+		if info.StrictScope {
+			if strings.TrimSpace(info.ProxyAddr) == "" || strings.TrimSpace(info.CACertPath) == "" {
+				return nil, fmt.Errorf("严格范围门禁代理地址或证书缺失，已拒绝 HTTP 工具直连")
+			}
+			return buildPinnedProxyTransport(info.ProxyAddr, info.CACertPath)
+		}
+	}
 	proxyStr := strings.TrimSpace(spec.Proxy)
 	var caFile string
 	if spec.UseRecordingProxy {
@@ -487,6 +503,10 @@ func (s *Server) httpProxyTransport(spec httpExec) (*http.Transport, error) {
 	if proxyStr == "" {
 		return nil, nil
 	}
+	return buildPinnedProxyTransport(proxyStr, caFile)
+}
+
+func buildPinnedProxyTransport(proxyStr, caFile string) (*http.Transport, error) {
 	if !strings.Contains(proxyStr, "://") {
 		proxyStr = "http://" + proxyStr
 	}
@@ -499,11 +519,11 @@ func (s *Server) httpProxyTransport(spec httpExec) (*http.Transport, error) {
 	if caFile != "" {
 		pem, err := os.ReadFile(caFile)
 		if err != nil {
-			return nil, fmt.Errorf("读取录制代理 CA: %w", err)
+			return nil, fmt.Errorf("读取代理 CA: %w", err)
 		}
 		pool := x509.NewCertPool()
 		if !pool.AppendCertsFromPEM(pem) {
-			return nil, fmt.Errorf("录制代理 CA 无效")
+			return nil, fmt.Errorf("代理 CA 无效")
 		}
 		tr.TLSClientConfig = &tls.Config{RootCAs: pool}
 	}

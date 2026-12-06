@@ -161,6 +161,9 @@ type TaskCreateOptions struct {
 	StrictScope *bool
 	// InterceptRules 是任务级资产拦截规则,创建时随任务在同一事务内写入 task_intercept_rules。
 	InterceptRules []TaskInterceptRuleInput
+	// InitialManualScopes 是任务创建时在同一事务内写入的 source='manual' task_scope 行
+	// （用于创建表单初始白名单与 spawn_task 父任务白名单继承）。
+	InitialManualScopes []TaskScope
 }
 
 // CreateTaskWithOptions creates an exploration, task, direct source relations,
@@ -244,6 +247,9 @@ RETURNING id, status, paused, created_at`, opts.Name, opts.CategoryID, descripti
 	if err := insertTaskCompanies(tx, t.ID, opts.CompanyIDs); err != nil {
 		return nil, err
 	}
+	if err := insertInitialManualScopes(tx, t.ID, opts.InitialManualScopes); err != nil {
+		return nil, err
+	}
 	if err := insertTaskLLMProfiles(tx, t.ID, opts.LLMProfileIDs); err != nil {
 		return nil, err
 	}
@@ -312,6 +318,35 @@ SET source=EXCLUDED.source,
     source_summary=EXCLUDED.source_summary,
     source_node_id=NULL`, taskID, companyIDs, taskCompanyAssetSource); err != nil {
 		return err
+	}
+	return nil
+}
+
+func insertInitialManualScopes(tx *sql.Tx, taskID int64, scopes []TaskScope) error {
+	if len(scopes) == 0 {
+		return nil
+	}
+	q := taskScopeUpsertQuery("manual")
+	for _, ts := range scopes {
+		if ts.Kind == "" {
+			continue
+		}
+		var domainVal, netVal, companyVal, valueVal any
+		if ts.Domain != "" {
+			domainVal = ts.Domain
+		}
+		if ts.Net != "" {
+			netVal = ts.Net
+		}
+		if ts.CompanyID != nil && *ts.CompanyID > 0 {
+			companyVal = *ts.CompanyID
+		}
+		if ts.Value != "" {
+			valueVal = ts.Value
+		}
+		if _, err := tx.Exec(q, taskID, ts.Kind, companyVal, domainVal, netVal, valueVal, "manual", ts.Reason); err != nil {
+			return fmt.Errorf("insert initial manual scope (%s): %w", ts.Kind, err)
+		}
 	}
 	return nil
 }

@@ -74,7 +74,13 @@ func (s *Server) taskInterceptListRules(w http.ResponseWriter, r *http.Request) 
 	if rules == nil {
 		rules = []db.AssetInterceptRule{}
 	}
-	writeJSON(w, 200, map[string]any{"rules": rules})
+	resp := map[string]any{"rules": rules}
+	strict := s.m.IsTaskStrictScope(taskID)
+	resp["strict_scope"] = strict
+	if strict {
+		resp["scope_gate_status"] = s.m.ScopeGateStatus(taskID)
+	}
+	writeJSON(w, 200, resp)
 }
 
 func (s *Server) taskInterceptCreateRule(w http.ResponseWriter, r *http.Request) {
@@ -101,6 +107,7 @@ func (s *Server) taskInterceptCreateRule(w http.ResponseWriter, r *http.Request)
 		writeErr(w, 500, err.Error())
 		return
 	}
+	_ = s.m.RefreshTaskGatePolicy(taskID)
 	writeJSON(w, 200, rule)
 }
 
@@ -133,6 +140,7 @@ func (s *Server) taskInterceptUpdateRule(w http.ResponseWriter, r *http.Request)
 		writeErr(w, 500, err.Error())
 		return
 	}
+	_ = s.m.RefreshTaskGatePolicy(taskID)
 	writeJSON(w, 200, rule)
 }
 
@@ -156,6 +164,7 @@ func (s *Server) taskInterceptDeleteRule(w http.ResponseWriter, r *http.Request)
 		writeErr(w, 500, err.Error())
 		return
 	}
+	_ = s.m.RefreshTaskGatePolicy(taskID)
 	writeJSON(w, 200, map[string]any{"deleted": deleted})
 }
 
@@ -185,5 +194,6 @@ func (s *Server) taskInterceptToggleRule(w http.ResponseWriter, r *http.Request)
 		writeErr(w, 500, err.Error())
 		return
 	}
+	_ = s.m.RefreshTaskGatePolicy(taskID)
 	writeJSON(w, 200, map[string]any{"ok": true, "enabled": req.Enabled})
 }

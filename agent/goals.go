@@ -2,11 +2,14 @@ package agent
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/intercept"
 	"github.com/Autumn-27/norma/agentcore"
 	"github.com/Autumn-27/norma/llm"
 	acperm "github.com/Autumn-27/norma/permission"
@@ -123,7 +126,15 @@ func DecomposeGoalsWithProvider(ctx context.Context, prov llm.Provider, dataDir,
 	// worker="goals" tags the goal nodes' provenance; ts/taskID let set_goals link
 	// each goal under the task root. This is the catalog's real set_goals tool, so a
 	// web-edited description/schema on it applies here too.
-	tsx := &ToolSet{hooks: hooksFrom(ctx), as: as, ts: ts, taskID: taskID, worker: "goals"}
+	strictScope := intercept.StrictScopeFromContext(ctx)
+	if !strictScope && as != nil && taskID > 0 {
+		if s, err := as.TaskStrictScope(taskID); err == nil {
+			strictScope = s
+		} else if !errors.Is(err, sql.ErrNoRows) {
+			strictScope = true // fail-closed: omit add_task_scope if strict flag cannot be verified
+		}
+	}
+	tsx := &ToolSet{hooks: hooksFrom(ctx), as: as, ts: ts, taskID: taskID, worker: "goals", strictScope: strictScope}
 	// Description rides in the user message (same channel as the goal), NOT via the
 	// {{.EngagementDescription}} template var — else a prompt that references the var
 	// would inject the description twice. System prompt stays pure static instructions.
@@ -131,10 +142,10 @@ func DecomposeGoalsWithProvider(ctx context.Context, prov llm.Provider, dataDir,
 	// set_constraints 始终可用(不依赖 asset store):正文已含「先抽操作约束再拆目标」这步
 	// (可在 agent 编辑页改措辞),这里只需接上工具。
 	tools := []actool.CoreTool{tsx.setGoals(), tsx.setConstraints()}
-	// Wire add_task_scope only when we have a real asset store + task to write to.
+	// Wire add_task_scope only when we have a real asset store + task and strict_scope is off.
 	// The scope-extraction tail is appended in lockstep so the prompt never asks for
 	// a tool that isn't present.
-	if as != nil && taskID > 0 {
+	if !strictScope && as != nil && taskID > 0 {
 		tools = append(tools, tsx.addTaskScope())
 		sys += goalsScopeTail
 	}
@@ -150,7 +161,7 @@ func DecomposeGoalsWithProvider(ctx context.Context, prov llm.Provider, dataDir,
 			emit(r)
 		}
 	}
-	captureRun(ctx, agentcore.Options{
+	goalOpts := agentcore.Options{
 		Provider:               prov,
 		SystemPrompt:           []string{sys},
 		DynamicBoundary:        1, // keep the static system prompt cacheable across turns
@@ -161,7 +172,12 @@ func DecomposeGoalsWithProvider(ctx context.Context, prov llm.Provider, dataDir,
 		MaxTurns:     8,
 		NonStreaming: nonStreaming, // 该 profile 选非流式时走 Provider.Complete
 		MaxTokens:    maxTokens,    // 0 = 不发上限,由服务端默认值决定
-	}, userMsg, captureEmit)
+	}
+	if strictScope {
+		ctx = intercept.WithStrictScope(ctx, true)
+		goalOpts.DisallowedTools = StrictScopeDisallowedTools()
+	}
+	captureRun(ctx, goalOpts, userMsg, captureEmit)
 	// set_goals persisted the goals directly; read them back so the caller sees what
 	// was written (empty slice ⇒ the LLM produced nothing ⇒ caller falls back).
 	if ts == nil {

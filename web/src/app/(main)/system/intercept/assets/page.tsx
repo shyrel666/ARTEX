@@ -23,6 +23,7 @@ import type { AssetInterceptKind, AssetInterceptRule } from "@/lib/types";
 
 const KIND_OPTIONS: { value: AssetInterceptKind; label: string; group: string; placeholder: string }[] = [
   { value: "exact_domain", label: "域名（全等）", group: "全等匹配", placeholder: "example.gov.cn" },
+  { value: "suffix_domain", label: "子域通配（*.xxx）", group: "全等匹配", placeholder: "*.example.gov.cn" },
   { value: "exact_ip", label: "IP（全等）", group: "全等匹配", placeholder: "203.0.113.10" },
   { value: "exact_url", label: "URL（全等）", group: "全等匹配", placeholder: "https://example.gov.cn/login" },
   { value: "fuzzy_domain", label: "域名（模糊）", group: "模糊匹配", placeholder: ".gov.cn" },

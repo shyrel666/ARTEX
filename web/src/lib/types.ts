@@ -4,6 +4,13 @@
 export type TaskStatus = "created" | "queued" | "running" | "paused" | "done" | "failed" | "timeout";
 export type EngineMode = "exploring" | "paused" | "stalled" | "idle";
 
+export interface ScopeGateStatus {
+  allow_count: number;
+  block_count: number;
+  compile_notes?: string[];
+  gate_active: boolean;
+}
+
 export interface Task {
   id: string;
   name?: string; // 可选任务名称;空/缺省=未命名,展示时回退到描述
@@ -39,6 +46,8 @@ export interface Task {
   archive_blocked_by_task_id?: string; // live direct dependent that must be archived first
   company_ids?: number[]; // associated company scopes; current company assets join the task at creation
   coverage_enabled?: boolean; // 资产覆盖度功能开关(创建时定,默认开)；false=不计算/不展示覆盖度
+  strict_scope?: boolean; // 严格范围门禁：非白名单拒绝出站
+  scope_gate_status?: ScopeGateStatus; // 严格范围策略编译状态（门禁规则计数与编译提示）
 }
 
 export interface TaskCategory {
@@ -55,6 +64,7 @@ export interface TaskTemplate {
   description: string;
   goal: string;
   category_id?: number | null; // 预设分类；null/缺省=无
+  strict_scope?: boolean; // 预设是否开启严格范围门禁
   intercept_rules?: AssetInterceptRuleInput[]; // 预设的任务级拦截/允许规则
   created_at: string;
   updated_at: string;
@@ -1276,6 +1286,7 @@ export interface InterceptRule {
 // ---- Asset Intercept Rules（资产拦截：全局黑名单） ----
 export type AssetInterceptKind =
   | "exact_domain"
+  | "suffix_domain"
   | "exact_ip"
   | "exact_url"
   | "fuzzy_domain"

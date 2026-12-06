@@ -50,9 +50,24 @@ func ConvIDFromContext(ctx context.Context) int64 {
 type taskCtxKey int
 
 const (
-	taskInfoCtxKey taskCtxKey = 1
-	taskEmitCtxKey taskCtxKey = 2
+	taskInfoCtxKey    taskCtxKey = 1
+	taskEmitCtxKey    taskCtxKey = 2
+	strictScopeCtxKey taskCtxKey = 3
 )
+
+// WithStrictScope tags ctx with whether the current task enforces strict scope.
+func WithStrictScope(ctx context.Context, strict bool) context.Context {
+	return context.WithValue(ctx, strictScopeCtxKey, strict)
+}
+
+// StrictScopeFromContext reports whether ctx belongs to a strict-scope task.
+func StrictScopeFromContext(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(strictScopeCtxKey).(bool)
+	return v
+}
 
 type taskCtxInfo struct{ taskID, agentName string }
 

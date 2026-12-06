@@ -27,6 +27,10 @@ func wireAgentAugment(pg *db.DB, skillDir string, hostTools func() ([]actool.Cor
 }
 
 func buildToolAugment(pg *db.DB, skillDir string, hostTools func() ([]actool.CoreTool, map[string][]string)) func(context.Context, string) ([]actool.CoreTool, agent.DeferredInfo, func()) {
+	return buildToolAugmentWithManager(pg, skillDir, hostTools, nil)
+}
+
+func buildToolAugmentWithManager(pg *db.DB, skillDir string, hostTools func() ([]actool.CoreTool, map[string][]string), mgr *Manager) func(context.Context, string) ([]actool.CoreTool, agent.DeferredInfo, func()) {
 	return func(ctx context.Context, agentKey string) ([]actool.CoreTool, agent.DeferredInfo, func()) {
 		a, err := pg.GetAgentByKey(agentKey)
 		if err != nil || a == nil {
@@ -75,10 +79,26 @@ func buildToolAugment(pg *db.DB, skillDir string, hostTools func() ([]actool.Cor
 		var allNames, globalNames []string
 		globalSet := map[string]bool{}
 		{
+			dp := mcpDialPolicy{JadxURL: jadxMCPEndpointURL(resolveManagedJadxPort())}
+			skipMCP := false
+			if taskID := agent.RunInfoFrom(ctx).TaskID; mgr != nil && taskID > 0 {
+				info, perr := mgr.ProxyInfoForTask(taskID)
+				if perr != nil {
+					log.Printf("[scope-gate] task #%d 无法解析严格范围门禁代理，已拒绝挂载 MCP（fail-closed）: %v", taskID, perr)
+					skipMCP = true
+				} else if info.StrictScope {
+					dp.Strict = true
+					dp.ProxyAddr = info.ProxyAddr
+					dp.CACertPath = info.CACertPath
+				}
+			}
 			mcpIDs, _ := pg.AgentVisible(a.ID, "mcp")
 			want := idSet(mcpIDs)
 			all, _ := pg.ListMCP()
 			for _, m := range all {
+				if skipMCP {
+					break
+				}
 				if !m.Enabled {
 					continue
 				}
@@ -87,7 +107,7 @@ func buildToolAugment(pg *db.DB, skillDir string, hostTools func() ([]actool.Cor
 				if !directVisible && !skillGated {
 					continue // neither directly visible nor referenced by a visible skill
 				}
-				cl, err := connectMCP(ctx, m)
+				cl, err := connectMCPWithPolicy(ctx, m, dp)
 				if err != nil {
 					log.Printf("[mcp] %s: %v", m.Name, externalToolError("连接 MCP 失败", err))
 					continue

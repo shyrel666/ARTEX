@@ -54,6 +54,7 @@ func (s *Server) attachTaskAssets(w http.ResponseWriter, r *http.Request) {
 			writeTaskAssetError(w, err)
 			return
 		}
+		_ = s.m.RefreshTaskGatePolicy(taskID)
 		task.Notify()
 		writeJSON(w, http.StatusOK, mutation)
 		return
