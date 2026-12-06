@@ -1,9 +1,10 @@
 param(
-    [string]$BashPath = 'D:\Git\bin\bash.exe'
+    [string]$BashPath = $env:ARTEX_BASH
 )
 
 $ErrorActionPreference = 'Stop'
 if (-not $IsWindows) { throw 'This local build is intended for Windows.' }
+if (-not $BashPath) { $BashPath = 'D:\Git\bin\bash.exe' }
 $BashPath = (Resolve-Path -LiteralPath $BashPath).Path
 $projectRoot = Split-Path -Parent $PSScriptRoot
 $artifactDir = Join-Path $projectRoot 'data\local-bash'
@@ -25,15 +26,21 @@ Push-Location $projectRoot
 $previousBash = $env:ARTEX_BASH
 $previousGoToolchain = $env:GOTOOLCHAIN
 try {
+    if (-not (Test-Path -LiteralPath 'server\webui\dist\index.html' -PathType Leaf) -or
+        -not (Test-Path -LiteralPath 'server\webui\dist\_next\static' -PathType Container)) {
+        throw 'Missing exported frontend. Run build-local.bat to rebuild it.'
+    }
     $goMod = Get-Content -Raw -LiteralPath 'go.mod'
     if ($goMod -notmatch '(?m)^go\s+(\S+)') { throw 'Could not read the Go version from go.mod.' }
     $env:GOTOOLCHAIN = "go$($Matches[1])"
     $goRoot = & go env GOROOT
     if ($LASTEXITCODE -ne 0) { throw "Could not select $env:GOTOOLCHAIN." }
 
-    $moduleDir = & go list -m -f '{{.Dir}}' github.com/Autumn-27/norma
-    if ($LASTEXITCODE -ne 0) { throw 'Could not locate the Norma module.' }
-    $moduleDir = ([string]$moduleDir).Trim()
+    # A fresh checkout may have module metadata but no extracted SDK sources.
+    $moduleInfo = & go mod download -json github.com/Autumn-27/norma
+    if ($LASTEXITCODE -ne 0) { throw "Could not download the Norma module. $moduleInfo" }
+    $moduleDir = ($moduleInfo | ConvertFrom-Json).Dir
+    if (-not $moduleDir) { throw 'Could not locate the downloaded Norma sources.' }
     Get-ChildItem -Force -LiteralPath $moduleDir | Copy-Item -Destination $localNorma -Recurse -Force
     Get-ChildItem -File -Force -Recurse -LiteralPath $localNorma | ForEach-Object { $_.IsReadOnly = $false }
     $taskPath = Join-Path $localNorma 'tool\task.go'
@@ -93,19 +100,24 @@ func artexLocalShellNotice() string {
     & go test -modfile $modFile -count=1 -v ./local-bash
     if ($LASTEXITCODE -ne 0) { throw 'Shell verification failed; the installed program was not changed.' }
 
-    if (-not (Test-Path -LiteralPath 'server\webui\dist\index.html')) {
-        throw 'The exported frontend is missing from server/webui/dist.'
-    }
     Write-Host 'Building artex-bash.exe with the existing embedded frontend...'
     $stagedExe = Join-Path $artifactDir 'artex-bash.build.exe'
     & go build -modfile $modFile -tags embedui -ldflags '-s -w -X main.version=dev-bash -X github.com/Autumn-27/artex/server.localCommandShell=bash' -o $stagedExe ./cmd/artex
     if ($LASTEXITCODE -ne 0) { throw 'Build failed; the installed program was not changed.' }
+    & $stagedExe -h
+    if ($LASTEXITCODE -ne 0) { throw 'The staged program failed its help check.' }
     $installedExe = Join-Path $projectRoot 'artex-bash.exe'
-    if (Test-Path -LiteralPath $installedExe) {
-        $backupPath = Join-Path $artifactDir ('artex-bash.{0}.exe.bak' -f (Get-Date -Format 'yyyyMMdd-HHmmss'))
-        Copy-Item -LiteralPath $installedExe -Destination $backupPath
+    try {
+        if (Test-Path -LiteralPath $installedExe) {
+            $backupPath = Join-Path $artifactDir ('artex-bash.{0}.exe.bak' -f (Get-Date -Format 'yyyyMMdd-HHmmss-fff'))
+            [IO.File]::Replace($stagedExe, $installedExe, $backupPath)
+            Write-Host "Backup: $backupPath"
+        } else {
+            [IO.File]::Move($stagedExe, $installedExe)
+        }
+    } catch {
+        throw "Could not install $installedExe. Check permissions and close ARTEX if it is running. $($_.Exception.Message)"
     }
-    Copy-Item -LiteralPath $stagedExe -Destination $installedExe -Force
     Write-Host "Installed: $installedExe"
     Write-Host "Default Bash: $BashPath"
 } finally {

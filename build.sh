@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # ARTEX cross-platform release builder.
 #
-# The default mode builds one target and embeds the already-exported frontend.
+# On Windows the default builds the local Git Bash edition. Explicit targets
+# and releases use the portable build, as on Linux and macOS.
 # `./build.sh --release` builds and packages all supported desktop/server targets.
 #
 # Environment variables:
@@ -30,12 +31,14 @@ die() { printf '\033[31m[x]\033[0m %s\n' "$*" >&2; exit 1; }
 usage() {
   cat <<'EOF'
 用法：
-  ./build.sh                         编译当前系统当前架构
-  ./build.sh --target linux/amd64   编译一个指定目标
+  ./build.sh                         Windows 构建本机 artex-bash.exe，其他系统构建当前平台
+  ./build.sh --local-bash            构建 Windows 本机 Git Bash 版
+  ./build.sh --frontend-only         只导出并同步前端，供本机定制构建使用
+  ./build.sh --target linux/amd64     编译指定平台的标准版
   ./build.sh --release               编译并打包全部支持的目标
 
 选项：
-  --release              构建 Linux、macOS、Windows 的 amd64/arm64 目标并生成 zip
+  --release              构建 Linux、macOS 的 amd64/arm64 和 Windows amd64 并生成 zip
   --target OS/ARCH       设置单个目标，例如 windows/amd64
   --upx                  强制使用 UPX 压缩二进制（可能影响部分 Linux 环境兼容性）
   --no-compress          不使用 UPX，仅使用 Go linker 裁剪并压缩 zip
@@ -45,6 +48,59 @@ usage() {
   ARTEX_TARGETS=linux/amd64,windows/amd64 ./build.sh --release
 EOF
 }
+
+case "$OSTYPE" in
+  msys*|cygwin*) windows_host=1 ;;
+  *) windows_host=0 ;;
+esac
+
+build_frontend() {
+  local frontend_dist
+  command -v npm >/dev/null 2>&1 || die "未检测到 npm（前端静态构建需要 Node.js/npm）"
+  [ "$windows_host" = "1" ] || command -v rsync >/dev/null 2>&1 || die "未检测到 rsync"
+  info "构建前端静态资源"
+  if [ "${ARTEX_SKIP_NPM_CI:-0}" != "1" ]; then
+    (cd web && npm ci)
+  fi
+  (cd web && NEXT_EXPORT=1 npm run build)
+  [ -s web/out/index.html ] || die "前端导出缺少 web/out/index.html"
+  [ -d web/out/_next/static ] || die "前端导出缺少 web/out/_next/static"
+  info "同步前端资源到 server/webui/dist"
+  if [ "$windows_host" = "1" ]; then
+    frontend_dist="$(pwd -P)/server/webui/dist"
+    [ "$(realpath -m -- "$frontend_dist")" = "$frontend_dist" ] || die "前端资源目录指向了其他位置：$frontend_dist"
+    rm -rf -- "$frontend_dist"
+    mkdir -p -- "$frontend_dist"
+    cp -a -- web/out/. "$frontend_dist/"
+  else
+    mkdir -p server/webui/dist
+    rsync -a --delete web/out/ server/webui/dist/
+  fi
+}
+
+# Explicit targets and CI packages keep the standard build below.
+if [ "$windows_host" = 1 ] && [ "$#" -eq 0 ] &&
+   [ -z "${ARTEX_TARGETS:-}${ARTEX_TARGET_OS:-}${ARTEX_TARGET_ARCH:-}${ARTEX_OUTPUT:-}" ] &&
+   [ "${ARTEX_RELEASE:-0}" != 1 ] && [ "${ARTEX_PACKAGE:-0}" != 1 ]; then
+  set -- --local-bash
+fi
+
+if [ "${1:-}" = "--local-bash" ]; then
+  [ "$#" -eq 1 ] || die "--local-bash 不能与其他选项组合"
+  [ "$windows_host" = 1 ] || die "本机 Git Bash 版仅支持 Windows"
+  command -v pwsh.exe >/dev/null || die "请安装 PowerShell 7 并将 pwsh.exe 加入 PATH"
+  command -v go >/dev/null || die "未检测到 Go，请安装 go.mod 指定的工具链"
+  build_frontend
+  pwsh.exe -NoProfile -File ./local-bash/build.ps1
+  ok "本机构建完成。请使用项目根目录的 start.bat 启动 artex-bash.exe"
+  exit 0
+fi
+
+if [ "${1:-}" = "--frontend-only" ]; then
+  [ "$#" -eq 1 ] || die "--frontend-only 不能与其他选项组合"
+  build_frontend
+  exit 0
+fi
 
 RELEASE_TARGETS_DEFAULT="linux/amd64,linux/arm64,darwin/amd64,darwin/arm64,windows/amd64"
 ARTEX_RELEASE="${ARTEX_RELEASE:-0}"
@@ -87,6 +143,16 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 
+# Old README commands must not put a standard build over the local program.
+if [ "$windows_host" = 1 ] && [ -n "${ARTEX_OUTPUT:-}" ] && [ "$ARTEX_RELEASE" != 1 ]; then
+  dest="$(realpath -m -- "$(cygpath -u -- "$ARTEX_OUTPUT")")"
+  root="$(pwd -P)"
+  case "${dest,,}" in
+    "${root,,}/artex.exe"|"${root,,}/artex-bash.exe")
+      die "项目根目录只使用 Git Bash 版。请运行 build-local.bat，或将标准版输出到 dist 目录" ;;
+  esac
+fi
+
 go_version="$(awk -F '[[:space:]]+' '$1 == "go" {print $2; exit}' go.mod)"
 export GOTOOLCHAIN="go${go_version}"
 command -v go >/dev/null 2>&1 || die "未检测到 Go，请安装 Go ${go_version}：https://go.dev/dl/"
@@ -94,10 +160,6 @@ ARTEX_GOSUMDB="${ARTEX_GOSUMDB:-sum.golang.org}"
 toolchain="$(GOSUMDB="$ARTEX_GOSUMDB" go version)"
 info "$toolchain"
 
-case "$OSTYPE" in
-  msys*|cygwin*) windows_host=1 ;;
-  *) windows_host=0 ;;
-esac
 if [ -z "${ARTEX_BUILD_VERSION:-}" ]; then
   if command -v git >/dev/null 2>&1 && git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
     ARTEX_BUILD_VERSION="$(git describe --tags --always --dirty)"
@@ -122,25 +184,7 @@ fi
 if [ "${ARTEX_SKIP_FRONTEND:-0}" = "1" ]; then
   [ -d server/webui/dist ] || die "ARTEX_SKIP_FRONTEND=1 但 server/webui/dist 不存在"
 else
-  command -v npm >/dev/null 2>&1 || die "未检测到 npm（前端静态构建需要 Node.js/npm）"
-  [ "$windows_host" = "1" ] || command -v rsync >/dev/null 2>&1 || die "未检测到 rsync"
-  info "构建前端静态资源"
-  if [ "${ARTEX_SKIP_NPM_CI:-0}" != "1" ]; then
-    (cd web && npm ci)
-  fi
-  (cd web && NEXT_EXPORT=1 npm run build)
-  [ -f web/out/index.html ] || die "前端导出缺少 web/out/index.html"
-  info "同步前端资源到 server/webui/dist"
-  if [ "$windows_host" = "1" ]; then
-    frontend_dist="$(pwd -P)/server/webui/dist"
-    [ "$(realpath -m -- "$frontend_dist")" = "$frontend_dist" ] || die "前端资源目录指向了其他位置：$frontend_dist"
-    rm -rf -- "$frontend_dist"
-    mkdir -p -- "$frontend_dist"
-    cp -a -- web/out/. "$frontend_dist/"
-  else
-    mkdir -p server/webui/dist
-    rsync -a --delete web/out/ server/webui/dist/
-  fi
+  build_frontend
 fi
 
 compress_binary() {
@@ -193,7 +237,17 @@ package_binary() {
   # 守护启动脚本是正式入口：页面上的一键更新要靠它在进程退出后重新拉起，
   # 直接跑 artex 本体的话更新完就再也起不来了。按目标系统只带对应的那一份。
   if [ "$goos" = "windows" ]; then
-    cp start.bat "$package_root/"
+    # selfupdate expects artex.exe in standard archives. Write CRLF explicitly
+    # so cmd.exe can read the UTF-8 batch file even when packaged on Linux.
+    awk '{
+      sub(/\r$/, "")
+      if ($0 == "set \"BIN=.\\artex-bash.exe\"") {
+        sub(/artex-bash[.]exe/, "artex.exe")
+        changed++
+      }
+      printf "%s\r\n", $0
+    } END { exit changed != 1 }' start.bat > "$package_root/start.bat" ||
+      die "Windows 发布包启动入口与程序名不匹配"
   else
     cp start.sh "$package_root/"
     chmod +x "$package_root/start.sh"

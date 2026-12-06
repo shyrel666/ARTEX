@@ -1,26 +1,33 @@
 # 本机 Git Bash 运行版
 
-桌面的 `ARTEX 启动.bat` 启动项目根目录的 `artex-bash.exe`。这个本机构建在 Windows 上将 Norma 的命令执行器设为 Git Bash，覆盖 Bash 工具的同步执行、托管前台执行、后台执行及复用该执行器的自定义 command 工具。工具说明也会告知模型采用 Bash 语法。
+项目根目录的 `start.bat` 固定启动同目录的 `artex-bash.exe`，忽略旧的 `ARTEX_BIN` 设置。这个本机构建在 Windows 上将 Norma 的命令执行器设为 Git Bash，覆盖 Bash 工具的同步执行、托管前台执行、后台执行及复用该执行器的自定义 command 工具。工具说明也会告知模型采用 Bash 语法。
 
-默认解释器为 `D:\Git\bin\bash.exe`，以 `--noprofile --norc -c` 启动。桌面 BAT 通过 `ARTEX_BASH` 明确设置这个路径。Read/Write 等文件工具及直接启动 Python 的 script 工具保留原有实现。Windows 的交互 PTY 支持情况保留 SDK 原有行为。
+默认解释器为 `D:\Git\bin\bash.exe`，以 `--noprofile --norc -c` 启动。可用 `ARTEX_BASH` 指定其他 Git Bash 的完整路径。Read/Write 等文件工具及直接启动 Python 的 script 工具保留原有实现。Windows 的交互 PTY 支持情况保留 SDK 原有行为。
 
 ## 重新构建
 
-完整步骤：
+### 完整构建
 
-1. **只改了 Go 源码** → 跳到第 3 步。**改了前端（web/ 下的页面或组件）** → 必须走第 2 步，因为 `build.ps1` 复用 `server/webui/dist` 里已有的静态资源，不会重新编译前端。
-2. **前端构建并同步**（项目根目录）：
-   ```bash
-   cd web && NEXT_EXPORT=1 npm run build
-   cd ..
-   rm -rf server/webui/dist && mkdir -p server/webui/dist && cp -a web/out/. server/webui/dist/
-   ```
-   注意：Windows 上 `npm run build:static` 会报错（`NEXT_EXPORT=1` 是 POSIX 写法，npm 在 Windows 用 cmd 执行不认识），所以用 `NEXT_EXPORT=1 npm run build` 代替，效果相同（静态导出到 `web/out`）。
-3. **后端构建**（PowerShell 7，项目根目录）：
-   ```powershell
-   pwsh -NoProfile -File .\local-bash\build.ps1
-   ```
-   脚本固定使用 Go 1.27.4，先通过实际 SDK 工具验证 Bash、工作目录、中文和空格路径、引号、heredoc、环境变量、退出码与后台执行，然后复用 `server/webui/dist` 构建程序。SDK 副本和独立 Go modfile 仅用于本机构建，不修改共享 Go 模块缓存或项目的 go.mod。生成文件位于 `data/local-bash/`，原版 `artex.exe` 保留，旧 `artex-bash.exe` 自动备份为 `data/local-bash/artex-bash.<时间戳>.exe.bak`。
-4. **重启服务**：关闭原启动窗口（Ctrl+C），双击桌面 `ARTEX 启动.bat`。已有服务在运行时再次双击 BAT 只打开浏览器，不会中断正在进行的任务。
+安装 Git Bash、PowerShell 7、Node.js 22 和项目 `go.mod` 指定的 Go 工具链。首次构建需要能下载依赖或有完整缓存。在仓库根目录双击 `build-local.bat`，也可以从终端运行以便查看输出。
+
+```powershell
+.\build-local.bat
+```
+
+入口调用 `./build.sh --local-bash`。在 Windows Git Bash 中直接运行无参数的 `./build.sh` 也默认构建本机版。脚本按锁文件安装依赖，静态导出并同步到 `server/webui/dist`，再调用 `local-bash/build.ps1`。后者在独立的 Norma 副本上应用补丁，运行 Bash 测试，用 `embedui` 编译并检查新程序的 `-h` 输出。
+
+`build-local.bat` 将本次输出写到 `data/local-bash/build.log`。已有的 `artex-bash.exe` 在替换时备份到 `data/local-bash/artex-bash.<时间戳>.exe.bak`。构建不会停止或启动服务。若旧程序被占用，先等当前任务结束，关闭旧启动窗口，再重试。成功后用根目录的 `start.bat` 启动。
+
+跨平台标准版仍由 `./build.sh --target OS/ARCH` 或 `./build.sh --release` 在 `dist/` 下生成。Windows 标准发布包有自己的启动脚本，与源码目录分开使用。
+
+### 只改 Go 时
+
+确认已同步的前端资源仍然适用后，可以在仓库根目录运行以下命令跳过前端步骤。
+
+```powershell
+pwsh -NoProfile -File .\local-bash\build.ps1
+```
+
+只需重建前端时可在 Git Bash 中执行 `./build.sh --frontend-only`。这一步不会更新已经生成的 EXE。确认前端依赖与锁文件一致时，可设置 `ARTEX_SKIP_NPM_CI=1` 复用已安装依赖，仍会重新导出前端。
 
 本机版本标记为 `dev-bash`，按项目已有规则不参与正式版一键换装。更新项目源码后，重新运行上述构建命令以保留 Bash 执行器；SDK 源码不再匹配时脚本会停止并要求复核补丁。

@@ -102,7 +102,7 @@ docker compose up -d          # 拉取 autumn27/artex 镜像 + postgres
 
 ### 方式三：下载预编译二进制（Releases）
 
-到 [Releases](https://github.com/Autumn-27/ARTEX/releases) 下载对应平台的 zip，解压后得到 `artex` + `start.sh`（Windows 为 `start.bat`）+ `skills/` + `config.example.json`：
+到 [Releases](https://github.com/Autumn-27/ARTEX/releases) 下载对应平台的 zip，解压后得到 `artex` + `start.sh`（Windows 标准发布包为 `artex.exe` + `start.bat`）+ `skills/` + `config.example.json`。请将发布包解压到单独目录，避免覆盖源码目录的启动脚本。
 
 ```bash
 cp config.example.json config.json   # 填好 database 连接
@@ -114,14 +114,14 @@ cp config.example.json config.json   # 填好 database 连接
 
 ### 方式四：从源码编译单二进制
 
-Windows 上安装 [Go 1.27.4](https://go.dev/dl/#go1.27.4) 和 Node.js 22，克隆仓库后在项目根目录打开 Git Bash。配置好 PostgreSQL 连接后，构建并启动：
+**Windows 本机 Git Bash 版**需要 Git Bash、PowerShell 7、[Go 1.27.4](https://go.dev/dl/#go1.27.4) 和 Node.js 22。在项目根目录双击 `build-local.bat` 完成构建。配置好 PostgreSQL 后，双击 `start.bat` 启动。也可在 PowerShell 中分别执行以下命令。
 
-```bash
-ARTEX_OUTPUT=artex.exe ./build.sh
-./start.bat
+```powershell
+.\build-local.bat
+.\start.bat
 ```
 
-构建会固定使用 Go 1.27.4，即使 PATH 中的 Go 版本更新。已有的 `artex.exe` 需要重新编译，启动时会在控制台显示二进制的 Go 版本。先结束正在运行的 ARTEX，再覆盖其可执行文件。
+本机构建自动导出前端、验证 Git Bash 并生成根目录的 `artex-bash.exe`。源码目录的 `start.bat` 只启动这个文件。Git Bash 默认位于 `D:\Git\bin\bash.exe`，可通过 `ARTEX_BASH` 指定其他路径。双击构建的日志保存在 `data/local-bash/build.log`。更换程序前请结束运行中的旧版本。备份和单独构建步骤见 [本机构建说明](local-bash/README.md)。
 
 Linux 或 macOS：
 
@@ -203,6 +203,8 @@ cp -r <解压目录>/skills ./ && cp <解压目录>/artex ./
 ```
 
 ### 方式五：从源码编译
+
+Windows 本机版更新源码后，重新执行 `build-local.bat`，成功后用 `start.bat` 启动。以下命令适用于 Linux 或 macOS。
 
 ```bash
 git pull
