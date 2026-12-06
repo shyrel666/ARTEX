@@ -53,3 +53,55 @@ func TestWindowsLauncher(t *testing.T) {
 		t.Fatalf("expected missing local executable, with no fallback: %v\n%s", err, out)
 	}
 }
+
+func TestWindowsBuildResult(t *testing.T) {
+	bat, err := os.ReadFile("../build-local.bat")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, script, want string
+		code               int
+	}{
+		{"success", "touch artex-bash.exe", "[构建成功]", 0},
+		{"failed-build", "exit 17", "[构建失败] 退出码 17", 17},
+		{"missing-bash", "", "找不到 Git Bash", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			bash := os.Getenv("ARTEX_BASH")
+			if tc.script == "" {
+				bash = filepath.Join(dir, "missing.exe")
+			} else if bash == "" {
+				t.Skip("run through local-bash/build.ps1 with ARTEX_BASH")
+			}
+			write := func(name, content string) {
+				t.Helper()
+				if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			// Stub the build so testing the wrapper never recursively builds ARTEX.
+			write("build-local.bat", string(bat))
+			write("build.sh", "#!/usr/bin/env bash\n"+tc.script+"\n")
+			if err := os.MkdirAll(filepath.Join(dir, "data", "local-bash"), 0755); err != nil {
+				t.Fatal(err)
+			}
+			log := filepath.Join("data", "local-bash", "build.log")
+			write(log, "stale result")
+			ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, "cmd.exe", "/d", "/c", "build-local.bat", "--no-pause")
+			cmd.Dir = dir
+			cmd.Env = append(os.Environ(), "ARTEX_BASH="+bash)
+			out, err := cmd.CombinedOutput()
+			if cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != tc.code || !bytes.Contains(out, []byte(tc.want)) {
+				t.Fatalf("expected exit %d and %q, got %v\n%s", tc.code, tc.want, err, out)
+			}
+			saved, err := os.ReadFile(filepath.Join(dir, log))
+			if err != nil || !bytes.Contains(saved, []byte(tc.want)) || bytes.Contains(saved, []byte("stale result")) {
+				t.Fatalf("unexpected build log: %v\n%s", err, saved)
+			}
+		})
+	}
+}

@@ -8,10 +8,12 @@
 
 ### 完整构建
 
-安装 Git Bash、PowerShell 7、Node.js 22 和项目 `go.mod` 指定的 Go 工具链。首次构建需要能下载依赖或有完整缓存。在仓库根目录双击 `build-local.bat`，也可以从终端运行以便查看输出。
+安装 Git Bash、PowerShell 7、Node.js 22 和项目 `go.mod` 指定的 Go 工具链。首次构建需要能下载依赖或有完整缓存。在仓库根目录双击 `build-local.bat`。完成后窗口会显示“构建成功”或“构建失败”，失败时还会显示退出码。按任意键关闭窗口。
+
+从终端或自动化脚本调用时，使用以下命令可直接返回退出码。标准输入被重定向或已设置 `CI` 环境变量时也会自动跳过等待。
 
 ```powershell
-.\build-local.bat
+.\build-local.bat --no-pause
 ```
 
 入口调用 `./build.sh --local-bash`。在 Windows Git Bash 中直接运行无参数的 `./build.sh` 也默认构建本机版。脚本按锁文件安装依赖，静态导出并同步到 `server/webui/dist`，再调用 `local-bash/build.ps1`。后者在独立的 Norma 副本上应用补丁，运行 Bash 测试，用 `embedui` 编译并检查新程序的 `-h` 输出。

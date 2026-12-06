@@ -121,7 +121,9 @@ cp config.example.json config.json   # 填好 database 连接
 .\start.bat
 ```
 
-本机构建自动导出前端、验证 Git Bash 并生成根目录的 `artex-bash.exe`。源码目录的 `start.bat` 只启动这个文件。Git Bash 默认位于 `D:\Git\bin\bash.exe`，可通过 `ARTEX_BASH` 指定其他路径。双击构建的日志保存在 `data/local-bash/build.log`。更换程序前请结束运行中的旧版本。备份和单独构建步骤见 [本机构建说明](local-bash/README.md)。
+双击构建后，窗口会显示成功或失败，按任意键关闭。也可查看 `data/local-bash/build.log` 末尾的结果。自动化调用可使用 `build-local.bat --no-pause`。
+
+本机构建自动导出前端、验证 Git Bash 并生成根目录的 `artex-bash.exe`。源码目录的 `start.bat` 只启动这个文件。Git Bash 默认位于 `D:\Git\bin\bash.exe`，可通过 `ARTEX_BASH` 指定其他路径。更换程序前请结束运行中的旧版本。备份和单独构建步骤见 [本机构建说明](local-bash/README.md)。
 
 Linux 或 macOS：
 
