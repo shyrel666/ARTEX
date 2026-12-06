@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
 	"mime/multipart"
 	"net/http"
@@ -10,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -201,4 +203,60 @@ func postChatUpload(t *testing.T, s *Server, target, filename, content string) *
 	rec := httptest.NewRecorder()
 	s.chatUpload(rec, req)
 	return rec
+}
+
+func TestChatUploadConcurrentSameFilenameNo500(t *testing.T) {
+	dataDir := t.TempDir()
+	s := &Server{m: &Manager{dir: dataDir}}
+
+	const workers = 16
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	errs := make(chan error, workers)
+	names := make(chan string, workers)
+
+	for i := range workers {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			payload := fmt.Sprintf("payload-%02d", idx)
+			rec := postChatUpload(t, s, "/api/chat/upload?scope=staging&id=concurrent_same_1", "dup.txt", payload)
+			if rec.Code != http.StatusOK {
+				errs <- fmt.Errorf("worker %d status=%d body=%s", idx, rec.Code, rec.Body.String())
+				return
+			}
+			var resp struct {
+				Attachments []chatAttachment `json:"attachments"`
+			}
+			if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil || len(resp.Attachments) != 1 {
+				errs <- fmt.Errorf("worker %d bad response: %s (err=%v)", idx, rec.Body.String(), err)
+				return
+			}
+			got, err := os.ReadFile(resp.Attachments[0].Abs)
+			if err != nil || string(got) != payload {
+				errs <- fmt.Errorf("worker %d content mismatch: got=%q want=%q err=%v", idx, got, payload, err)
+				return
+			}
+			names <- resp.Attachments[0].Name
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+	close(errs)
+	close(names)
+
+	for err := range errs {
+		t.Fatal(err)
+	}
+	seen := make(map[string]bool, workers)
+	for name := range names {
+		if seen[name] {
+			t.Fatalf("duplicate filename returned to concurrent uploaders: %q", name)
+		}
+		seen[name] = true
+	}
+	if len(seen) != workers {
+		t.Fatalf("unique filenames = %d, want %d", len(seen), workers)
+	}
 }

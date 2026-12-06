@@ -537,17 +537,18 @@ export default function FindingsPage() {
     void activeRetestFingerprint; // 包括不定时轮询的资产视图，也在复测结束后刷新处置状态。
     const refresh = () => {
       if (view === "flat" || view === "asset") {
-        if (!flatStateRef.current.loading) void loadFlat();
+        if (!flatStateRef.current.loading) return loadFlat();
         return;
       }
-      void refreshGroups();
+      const pending: Promise<unknown>[] = [refreshGroups()];
       for (const key of expandedGroupsRef.current) {
         if (!visibleGroupKeysRef.current.has(key)) continue;
         const state = groupFindingsRef.current[key];
-        if (state?.loaded && !state.loading) void loadGroup(key, state.page, state.pageSize);
+        if (state?.loaded && !state.loading) pending.push(loadGroup(key, state.page, state.pageSize));
       }
+      return Promise.all(pending);
     };
-    refresh();
+    void refresh();
     if (view === "asset") return;
     return setVisibleInterval(refresh, 5000);
   }, [activeRetestFingerprint, loadFlat, loadGroup, preferencesHydrated, refreshGroups, view]);

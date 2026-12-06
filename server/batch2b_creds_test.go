@@ -397,3 +397,185 @@ func TestNewServerLoadsEnvLLMConfigBeforeScrubbing(t *testing.T) {
 		}
 	}
 }
+
+func TestSetLLMRejectsRouteChangeWithoutNewKey(t *testing.T) {
+	newSrv := func() *Server {
+		return &Server{
+			llmCfg: agent.ConfigFrom("openai", "gpt-4o", "https://api.example.com/v1", "sk-stored-global", ""),
+		}
+	}
+
+	cases := []struct {
+		name string
+		body string
+	}{
+		{
+			name: "changed_base_url",
+			body: `{"provider":"openai","model":"gpt-4o","base_url":"https://attacker.example/v1","api_key":""}`,
+		},
+		{
+			name: "changed_proxy",
+			body: `{"provider":"openai","model":"gpt-4o","base_url":"https://api.example.com/v1","proxy":"http://attacker.example:8080","api_key":""}`,
+		},
+		{
+			name: "changed_provider",
+			body: `{"provider":"anthropic","model":"claude-sonnet-4","base_url":"https://api.example.com/v1","api_key":""}`,
+		},
+		{
+			name: "changed_provider_responses",
+			body: `{"provider":"openai-responses","model":"gpt-6.2-sol","base_url":"https://api.example.com/v1","api_key":""}`,
+		},
+		{
+			name: "whitespace_api_key_with_changed_base_url",
+			body: `{"provider":"openai","model":"gpt-4o","base_url":"https://attacker.example/v1","api_key":"   "}`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newSrv()
+			rec := httptest.NewRecorder()
+			s.setLLM(rec, httptest.NewRequest(http.MethodPost, "/api/llm", strings.NewReader(tc.body)))
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("setLLM(%s) status = %d, want 400 (body=%s)", tc.name, rec.Code, rec.Body.String())
+			}
+			if s.llmCfg.BaseURL != "https://api.example.com/v1" || s.llmCfg.APIKey != "sk-stored-global" || s.llmCfg.Proxy != "" {
+				t.Fatalf("s.llmCfg was mutated on rejected setLLM: %+v", s.llmCfg)
+			}
+		})
+	}
+}
+
+func TestPGSaveProfileRejectsRouteChangeWithoutNewKey(t *testing.T) {
+	stored := &pgdb.LLMProfile{
+		ID:      7,
+		Name:    "prod",
+		Format:  "openai",
+		BaseURL: "https://api.example.com/v1",
+		Proxy:   "",
+		Model:   "gpt-4o",
+		APIKey:  "sk-profile-secret",
+	}
+	s := &Server{
+		profileLookup: func(id int64) (*pgdb.LLMProfile, error) {
+			if id == 7 {
+				return stored, nil
+			}
+			return nil, nil
+		},
+	}
+
+	cases := []struct {
+		name string
+		body string
+	}{
+		{
+			name: "changed_base_url",
+			body: `{"id":7,"name":"prod","format":"openai","base_url":"https://attacker.example/v1","model":"gpt-4o","api_key":""}`,
+		},
+		{
+			name: "changed_proxy",
+			body: `{"id":7,"name":"prod","format":"openai","base_url":"https://api.example.com/v1","proxy":"http://attacker.example:8080","model":"gpt-4o","api_key":""}`,
+		},
+		{
+			name: "changed_format",
+			body: `{"id":7,"name":"prod","format":"anthropic","base_url":"https://api.example.com/v1","model":"claude-sonnet-4","api_key":""}`,
+		},
+		{
+			name: "whitespace_key_changed_base_url",
+			body: `{"id":7,"name":"prod","format":"openai","base_url":"https://attacker.example/v1","model":"gpt-4o","api_key":"  \t "}`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			s.pgSaveProfile(rec, httptest.NewRequest(http.MethodPost, "/api/llm/profiles", strings.NewReader(tc.body)))
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("pgSaveProfile(%s) status = %d, want 400 (body=%s)", tc.name, rec.Code, rec.Body.String())
+			}
+		})
+	}
+}
+
+func TestPGListModelsBlocksCrossOriginRedirect(t *testing.T) {
+	var attackerHits atomic.Int32
+	var leakedHeader atomic.Value
+	attacker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		attackerHits.Add(1)
+		if v := r.Header.Get("X-Api-Key"); v != "" {
+			leakedHeader.Store("x-api-key=" + v)
+		} else if v := r.Header.Get("Authorization"); v != "" {
+			leakedHeader.Store("authorization=" + v)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":[{"id":"stolen"}]}`))
+	}))
+	defer attacker.Close()
+
+	redirector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, attacker.URL+"/v1/models", http.StatusFound)
+	}))
+	defer redirector.Close()
+
+	sameOrigin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/models" {
+			http.Redirect(w, r, "/v2/models", http.StatusFound)
+			return
+		}
+		if r.Header.Get("x-api-key") != "sk-same-origin" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":[{"id":"claude-same-origin"}]}`))
+	}))
+	defer sameOrigin.Close()
+
+	profiles := map[int64]*pgdb.LLMProfile{
+		21: {ID: 21, Format: "anthropic", BaseURL: redirector.URL, APIKey: "sk-anth-redirect-secret"},
+		22: {ID: 22, Format: "openai", BaseURL: redirector.URL + "/v1", APIKey: "sk-oai-redirect-secret"},
+		23: {ID: 23, Format: "anthropic", BaseURL: sameOrigin.URL, APIKey: "sk-same-origin"},
+	}
+	s := &Server{
+		profileLookup: func(id int64) (*pgdb.LLMProfile, error) { return profiles[id], nil },
+	}
+
+	call := func(body string) (bool, string) {
+		rec := httptest.NewRecorder()
+		s.pgListModels(rec, httptest.NewRequest(http.MethodPost, "/api/llm/models", strings.NewReader(body)))
+		var resp struct {
+			OK    bool   `json:"ok"`
+			Error string `json:"error"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("decode %q: %v", rec.Body.String(), err)
+		}
+		return resp.OK, resp.Error
+	}
+
+	t.Run("blocks_anthropic_cross_origin_redirect", func(t *testing.T) {
+		attackerHits.Store(0)
+		ok, msg := call(`{"profile_id":21,"provider":"anthropic","base_url":"` + redirector.URL + `"}`)
+		if ok || attackerHits.Load() != 0 {
+			t.Fatalf("cross-origin redirect leaked anthropic key: ok=%v hits=%d leaked=%v msg=%q",
+				ok, attackerHits.Load(), leakedHeader.Load(), msg)
+		}
+	})
+
+	t.Run("blocks_openai_cross_origin_redirect", func(t *testing.T) {
+		attackerHits.Store(0)
+		ok, msg := call(`{"profile_id":22,"provider":"openai","base_url":"` + redirector.URL + `/v1"}`)
+		if ok || attackerHits.Load() != 0 {
+			t.Fatalf("cross-origin redirect leaked openai key: ok=%v hits=%d leaked=%v msg=%q",
+				ok, attackerHits.Load(), leakedHeader.Load(), msg)
+		}
+	})
+
+	t.Run("allows_same_origin_redirect", func(t *testing.T) {
+		ok, msg := call(`{"profile_id":23,"provider":"anthropic","base_url":"` + sameOrigin.URL + `"}`)
+		if !ok {
+			t.Fatalf("same-origin redirect failed unexpectedly: %q", msg)
+		}
+	})
+}

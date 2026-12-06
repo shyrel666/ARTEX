@@ -33,6 +33,16 @@ const (
 // allowing deterministic TOCTOU regression tests (always nil in production).
 var taskArchiveBeforeOpenHook func(name string)
 
+// taskArchiveBeforeRestoreRollbackHook is an optional test hook invoked with the
+// extracted restore directory immediately before restoreTaskArchivePayload rolls
+// back installed files (always nil in production).
+var taskArchiveBeforeRestoreRollbackHook func(extractedDir string)
+
+// errArchiveRestoreRollbackFailed marks a failed file-install rollback during
+// restore so the outer restoreTaskArchive defer preserves the extracted directory
+// and restore-journal.json for startup recovery instead of deleting them.
+var errArchiveRestoreRollbackFailed = errors.New("task archive restore rollback failed")
+
 type archiveFileMove struct {
 	Source   string `json:"source"`
 	Relative string `json:"relative"`
@@ -45,9 +55,10 @@ type archiveStageJournal struct {
 }
 
 type archiveRestoreJournal struct {
-	ArchiveID int64                 `json:"archive_id"`
-	TaskID    int64                 `json:"task_id"`
-	Moves     []restoredArchivePath `json:"moves"`
+	ArchiveID     int64                 `json:"archive_id"`
+	TaskID        int64                 `json:"task_id"`
+	ExplorationID int64                 `json:"exploration_id,omitempty"`
+	Moves         []restoredArchivePath `json:"moves"`
 }
 
 type taskArchiveFileStage struct {
@@ -64,12 +75,13 @@ type restoredArchivePath struct {
 }
 
 type taskArchiveRestoreFiles struct {
-	dataDir   string
-	extracted string
-	archiveID int64
-	taskID    int64
-	moves     []restoredArchivePath
-	done      bool
+	dataDir       string
+	extracted     string
+	archiveID     int64
+	taskID        int64
+	explorationID int64
+	moves         []restoredArchivePath
+	done          bool
 }
 
 func writeArchiveJournal(path string, value any) error {
@@ -265,7 +277,7 @@ func (s *taskArchiveFileStage) commit() error {
 	return os.RemoveAll(s.root)
 }
 
-func installTaskArchiveFiles(dataDir, extractedDir, taskID string, archiveID int64) (*taskArchiveRestoreFiles, error) {
+func installTaskArchiveFiles(dataDir, extractedDir, taskID string, archiveID, explorationID int64) (*taskArchiveRestoreFiles, error) {
 	if archiveID <= 0 {
 		return nil, fmt.Errorf("invalid restore archive id %d", archiveID)
 	}
@@ -277,10 +289,11 @@ func installTaskArchiveFiles(dataDir, extractedDir, taskID string, archiveID int
 		return nil, fmt.Errorf("invalid restore task id %q", taskID)
 	}
 	stage := &taskArchiveRestoreFiles{
-		dataDir:   dataDir,
-		extracted: extractedDir,
-		archiveID: archiveID,
-		taskID:    numericTaskID,
+		dataDir:       dataDir,
+		extracted:     extractedDir,
+		archiveID:     archiveID,
+		taskID:        numericTaskID,
+		explorationID: explorationID,
 	}
 	sources := []restoredArchivePath{}
 	workspace := filepath.Join(extractedDir, "files", "tasks", taskID)
@@ -308,8 +321,13 @@ func installTaskArchiveFiles(dataDir, extractedDir, taskID string, archiveID int
 			Source: filepath.Join(transcripts, entry.Name()), Destination: filepath.Join(dataDir, "transcripts", entry.Name()),
 		})
 	}
-	journal := archiveRestoreJournal{ArchiveID: archiveID, TaskID: numericTaskID, Moves: sources}
-	if err := validateArchiveRestoreJournal(dataDir, extractedDir, journal); err != nil {
+	journal := archiveRestoreJournal{
+		ArchiveID:     archiveID,
+		TaskID:        numericTaskID,
+		ExplorationID: explorationID,
+		Moves:         sources,
+	}
+	if err := validateArchiveRestoreJournal(dataDir, extractedDir, numericTaskID, explorationID, journal); err != nil {
 		return nil, fmt.Errorf("invalid task archive restore journal: %w", err)
 	}
 	for _, move := range sources {
@@ -325,11 +343,15 @@ func installTaskArchiveFiles(dataDir, extractedDir, taskID string, archiveID int
 	}
 	for _, move := range sources {
 		if err := os.MkdirAll(filepath.Dir(move.Destination), 0o755); err != nil {
-			_ = stage.rollback()
+			if rbErr := stage.rollback(); rbErr != nil {
+				return nil, errors.Join(err, fmt.Errorf("%w: %w", errArchiveRestoreRollbackFailed, rbErr))
+			}
 			return nil, err
 		}
 		if err := os.Rename(move.Source, move.Destination); err != nil {
-			_ = stage.rollback()
+			if rbErr := stage.rollback(); rbErr != nil {
+				return nil, errors.Join(err, fmt.Errorf("%w: %w", errArchiveRestoreRollbackFailed, rbErr))
+			}
 			return nil, err
 		}
 	}
@@ -341,8 +363,13 @@ func (s *taskArchiveRestoreFiles) rollback() error {
 		return nil
 	}
 	if s.dataDir != "" && s.archiveID > 0 && s.taskID > 0 {
-		journal := archiveRestoreJournal{ArchiveID: s.archiveID, TaskID: s.taskID, Moves: s.moves}
-		if err := validateArchiveRestoreJournal(s.dataDir, s.extracted, journal); err != nil {
+		journal := archiveRestoreJournal{
+			ArchiveID:     s.archiveID,
+			TaskID:        s.taskID,
+			ExplorationID: s.explorationID,
+			Moves:         s.moves,
+		}
+		if err := validateArchiveRestoreJournal(s.dataDir, s.extracted, s.taskID, s.explorationID, journal); err != nil {
 			return fmt.Errorf("invalid task archive restore journal: %w", err)
 		}
 	} else {
@@ -436,22 +463,44 @@ func recoverTaskArchiveRestoreStages(dataDir string, pg *pgdb.DB) error {
 			errs = append(errs, err)
 			continue
 		}
-		if err := validateArchiveRestoreJournal(dataDir, root, journal); err != nil {
+		if err := validateArchiveRestoreJournal(dataDir, root, 0, 0, journal); err != nil {
 			errs = append(errs, fmt.Errorf("invalid task archive restore journal in %s: %w", entry.Name(), err))
 			continue
 		}
-		restored, err := pg.IsTaskArchiveRestored(journal.ArchiveID)
-		if errors.Is(err, pgdb.ErrTaskArchiveNotFound) && journal.TaskID > 0 {
+		if !strings.HasPrefix(entry.Name(), fmt.Sprintf("%d-", journal.ArchiveID)) {
+			errs = append(errs, fmt.Errorf("restore directory %q does not match journal archive_id %d", entry.Name(), journal.ArchiveID))
+			continue
+		}
+		if pg == nil {
+			errs = append(errs, fmt.Errorf("restore recovery for %s requires database connection", entry.Name()))
+			continue
+		}
+		dbTaskID, dbExpID, restored, err := pg.GetTaskArchiveIdentity(journal.ArchiveID)
+		if errors.Is(err, pgdb.ErrTaskArchiveNotFound) {
 			task, taskErr := pg.GetTask(journal.TaskID)
 			if taskErr != nil {
 				errs = append(errs, taskErr)
 				continue
 			}
-			restored = task != nil
-			err = nil
+			if task == nil {
+				errs = append(errs, fmt.Errorf("restore journal in %s references unknown archive %d / task %d", entry.Name(), journal.ArchiveID, journal.TaskID))
+				continue
+			}
+			if err := validateArchiveRestoreJournal(dataDir, root, task.ID, task.ExplorationID, journal); err != nil {
+				errs = append(errs, fmt.Errorf("restore journal identity mismatch in %s: %w", entry.Name(), err))
+				continue
+			}
+			if err := os.RemoveAll(root); err != nil {
+				errs = append(errs, err)
+			}
+			continue
 		}
 		if err != nil {
 			errs = append(errs, err)
+			continue
+		}
+		if err := validateArchiveRestoreJournal(dataDir, root, dbTaskID, dbExpID, journal); err != nil {
+			errs = append(errs, fmt.Errorf("restore journal identity mismatch in %s: %w", entry.Name(), err))
 			continue
 		}
 		if restored {
@@ -461,11 +510,12 @@ func recoverTaskArchiveRestoreStages(dataDir string, pg *pgdb.DB) error {
 			continue
 		}
 		stage := &taskArchiveRestoreFiles{
-			dataDir:   dataDir,
-			extracted: root,
-			archiveID: journal.ArchiveID,
-			taskID:    journal.TaskID,
-			moves:     journal.Moves,
+			dataDir:       dataDir,
+			extracted:     root,
+			archiveID:     journal.ArchiveID,
+			taskID:        dbTaskID,
+			explorationID: dbExpID,
+			moves:         journal.Moves,
 		}
 		if err := stage.rollback(); err != nil {
 			errs = append(errs, err)
@@ -1114,14 +1164,24 @@ func validateArchiveStageJournal(dataDir, payloadDir string, expectedArchiveID i
 	return nil
 }
 
-// validateArchiveRestoreJournal enforces the same server-derived path and symlink
-// bounds on restore-journal.json before installing or rolling back moves.
-func validateArchiveRestoreJournal(dataDir, extractedRoot string, j archiveRestoreJournal) error {
+// validateArchiveRestoreJournal enforces the same server-derived path, DB
+// identity (task_id / exploration_id), and symlink bounds on restore-journal.json
+// before installing or rolling back moves.
+func validateArchiveRestoreJournal(dataDir, extractedRoot string, expectedTaskID, expectedExplorationID int64, j archiveRestoreJournal) error {
 	if strings.TrimSpace(dataDir) == "" || strings.TrimSpace(extractedRoot) == "" {
 		return errors.New("missing restore directory")
 	}
 	if j.ArchiveID <= 0 || j.TaskID <= 0 {
 		return fmt.Errorf("invalid restore journal ids archive=%d task=%d", j.ArchiveID, j.TaskID)
+	}
+	if expectedTaskID > 0 && j.TaskID != expectedTaskID {
+		return fmt.Errorf("restore journal task_id mismatch: got %d, want %d", j.TaskID, expectedTaskID)
+	}
+	if j.ExplorationID < 0 {
+		return fmt.Errorf("invalid restore journal exploration_id %d", j.ExplorationID)
+	}
+	if expectedExplorationID > 0 && j.ExplorationID > 0 && j.ExplorationID != expectedExplorationID {
+		return fmt.Errorf("restore journal exploration_id mismatch: got %d, want %d", j.ExplorationID, expectedExplorationID)
 	}
 	taskID := strconv.FormatInt(j.TaskID, 10)
 	cleanDataDir := filepath.Clean(dataDir)
@@ -1143,6 +1203,9 @@ func validateArchiveRestoreJournal(dataDir, extractedRoot string, j archiveResto
 			name := filepath.Base(cleanSrc)
 			if name != filepath.Base(cleanDst) || !isValidArchiveTranscriptName(name) {
 				return fmt.Errorf("invalid restore transcript name %q", name)
+			}
+			if expectedExplorationID > 0 && !strings.HasPrefix(name, fmt.Sprintf("exp%d-", expectedExplorationID)) {
+				return fmt.Errorf("restore transcript %q does not belong to exploration %d", name, expectedExplorationID)
 			}
 		default:
 			return fmt.Errorf("restore journal move %q -> %q is not a server-derived path", move.Source, move.Destination)

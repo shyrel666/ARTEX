@@ -495,13 +495,17 @@ type UpsertSubdomainReq struct {
 // UpsertSubdomain idempotently inserts or merges a subdomain asset and triggers
 // side effects: root_domain upsert + IP bound_domains update.
 func (s *AssetStore) UpsertSubdomain(req UpsertSubdomainReq) (id int64, err error) {
+	return s.upsertSubdomain(req, true)
+}
+
+func (s *AssetStore) upsertSubdomain(req UpsertSubdomainReq, linkRootToTask bool) (id int64, err error) {
 	domain := DomainKey(req.Domain)
 	if domain == "" {
 		return 0, fmt.Errorf("domain is required")
 	}
 	if s.tx == nil {
 		return s.withCompanyScopeMutation(func(scoped *AssetStore) (int64, error) {
-			return scoped.UpsertSubdomain(req)
+			return scoped.upsertSubdomain(req, linkRootToTask)
 		})
 	}
 
@@ -516,10 +520,16 @@ func (s *AssetStore) UpsertSubdomain(req UpsertSubdomainReq) (id int64, err erro
 		return 0, err
 	}
 
-	// side effect 1: ensure root domain exists
+	// side effect 1: ensure root domain exists (only attach parent root_domain to
+	// task_ids when linkRootToTask is true so explicit subdomain scope registration
+	// never pollutes the task with an unrequested parent root_domain asset).
+	rootTaskID := req.TaskID
+	if !linkRootToTask {
+		rootTaskID = 0
+	}
 	_, _ = s.UpsertRootDomain(UpsertRootDomainReq{
 		Domain: rootDomain,
-		TaskID: req.TaskID,
+		TaskID: rootTaskID,
 	})
 
 	// side effect 2: if A/AAAA record, upsert each IP + bind domain.

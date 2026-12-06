@@ -127,7 +127,7 @@ CREATE TABLE IF NOT EXISTS company_scope (
     net        CIDR,
     value      TEXT,
     raw        TEXT NOT NULL,
-    source     TEXT NOT NULL DEFAULT 'manual' CONSTRAINT ck_company_scope_source CHECK (source IN ('manual','agent')),
+    source     TEXT NOT NULL DEFAULT 'manual' CONSTRAINT ck_company_scope_source CHECK (source IN ('manual','agent','sync')),
     reason     TEXT,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     CONSTRAINT uq_sv2_domain UNIQUE (company_id, domain),
@@ -143,7 +143,7 @@ ALTER TABLE company_scope ADD COLUMN IF NOT EXISTS value TEXT;
 ALTER TABLE company_scope ADD COLUMN IF NOT EXISTS source TEXT NOT NULL DEFAULT 'manual';
 ALTER TABLE company_scope DROP CONSTRAINT IF EXISTS ck_company_scope_source;
 ALTER TABLE company_scope ADD CONSTRAINT ck_company_scope_source
-    CHECK (source IN ('manual','agent'));
+    CHECK (source IN ('manual','agent','sync'));
 ALTER TABLE company_scope DROP CONSTRAINT IF EXISTS company_scope_kind_check;
 ALTER TABLE company_scope ADD CONSTRAINT company_scope_kind_check
     CHECK (kind IN ('domain','ip','cidr','icp','keyword'));

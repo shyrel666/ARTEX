@@ -32,6 +32,7 @@ type FormState = {
   url: string;
   env: string;
   insecure: boolean;
+  allowInStrictScope: boolean;
 };
 const emptyForm: FormState = {
   name: "",
@@ -41,6 +42,7 @@ const emptyForm: FormState = {
   url: "",
   env: "",
   insecure: false,
+  allowInStrictScope: false,
 };
 
 export default function MCPPage() {
@@ -117,6 +119,7 @@ export default function MCPPage() {
       url: s.url ?? "",
       env: envToText(s.env),
       insecure: s.insecure ?? false,
+      allowInStrictScope: s.allow_in_strict_scope ?? false,
     });
     setTab("config");
     setOpen(true);
@@ -158,6 +161,7 @@ export default function MCPPage() {
               args: [] as string[],
               env: parseEnv(form.env), // 远程模式下 env 即请求头
               insecure: form.insecure,
+              allow_in_strict_scope: form.allowInStrictScope,
             }
           : {
               transport: "stdio" as const,
@@ -165,6 +169,7 @@ export default function MCPPage() {
               args: form.args.trim() ? form.args.trim().split(/\s+/) : [],
               env: parseEnv(form.env),
               insecure: false,
+              allow_in_strict_scope: false,
             };
       await api.saveMcpServer({
         ...(editing ? { id: editing.id } : {}),
@@ -173,7 +178,11 @@ export default function MCPPage() {
         ...base,
       });
       toast.success(editing ? "已保存" : "已添加 MCP 服务器");
-      if (!editing) setOpen(false);
+      if (!editing) {
+        setOpen(false);
+      } else {
+        setEditing((prev) => (prev ? { ...prev, name: form.name.trim(), ...base } : prev));
+      }
       load();
     } catch (e) {
       toast.error("保存失败：" + (e as Error).message);
@@ -306,6 +315,19 @@ export default function MCPPage() {
               />
               跳过 TLS 证书校验（自签证书）
             </label>
+            <label className="flex items-start gap-2 text-sm">
+              <Checkbox
+                className="mt-0.5"
+                checked={form.allowInStrictScope}
+                onCheckedChange={(v) => setF({ allowInStrictScope: v === true })}
+              />
+              <span>
+                允许在严格范围门禁任务中使用
+                <span className="text-muted-foreground block text-xs">
+                  远程 HTTP/SSE MCP 的请求不经任务门禁代理，仅在确认该服务可信时开启。
+                </span>
+              </span>
+            </label>
           </div>
         )}
         <div className="grid gap-2">
@@ -389,6 +411,9 @@ export default function MCPPage() {
                 <Badge variant="outline" className="uppercase">
                   {s.transport}
                 </Badge>
+                {s.transport !== "stdio" && s.allow_in_strict_scope && (
+                  <Badge variant="secondary">严格放行</Badge>
+                )}
                 <div className="ml-auto flex items-center gap-2" onClick={(e) => e.stopPropagation()}>
                   <Switch
                     checked={s.enabled}

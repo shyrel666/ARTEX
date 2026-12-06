@@ -289,6 +289,49 @@ VALUES('sub-1', 99, '_ca', 'GET', '/', 'http://_ca/', 200, 'text/plain', 0, 0, '
 	if _, err := os.Stat(markers[0]); err != nil {
 		t.Fatalf("_ca marker deleted by DeleteHost: %v", err)
 	}
+
+	// Windows-ambiguous trailing dot/space host names must NEVER resolve to internal dirs.
+	ambiguous := []string{"_blobs.", "_ca.", "_CA.", "_index.", "_delete_staging.", "_blobs ", "_ca ", "...", "foo.", "bar "}
+	for _, h := range ambiguous {
+		if dir, ok := hostTreeDir(tr.dir, h); ok {
+			t.Fatalf("hostTreeDir(%q) = (%q, true), want rejected", h, dir)
+		}
+	}
+	for i, h := range []string{"_blobs.", "_ca.", "_index ", "_delete_staging.", "..."} {
+		id := fmt.Sprintf("amb-%d", i)
+		if _, err := tr.DB().Exec(`INSERT INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path)
+VALUES(?,?,?,?,?,?,?,?,?,?,?)`, id, 200+i, h, "GET", "/", "http://example/", 200, "text/plain", 0, 0, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := tr.DeleteHostsExact([]string{"_blobs.", "_ca.", "_index ", "_delete_staging.", "..."}); err != nil {
+		t.Fatalf("DeleteHostsExact(ambiguous): %v", err)
+	}
+	tr.reaping.Wait()
+	for _, m := range markers {
+		if _, err := os.Stat(m); err != nil {
+			t.Fatalf("reserved store marker %s vanished after ambiguous host delete: %v", m, err)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(dir, "_index", "index.sqlite")); err != nil {
+		t.Fatalf("index.sqlite missing after ambiguous host delete: %v", err)
+	}
+
+	// Direct stageTrees call with a path aliasing an internal dir (e.g. _blobs. on Windows)
+	// must also refuse to stage it based on both name and OS directory identity.
+	if stageDir, moves, err := tr.stageTrees([]string{
+		filepath.Join(dir, "_blobs."),
+		filepath.Join(dir, "_ca."),
+		filepath.Join(dir, "_ca"),
+		dir,
+	}); err != nil || stageDir != "" || len(moves) != 0 {
+		t.Fatalf("stageTrees staged reserved dir: stageDir=%q moves=%+v err=%v", stageDir, moves, err)
+	}
+	for _, m := range markers {
+		if _, err := os.Stat(m); err != nil {
+			t.Fatalf("reserved store marker %s vanished after direct stageTrees: %v", m, err)
+		}
+	}
 }
 
 func TestFTSQueue_SearchDrainsPending(t *testing.T) {

@@ -393,8 +393,8 @@ export function OverviewTab({ taskId, onTaskUpdated }: { taskId: string; onTaskU
         setIntents(intentsResp);
         setFindings(findingsResp);
         // coverage is independent + may 503 when no asset store — fetch separately so
-        // its failure never blocks the others.
-        api
+        // its failure never blocks the others, while awaiting settlement before load() ends.
+        await api
           .taskCoverage(taskId)
           .then((c) => {
             if (!cancelled) setCoverage(c);

@@ -60,11 +60,22 @@ func hasNonASCII(s string) bool {
 	return false
 }
 
+func normalizeScheme(scheme string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(scheme)) {
+	case "http", "ws":
+		return "http", true
+	case "https", "wss":
+		return "https", true
+	default:
+		return "", false
+	}
+}
+
 func defaultPortForScheme(scheme string) uint16 {
 	switch strings.ToLower(strings.TrimSpace(scheme)) {
-	case "http":
+	case "http", "ws":
 		return 80
-	case "https":
+	case "https", "wss":
 		return 443
 	default:
 		return 0
@@ -272,6 +283,9 @@ func splitHostOptionalPort(raw string) (host, portStr string, bracketed bool, er
 // provided, defaultScheme ("http" -> 80, "https" -> 443) supplies the port.
 func NormalizeHostPort(rawHostPort, defaultScheme string) (Target, error) {
 	scheme := strings.ToLower(strings.TrimSpace(defaultScheme))
+	if mapped, ok := normalizeScheme(scheme); ok {
+		scheme = mapped
+	}
 	host, portStr, bracketed, err := splitHostOptionalPort(rawHostPort)
 	if err != nil {
 		return Target{}, err
@@ -339,9 +353,9 @@ func NormalizeURL(raw string) (Target, error) {
 	if err != nil {
 		return Target{}, fmt.Errorf("%w: URL 格式无效: %v", ErrInvalidHost, err)
 	}
-	scheme := strings.ToLower(u.Scheme)
-	if scheme != "http" && scheme != "https" {
-		return Target{}, fmt.Errorf("%w: 仅支持 http/https 协议: %q", ErrInvalidHost, raw)
+	scheme, ok := normalizeScheme(u.Scheme)
+	if !ok {
+		return Target{}, fmt.Errorf("%w: 仅支持 http/https/ws/wss 协议: %q", ErrInvalidHost, raw)
 	}
 	if u.User != nil {
 		return Target{}, fmt.Errorf("%w: 拒绝包含 userinfo(@) 的 URL", ErrInvalidHost)

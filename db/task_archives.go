@@ -446,6 +446,20 @@ FROM task_archives archive JOIN tasks task ON task.id=archive.task_id WHERE arch
 	return restored, err
 }
 
+// GetTaskArchiveIdentity returns the authoritative task_id, exploration_id, and
+// restored status of archive id by joining task_archives with tasks.
+func (d *DB) GetTaskArchiveIdentity(id int64) (taskID, explorationID int64, restored bool, err error) {
+	err = d.QueryRow(`SELECT archive.task_id, task.exploration_id,
+	(task.deleted_at IS NULL AND task.archived_at IS NULL)
+FROM task_archives archive
+JOIN tasks task ON task.id=archive.task_id
+WHERE archive.id=$1`, id).Scan(&taskID, &explorationID, &restored)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, 0, false, ErrTaskArchiveNotFound
+	}
+	return taskID, explorationID, restored, err
+}
+
 func (d *DB) FailTaskArchiveJob(id int64, activeState string, cause error) error {
 	failed := map[string]string{Archiving: ArchiveFailed, Restoring: RestoreFailed, Deleting: DeleteFailed}[activeState]
 	if failed == "" {

@@ -11,6 +11,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
+	"unicode"
 
 	pgdb "github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/scope"
@@ -67,23 +69,49 @@ func (m *Manager) taskStrictScopeChecked(taskID int64) (bool, error) {
 		return t.lifecycleSnapshot().StrictScope, nil
 	}
 	if m.assets == nil {
-		return false, nil
+		return false, fmt.Errorf("task #%d not found: %w", taskID, sql.ErrNoRows)
 	}
 	return m.assets.TaskStrictScope(taskID)
 }
 
-// IsTaskStrictScope reports whether taskID enforces strict scope. On unexpected
-// DB lookup errors for a positive taskID, it returns true (fail-closed) so
-// callers do not silently fall back to direct egress.
+// IsTaskStrictScope reports whether taskID enforces strict scope. On any lookup
+// failure (including sql.ErrNoRows for a positive taskID), it returns true
+// (fail-closed) so callers do not silently fall back to direct egress.
 func (m *Manager) IsTaskStrictScope(taskID int64) bool {
 	strict, err := m.taskStrictScopeChecked(taskID)
 	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return false
-		}
 		return true
 	}
 	return strict
+}
+
+func (m *Manager) taskGateLock(taskID int64) *sync.Mutex {
+	m.gateMu.Lock()
+	defer m.gateMu.Unlock()
+	if m.gateTaskMu == nil {
+		m.gateTaskMu = map[int64]*sync.Mutex{}
+	}
+	mu := m.gateTaskMu[taskID]
+	if mu == nil {
+		mu = &sync.Mutex{}
+		m.gateTaskMu[taskID] = mu
+	}
+	return mu
+}
+
+func (m *Manager) evictTaskAgents(taskID int64) {
+	if m == nil || taskID <= 0 {
+		return
+	}
+	m.serversMu.Lock()
+	servers := make([]*Server, 0, len(m.servers))
+	for s := range m.servers {
+		servers = append(servers, s)
+	}
+	m.serversMu.Unlock()
+	for _, s := range servers {
+		s.invalidateTaskAgent(taskID)
+	}
 }
 
 func (m *Manager) gateCADir() string {
@@ -220,6 +248,10 @@ func compileTaskScopePolicyFromData(
 				notes = append(notes, fmt.Sprintf("已跳过无效人工根域范围 [%s]: %v", ts.Domain, err))
 				continue
 			}
+			if scope.IsPublicSuffix(dom) {
+				notes = append(notes, fmt.Sprintf("已跳过公共后缀根域范围 [%s]", ts.Domain))
+				continue
+			}
 			allows = append(allows, scope.Rule{
 				ID:          ts.ID,
 				Source:      "task_scope_manual",
@@ -263,6 +295,10 @@ func compileTaskScopePolicyFromData(
 					dom, err := scope.NormalizeDomain(cs.Domain)
 					if err != nil {
 						notes = append(notes, fmt.Sprintf("已跳过企业 %s 无效域名范围 [%s]: %v", label, cs.Domain, err))
+						continue
+					}
+					if scope.IsPublicSuffix(dom) {
+						notes = append(notes, fmt.Sprintf("已跳过企业 %s 公共后缀域名范围 [%s]", label, cs.Domain))
 						continue
 					}
 					allows = append(allows, scope.Rule{
@@ -341,12 +377,17 @@ func (m *Manager) CompileTaskScopePolicy(taskID int64) (*scope.Policy, error) {
 }
 
 // EnsureTaskGate lazily starts (or reuses) the isolated loopback TaskGate for
-// a strict-scope task. Any initialization or policy-compilation error is
-// returned to callers so strict mode fails closed instead of falling back.
+// a strict-scope task. Start/refresh/close operations are serialized per taskID.
+// Any initialization or policy-compilation error is returned to callers so
+// strict mode fails closed instead of falling back.
 func (m *Manager) EnsureTaskGate(taskID int64) (*traffic.TaskGate, error) {
 	if m == nil || taskID <= 0 {
 		return nil, fmt.Errorf("invalid task id %d for TaskGate", taskID)
 	}
+	tmu := m.taskGateLock(taskID)
+	tmu.Lock()
+	defer tmu.Unlock()
+
 	m.serversMu.Lock()
 	closing := m.closing
 	m.serversMu.Unlock()
@@ -394,11 +435,6 @@ func (m *Manager) EnsureTaskGate(taskID int64) (*traffic.TaskGate, error) {
 	if m.gates == nil {
 		m.gates = map[int64]*traffic.TaskGate{}
 	}
-	if existing := m.gates[taskID]; existing != nil {
-		m.gateMu.Unlock()
-		_ = g.Close()
-		return existing, nil
-	}
 	m.gates[taskID] = g
 	m.gateMu.Unlock()
 	log.Printf("[scope-gate] task #%d 专属门禁代理已启动: %s (allow=%d, block=%d)",
@@ -444,15 +480,7 @@ func (m *Manager) ProxyInfoForTask(taskID int64) (TaskProxyInfo, error) {
 	}
 	strict, err := m.taskStrictScopeChecked(taskID)
 	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return TaskProxyInfo{
-				ProxyAddr:        m.ProxyAddr(),
-				CACertPath:       m.ProxyCACert(),
-				StrictScope:      false,
-				TrafficRecording: recording,
-			}, nil
-		}
-		return TaskProxyInfo{}, fmt.Errorf("检查任务 #%d strict_scope 状态失败: %w", taskID, err)
+		return TaskProxyInfo{}, fmt.Errorf("检查任务 #%d strict_scope 状态失败（fail-closed）: %w", taskID, err)
 	}
 	if !strict {
 		return TaskProxyInfo{
@@ -476,10 +504,16 @@ func (m *Manager) ProxyInfoForTask(taskID int64) (TaskProxyInfo, error) {
 
 // RefreshTaskGatePolicy recompiles and atomically swaps the live policy of
 // taskID's active TaskGate (no-op if no gate is currently running for taskID).
+// On compile failure, the active gate switches to an empty fail-closed policy
+// and the error is returned to the caller.
 func (m *Manager) RefreshTaskGatePolicy(taskID int64) error {
 	if m == nil || taskID <= 0 {
 		return nil
 	}
+	tmu := m.taskGateLock(taskID)
+	tmu.Lock()
+	defer tmu.Unlock()
+
 	m.gateMu.Lock()
 	g := m.gates[taskID]
 	m.gateMu.Unlock()
@@ -488,7 +522,8 @@ func (m *Manager) RefreshTaskGatePolicy(taskID int64) error {
 	}
 	pol, err := m.CompileTaskScopePolicy(taskID)
 	if err != nil {
-		log.Printf("[scope-gate] task #%d 策略热刷新失败（保持旧快照）: %v", taskID, err)
+		g.UpdatePolicy(nil)
+		log.Printf("[scope-gate] task #%d 策略热刷新失败，已切为全拒绝（fail-closed）: %v", taskID, err)
 		return err
 	}
 	g.UpdatePolicy(pol)
@@ -499,7 +534,48 @@ func (m *Manager) RefreshTaskGatePolicy(taskID int64) error {
 
 // RefreshAllTaskGatePolicies recompiles policies for every active TaskGate
 // (called when global asset_intercept_rules or company scopes mutate).
-func (m *Manager) RefreshAllTaskGatePolicies() {
+func (m *Manager) RefreshAllTaskGatePolicies() error {
+	if m == nil {
+		return nil
+	}
+	m.gateMu.Lock()
+	ids := make([]int64, 0, len(m.gates))
+	for id := range m.gates {
+		ids = append(ids, id)
+	}
+	m.gateMu.Unlock()
+	var errs []error
+	for _, id := range ids {
+		if err := m.RefreshTaskGatePolicy(id); err != nil {
+			errs = append(errs, fmt.Errorf("task #%d: %w", id, err))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// CloseTaskGate stops and removes the active TaskGate for taskID (idempotent)
+// and synchronously evicts cached task agents referencing that gate.
+func (m *Manager) CloseTaskGate(taskID int64) {
+	if m == nil || taskID <= 0 {
+		return
+	}
+	tmu := m.taskGateLock(taskID)
+	tmu.Lock()
+	defer tmu.Unlock()
+
+	m.gateMu.Lock()
+	g := m.gates[taskID]
+	delete(m.gates, taskID)
+	m.gateMu.Unlock()
+	if g != nil {
+		_ = g.Close()
+		log.Printf("[scope-gate] task #%d 门禁代理已关闭 (%s)", taskID, g.ProxyAddr())
+	}
+	m.evictTaskAgents(taskID)
+}
+
+// CloseAllTaskGates stops and clears every active TaskGate (called on Manager.Close).
+func (m *Manager) CloseAllTaskGates() {
 	if m == nil {
 		return
 	}
@@ -510,41 +586,7 @@ func (m *Manager) RefreshAllTaskGatePolicies() {
 	}
 	m.gateMu.Unlock()
 	for _, id := range ids {
-		_ = m.RefreshTaskGatePolicy(id)
-	}
-}
-
-// CloseTaskGate stops and removes the active TaskGate for taskID (idempotent).
-func (m *Manager) CloseTaskGate(taskID int64) {
-	if m == nil || taskID <= 0 {
-		return
-	}
-	m.gateMu.Lock()
-	g := m.gates[taskID]
-	delete(m.gates, taskID)
-	m.gateMu.Unlock()
-	if g != nil {
-		_ = g.Close()
-		log.Printf("[scope-gate] task #%d 门禁代理已关闭 (%s)", taskID, g.ProxyAddr())
-	}
-}
-
-// CloseAllTaskGates stops and clears every active TaskGate (called on Manager.Close).
-func (m *Manager) CloseAllTaskGates() {
-	if m == nil {
-		return
-	}
-	m.gateMu.Lock()
-	gates := make([]*traffic.TaskGate, 0, len(m.gates))
-	for id, g := range m.gates {
-		if g != nil {
-			gates = append(gates, g)
-		}
-		delete(m.gates, id)
-	}
-	m.gateMu.Unlock()
-	for _, g := range gates {
-		_ = g.Close()
+		m.CloseTaskGate(id)
 	}
 }
 
@@ -577,7 +619,9 @@ func (m *Manager) SetTaskStrictScope(taskID string, strict bool) (*Task, error) 
 		if _, err := m.EnsureTaskGate(id); err != nil {
 			return t, err
 		}
-		_ = m.RefreshTaskGatePolicy(id)
+		if err := m.RefreshTaskGatePolicy(id); err != nil {
+			return t, err
+		}
 	} else {
 		m.CloseTaskGate(id)
 	}
@@ -612,63 +656,209 @@ func (m *Manager) ScopeGateStatus(taskID int64) *ScopeGateStatusDTO {
 	}
 }
 
-// parseInitialManualScopes validates operator-supplied initial manual scopes on
-// task creation and maps them into source='manual' TaskScope rows.
-func parseInitialManualScopes(inputs []pgdb.ScopeInput) ([]pgdb.TaskScope, error) {
-	if len(inputs) == 0 {
-		return nil, nil
+func hasSpace(s string) bool {
+	return strings.IndexFunc(s, unicode.IsSpace) >= 0
+}
+
+func formatRulePatternWithPort(r scope.Rule) string {
+	portSuffix := ""
+	if ps := r.Port.String(); ps != "" {
+		portSuffix = ":" + ps
 	}
-	out := make([]pgdb.TaskScope, 0, len(inputs))
+	switch r.Kind {
+	case scope.KindExactDomain:
+		return r.Domain + portSuffix
+	case scope.KindSuffixDomain:
+		return "*." + r.Domain + portSuffix
+	case scope.KindExactIP:
+		if r.IP.Is6() && portSuffix != "" {
+			return "[" + r.IP.String() + "]" + portSuffix
+		}
+		return r.IP.String() + portSuffix
+	case scope.KindCIDR:
+		if r.Prefix.Addr().Is6() && portSuffix != "" {
+			return "[" + r.Prefix.String() + "]" + portSuffix
+		}
+		return r.Prefix.String() + portSuffix
+	default:
+		return r.RawPattern
+	}
+}
+
+func looksLikeURLOrPathScope(raw string) bool {
+	if strings.Contains(raw, "://") || strings.HasPrefix(raw, "//") {
+		return true
+	}
+	if hasSpace(raw) {
+		return false
+	}
+	if strings.ContainsAny(raw, "?#@\\") {
+		return true
+	}
+	if slash := strings.IndexByte(raw, '/'); slash >= 0 {
+		// Allow genuine CIDR (and CIDR:port like 10.0.1.0/24:8080 or [2001:db8::/32]:8443),
+		// reject domain/host paths such as example.com/admin.
+		if _, err := scope.ParseRule(0, "task_allow", scope.ActionAllow, scope.KindCIDR, raw, ""); err == nil {
+			return false
+		}
+		prefix := strings.TrimPrefix(raw[:slash], "[")
+		if _, err := netip.ParseAddr(prefix); err == nil {
+			return false // invalid CIDR (e.g. ::ffff:192.0.2.1/64 or 10.0.0.0/8), let CIDR validator report the exact error
+		}
+		return true
+	}
+	return false
+}
+
+// parseInitialManualScopes validates operator-supplied initial manual scopes on
+// task creation, mapping host/net entries into source='manual' TaskScope rows
+// and port-restricted or wildcard entries into exact/suffix allow rules so
+// ports or paths are never silently stripped to widen authorization.
+func parseInitialManualScopes(inputs []pgdb.ScopeInput) ([]pgdb.TaskScope, []pgdb.TaskInterceptRuleInput, error) {
+	if len(inputs) == 0 {
+		return nil, nil, nil
+	}
+	const reason = "任务创建时人工录入"
+	scopes := make([]pgdb.TaskScope, 0, len(inputs))
+	var allowRules []pgdb.TaskInterceptRuleInput
 	for _, in := range inputs {
 		raw := strings.TrimSpace(in.Value)
 		if raw == "" {
 			continue
 		}
 		kind := strings.ToLower(strings.TrimSpace(in.Kind))
+		if kind != "icp" && kind != "keyword" && looksLikeURLOrPathScope(raw) {
+			return nil, nil, fmt.Errorf("范围条目 %q 不支持 URL 协议/路径/凭据（避免静默放大授权），请改填域名、IP、CIDR 或 host:port", raw)
+		}
 		switch kind {
 		case "root_domain":
 			dom, err := scope.NormalizeDomain(raw)
 			if err != nil {
-				return nil, fmt.Errorf("无效根域 %q: %w", raw, err)
+				return nil, nil, fmt.Errorf("无效根域 %q: %w", raw, err)
 			}
-			out = append(out, pgdb.TaskScope{Kind: "root_domain", Domain: dom, Source: "manual", Reason: "任务创建时人工录入"})
+			if scope.IsPublicSuffix(dom) {
+				return nil, nil, fmt.Errorf("根域不能使用公共后缀或顶级域名 %q", raw)
+			}
+			scopes = append(scopes, pgdb.TaskScope{Kind: "root_domain", Domain: dom, Source: "manual", Reason: reason})
 		case "subdomain":
 			dom, err := scope.NormalizeDomain(raw)
 			if err != nil {
-				return nil, fmt.Errorf("无效子域 %q: %w", raw, err)
+				return nil, nil, fmt.Errorf("无效子域 %q: %w", raw, err)
 			}
-			out = append(out, pgdb.TaskScope{Kind: "subdomain", Domain: dom, Source: "manual", Reason: "任务创建时人工录入"})
+			scopes = append(scopes, pgdb.TaskScope{Kind: "subdomain", Domain: dom, Source: "manual", Reason: reason})
+		case "cidr":
+			rule, err := scope.ParseRule(0, "task_allow", scope.ActionAllow, scope.KindCIDR, raw, reason)
+			if err != nil {
+				return nil, nil, fmt.Errorf("无效网段 %q: %w", raw, err)
+			}
+			if !rule.Port.Any() {
+				allowRules = append(allowRules, pgdb.TaskInterceptRuleInput{
+					Enabled: true, Action: "allow", Kind: string(scope.KindCIDR), Pattern: formatRulePatternWithPort(rule), Note: reason,
+				})
+			} else {
+				scopes = append(scopes, pgdb.TaskScope{Kind: "cidr", Net: rule.Prefix.String(), Source: "manual", Reason: reason})
+			}
+		case "ip":
+			rule, err := scope.ParseRule(0, "task_allow", scope.ActionAllow, scope.KindExactIP, raw, reason)
+			if err != nil {
+				return nil, nil, fmt.Errorf("无效 IP %q: %w", raw, err)
+			}
+			if !rule.Port.Any() {
+				allowRules = append(allowRules, pgdb.TaskInterceptRuleInput{
+					Enabled: true, Action: "allow", Kind: string(scope.KindExactIP), Pattern: formatRulePatternWithPort(rule), Note: reason,
+				})
+			} else {
+				bits := 32
+				if rule.IP.Is6() {
+					bits = 128
+				}
+				scopes = append(scopes, pgdb.TaskScope{Kind: "ip", Net: netip.PrefixFrom(rule.IP, bits).String(), Source: "manual", Reason: reason})
+			}
 		default:
+			if kind == "" && !hasSpace(raw) {
+				// 1. Wildcard suffix domain (with optional :port), e.g. *.svc.example.com:8443.
+				if strings.HasPrefix(raw, "*.") {
+					rule, err := scope.ParseRule(0, "task_allow", scope.ActionAllow, scope.KindSuffixDomain, raw, reason)
+					if err != nil {
+						return nil, nil, fmt.Errorf("范围条目 %q 无效: %w", raw, err)
+					}
+					allowRules = append(allowRules, pgdb.TaskInterceptRuleInput{
+						Enabled: true, Action: "allow", Kind: string(scope.KindSuffixDomain), Pattern: formatRulePatternWithPort(rule), Note: reason,
+					})
+					continue
+				}
+				// 2. CIDR (with or without :port) — validate via scope.NormalizeCIDR BEFORE masking.
+				if strings.Contains(raw, "/") {
+					rule, err := scope.ParseRule(0, "task_allow", scope.ActionAllow, scope.KindCIDR, raw, reason)
+					if err != nil {
+						return nil, nil, fmt.Errorf("无效网段 %q: %w", raw, err)
+					}
+					if !rule.Port.Any() {
+						allowRules = append(allowRules, pgdb.TaskInterceptRuleInput{
+							Enabled: true, Action: "allow", Kind: string(scope.KindCIDR), Pattern: formatRulePatternWithPort(rule), Note: reason,
+						})
+					} else {
+						scopes = append(scopes, pgdb.TaskScope{Kind: "cidr", Net: rule.Prefix.String(), Source: "manual", Reason: reason})
+					}
+					continue
+				}
+				// 3. Port-bearing IP / [IPv6]:port / domain:port -> exact port-restricted allow rule.
+				if strings.HasPrefix(raw, "[") || strings.Count(raw, ":") == 1 {
+					if rule, err := scope.ParseRule(0, "task_allow", scope.ActionAllow, scope.KindExactIP, raw, reason); err == nil {
+						if !rule.Port.Any() {
+							allowRules = append(allowRules, pgdb.TaskInterceptRuleInput{
+								Enabled: true, Action: "allow", Kind: string(scope.KindExactIP), Pattern: formatRulePatternWithPort(rule), Note: reason,
+							})
+						} else {
+							bits := 32
+							if rule.IP.Is6() {
+								bits = 128
+							}
+							scopes = append(scopes, pgdb.TaskScope{Kind: "ip", Net: netip.PrefixFrom(rule.IP, bits).String(), Source: "manual", Reason: reason})
+						}
+						continue
+					}
+					rule, derr := scope.ParseRule(0, "task_allow", scope.ActionAllow, scope.KindExactDomain, raw, reason)
+					if derr != nil {
+						return nil, nil, fmt.Errorf("范围条目 %q 无效: %w", raw, derr)
+					}
+					if !rule.Port.Any() {
+						allowRules = append(allowRules, pgdb.TaskInterceptRuleInput{
+							Enabled: true, Action: "allow", Kind: string(scope.KindExactDomain), Pattern: formatRulePatternWithPort(rule), Note: reason,
+						})
+						continue
+					}
+				}
+			}
 			parsed, err := pgdb.ParseScopeInput(in)
 			if err != nil {
-				return nil, fmt.Errorf("范围条目 %q 无效: %w", raw, err)
+				return nil, nil, fmt.Errorf("范围条目 %q 无效: %w", raw, err)
 			}
 			switch parsed.Kind {
 			case "domain":
-				_, isApex := pgdb.RootDomain(parsed.Domain)
-				k := "subdomain"
-				if isApex {
-					k = "root_domain"
+				if scope.IsPublicSuffix(parsed.Domain) {
+					return nil, nil, fmt.Errorf("范围域名不能使用公共后缀或顶级域名 %q", raw)
 				}
-				out = append(out, pgdb.TaskScope{Kind: k, Domain: parsed.Domain, Source: "manual", Reason: "任务创建时人工录入"})
+				k := pgdb.ClassifyDomainScopeKind(parsed.Domain)
+				scopes = append(scopes, pgdb.TaskScope{Kind: k, Domain: parsed.Domain, Source: "manual", Reason: reason})
 			case "ip":
 				addr, err := netip.ParsePrefix(parsed.Net)
 				if err != nil {
-					return nil, fmt.Errorf("无效 IP %q: %w", raw, err)
+					return nil, nil, fmt.Errorf("无效 IP %q: %w", raw, err)
 				}
-				out = append(out, pgdb.TaskScope{Kind: "ip", Net: addr.Masked().String(), Source: "manual", Reason: "任务创建时人工录入"})
+				scopes = append(scopes, pgdb.TaskScope{Kind: "ip", Net: addr.Masked().String(), Source: "manual", Reason: reason})
 			case "cidr":
 				prefix, err := scope.NormalizeCIDR(parsed.Net, true)
 				if err != nil {
-					return nil, fmt.Errorf("无效网段 %q: %w", raw, err)
+					return nil, nil, fmt.Errorf("无效网段 %q: %w", raw, err)
 				}
-				out = append(out, pgdb.TaskScope{Kind: "cidr", Net: prefix.String(), Source: "manual", Reason: "任务创建时人工录入"})
+				scopes = append(scopes, pgdb.TaskScope{Kind: "cidr", Net: prefix.String(), Source: "manual", Reason: reason})
 			case "icp", "keyword":
-				out = append(out, pgdb.TaskScope{Kind: parsed.Kind, Value: parsed.Value, Source: "manual", Reason: "任务创建时人工录入"})
+				scopes = append(scopes, pgdb.TaskScope{Kind: parsed.Kind, Value: parsed.Value, Source: "manual", Reason: reason})
 			}
 		}
 	}
-	return out, nil
+	return scopes, allowRules, nil
 }
 
 // updateTaskStrictScope handles PUT /api/tasks/{id}/strict-scope (human-only API).

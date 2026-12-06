@@ -293,15 +293,25 @@ func findReferencedDraftIDs(ctx context.Context, pg *db.DB, candidates []draftCa
 	}
 
 	rows, err := pg.QueryContext(ctx, `
-SELECT COALESCE(description, '') AS txt FROM tasks
+SELECT COALESCE(description, '') || CHR(10) || COALESCE(goal, '') AS txt FROM tasks
 WHERE deleted_at IS NULL
   AND (strpos(LOWER(COALESCE(description, '')), $1) > 0
-       OR strpos(LOWER(COALESCE(description, '')), $2) > 0)
+       OR strpos(LOWER(COALESCE(description, '')), $2) > 0
+       OR strpos(LOWER(COALESCE(goal, '')), $1) > 0
+       OR strpos(LOWER(COALESCE(goal, '')), $2) > 0)
 UNION ALL
-SELECT COALESCE(task_description, '') AS txt FROM task_archives
+SELECT COALESCE(task_description, '') || CHR(10) || COALESCE(task_goal, '') AS txt FROM task_archives
 WHERE state <> 'delete_queued'
   AND (strpos(LOWER(COALESCE(task_description, '')), $1) > 0
-       OR strpos(LOWER(COALESCE(task_description, '')), $2) > 0)
+       OR strpos(LOWER(COALESCE(task_description, '')), $2) > 0
+       OR strpos(LOWER(COALESCE(task_goal, '')), $1) > 0
+       OR strpos(LOWER(COALESCE(task_goal, '')), $2) > 0)
+UNION ALL
+SELECT COALESCE(description, '') || CHR(10) || COALESCE(goal, '') AS txt FROM task_templates
+WHERE strpos(LOWER(COALESCE(description, '')), $1) > 0
+   OR strpos(LOWER(COALESCE(description, '')), $2) > 0
+   OR strpos(LOWER(COALESCE(goal, '')), $1) > 0
+   OR strpos(LOWER(COALESCE(goal, '')), $2) > 0
 UNION ALL
 SELECT COALESCE(summary, '') || CHR(10) || COALESCE(detail, '') AS txt FROM conversation_activities
 WHERE strpos(LOWER(COALESCE(summary, '')), $1) > 0
@@ -335,8 +345,9 @@ func isLowerDraftIDByte(b byte) bool {
 }
 
 // collectDraftRefs scans text case-insensitively for literal "drafts/<id>/",
-// "drafts\<id>\", and "drafts\\<id>\\" occurrences (where <id> matches
-// safeChatID: [A-Za-z0-9_-]+) and records matches present in want (lowercased).
+// "drafts\<id>\", "drafts\\<id>\\", and mixed Windows/POSIX separator variants
+// such as "drafts\<id>/" or "drafts/<id>\" (where <id> matches safeChatID:
+// [A-Za-z0-9_-]+) and records matches present in want (lowercased).
 // Advances past "drafts" (6 bytes) on each hit so overlapping segments like
 // "drafts/drafts/<id>/" are still visited.
 func collectDraftRefs(text string, want, found map[string]struct{}) {
@@ -352,18 +363,16 @@ func collectDraftRefs(text string, want, found map[string]struct{}) {
 		if pos >= len(lower) {
 			return
 		}
-		var closeDelim string
 		start := pos
+		openDoubleBackslash := false
 		switch lower[pos] {
 		case '/':
-			closeDelim = "/"
 			start = pos + 1
 		case '\\':
 			if pos+1 < len(lower) && lower[pos+1] == '\\' {
-				closeDelim = `\\`
+				openDoubleBackslash = true
 				start = pos + 2
 			} else {
-				closeDelim = `\`
 				start = pos + 1
 			}
 		default:
@@ -373,10 +382,16 @@ func collectDraftRefs(text string, want, found map[string]struct{}) {
 		for end < len(lower) && isLowerDraftIDByte(lower[end]) {
 			end++
 		}
-		if end == start {
+		if end == start || end >= len(lower) {
 			continue
 		}
-		if !strings.HasPrefix(lower[end:], closeDelim) {
+		if openDoubleBackslash {
+			// JSON-escaped opening "\\" accepts closing "\\" or mixed "/",
+			// but rejects a lone unescaped "\".
+			if lower[end] != '/' && !(lower[end] == '\\' && end+1 < len(lower) && lower[end+1] == '\\') {
+				continue
+			}
+		} else if lower[end] != '/' && lower[end] != '\\' {
 			continue
 		}
 		id := lower[start:end]

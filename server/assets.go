@@ -237,7 +237,10 @@ func (s *Server) addCompanyScope(w http.ResponseWriter, r *http.Request) {
 	if warning, err := cs.MalformedIPAssetWarning(); err == nil && warning != "" {
 		out["warnings"] = []string{warning}
 	}
-	s.m.RefreshAllTaskGatePolicies()
+	if err := s.m.RefreshAllTaskGatePolicies(); err != nil {
+		writeErr(w, 500, "企业范围已更新，但刷新严格任务门禁策略失败（对应门禁已切为全拒绝）: "+err.Error())
+		return
+	}
 	writeJSON(w, 200, out)
 }
 
@@ -288,7 +291,10 @@ func (s *Server) deleteCompany(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	s.m.RefreshAllTaskGatePolicies()
+	if err := s.m.RefreshAllTaskGatePolicies(); err != nil {
+		writeErr(w, 500, "企业已删除，但刷新严格任务门禁策略失败（对应门禁已切为全拒绝）: "+err.Error())
+		return
+	}
 	writeJSON(w, 200, map[string]any{"deleted": 1, "assets_deleted": assetsDeleted})
 }
 

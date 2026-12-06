@@ -545,106 +545,154 @@ func (s *Server) taskRuntimeAvailable(t *Task, agentKeys ...string) bool {
 
 func (s *Server) invalidateTaskAgents() {
 	s.taskAgentMu.Lock()
+	s.taskAgentEpoch++
 	s.taskAgents = map[string]*taskAgentBundle{}
 	s.taskAgentMu.Unlock()
 }
 
-func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
-	s.taskAgentMu.Lock()
-	defer s.taskAgentMu.Unlock()
-	if bundle := s.taskAgents[t.ID]; bundle != nil {
-		return bundle
+func (s *Server) invalidateTaskAgent(taskID int64) {
+	if s == nil || taskID <= 0 {
+		return
 	}
+	idStr := strconv.FormatInt(taskID, 10)
+	s.taskAgentMu.Lock()
+	if s.taskAgents != nil {
+		delete(s.taskAgents, idStr)
+	}
+	if s.taskAgentGen == nil {
+		s.taskAgentGen = map[string]uint64{}
+	}
+	s.taskAgentGen[idStr]++
+	s.taskAgentMu.Unlock()
+}
+
+func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 	taskID, _ := strconv.ParseInt(t.ID, 10, 64)
-	proxyInfo, err := s.m.ProxyInfoForTask(taskID)
-	if err != nil {
-		log.Printf("[scope-gate] task #%s 严格范围门禁代理不可用，已中止本轮执行（fail-closed）: %v", t.ID, err)
-		if s.engine != nil {
-			s.engine.emitActivity(t, db.Activity{
-				Worker:  "system",
-				Kind:    "error",
-				IsError: true,
-				Summary: "严格范围门禁代理启动失败，已中止执行（fail-closed）",
-				Detail:  err.Error(),
+	for attempt := 0; attempt < 3; attempt++ {
+		s.taskAgentMu.Lock()
+		if bundle := s.taskAgents[t.ID]; bundle != nil {
+			s.taskAgentMu.Unlock()
+			return bundle
+		}
+		epoch := s.taskAgentEpoch
+		var gen uint64
+		if s.taskAgentGen != nil {
+			gen = s.taskAgentGen[t.ID]
+		}
+		s.taskAgentMu.Unlock()
+
+		// Resolve proxy / TaskGate outside taskAgentMu so taskAgentMu stays a
+		// leaf lock and cannot deadlock with CloseTaskGate -> invalidateTaskAgent.
+		proxyInfo, err := s.m.ProxyInfoForTask(taskID)
+		if err != nil {
+			log.Printf("[scope-gate] task #%s 严格范围门禁代理不可用，已中止本轮执行（fail-closed）: %v", t.ID, err)
+			if s.engine != nil {
+				s.engine.emitActivity(t, db.Activity{
+					Worker:  "system",
+					Kind:    "error",
+					IsError: true,
+					Summary: "严格范围门禁代理启动失败，已中止执行（fail-closed）",
+					Detail:  err.Error(),
+				})
+			}
+			return nil
+		}
+		wsFor := func(role string) agent.WebSearchOpts {
+			if proxyInfo.StrictScope {
+				return agent.WebSearchOpts{Enabled: false}
+			}
+			return s.webSearchFor(role)
+		}
+		goalRuntime := &taskLLMRuntime{s: s, taskID: t.ID, agentKey: "goals"}
+		plannerRuntime := &taskLLMRuntime{s: s, taskID: t.ID, agentKey: "planner"}
+		workerRuntime := &taskLLMRuntime{s: s, taskID: t.ID, agentKey: "worker"}
+		mainRuntime := &taskLLMRuntime{s: s, taskID: t.ID, agentKey: "mainagent"}
+		tx := transcript.NewStore(filepath.Join(s.m.dir, "transcripts"))
+		window := workerRuntime.CompactionWindow()
+		wk := agent.NewWorker(workerRuntime, "task-router", s.m.dir, tx, window, s.agentMaxTurns("worker"))
+		wk.SetHooks(s.agentHooks)
+		wk.SetFindingRecorder(s.evidenceStore())
+		wk.SetCompactionWindowResolver(workerRuntime.CompactionWindow)
+		wk.SetNonStreaming(workerRuntime.nonStreaming) // 按任务当前激活 profile 的流式开关(每轮读)
+		wk.SetMaxTokens(workerRuntime.maxTokens)       // 同上,输出上限也跟随当前激活 profile
+		wk.SetNoaEnabled(s.m.NoaCompactionEnabled)     // 实验功能:noa 上下文压缩(平台级开关,每 run 读)
+		wk.SetRunTimeout(time.Duration(s.agentRunSeconds("worker")) * time.Second)
+		wk.SetProxy(proxyInfo.ProxyAddr, proxyInfo.CACertPath)
+		wk.SetStrictScope(proxyInfo.StrictScope)
+		wk.SetTrafficRecording(proxyInfo.TrafficRecording)
+		wk.SetWebSearch(wsFor("worker"))
+		wk.SetConstraintInject(s.constraintInjectWorker) // 操作约束注入 worker(可配置,默认开)
+		pl := agent.NewPlanner(plannerRuntime, "task-router", s.m.dir, tx, plannerRuntime.CompactionWindow(), s.agentMaxTurns("planner"))
+		pl.SetHooks(s.agentHooks)
+		pl.SetFindingRecorder(s.evidenceStore())
+		pl.SetCompactionWindowResolver(plannerRuntime.CompactionWindow)
+		pl.SetNonStreaming(plannerRuntime.nonStreaming)
+		pl.SetMaxTokens(plannerRuntime.maxTokens)
+		pl.SetNoaEnabled(s.m.NoaCompactionEnabled) // 实验功能:noa 上下文压缩(平台级开关,每 run 读)
+		pl.SetKillWork(s.engine.KillWork)
+		pl.SetSteerWork(s.engine.SteerWork)
+		pl.SetProxy(proxyInfo.ProxyAddr, proxyInfo.CACertPath)
+		pl.SetStrictScope(proxyInfo.StrictScope)
+		pl.SetTrafficRecording(proxyInfo.TrafficRecording)
+		pl.SetWebSearch(wsFor("planner"))
+		pl.SetConstraintInject(s.constraintInjectPlanner) // 操作约束注入 planner(可配置,默认开)
+		main := agent.NewMainAgent(mainRuntime, "task-router", s.m.dir, tx, mainRuntime.CompactionWindow(), s.agentMaxTurns("mainagent"))
+		main.SetHooks(s.agentHooks)
+		main.SetFindingRecorder(s.evidenceStore())
+		main.SetCompactionWindowResolver(mainRuntime.CompactionWindow)
+		main.SetNonStreaming(mainRuntime.nonStreaming)
+		main.SetMaxTokens(mainRuntime.maxTokens)
+		main.SetNoaEnabled(s.m.NoaCompactionEnabled) // 实验功能:noa 上下文压缩(平台级开关,每 run 读)
+		main.SetProxy(proxyInfo.ProxyAddr, proxyInfo.CACertPath)
+		main.SetStrictScope(proxyInfo.StrictScope)
+		main.SetTrafficRecording(proxyInfo.TrafficRecording)
+		main.SetWebSearch(wsFor("mainagent"))
+		main.SetSteerWork(s.engine.SteerWork) // steer_work：人对运行中 work 实时纠偏
+
+		s.taskAgentMu.Lock()
+		if bundle := s.taskAgents[t.ID]; bundle != nil {
+			s.taskAgentMu.Unlock()
+			return bundle
+		}
+		var curGen uint64
+		if s.taskAgentGen != nil {
+			curGen = s.taskAgentGen[t.ID]
+		}
+		if s.taskAgentEpoch != epoch || curGen != gen {
+			// Gate or global cache was invalidated while resolving proxyInfo; retry.
+			s.taskAgentMu.Unlock()
+			continue
+		}
+		// Its task router resolves profiles dynamically. Keep the same compactor
+		// across bundle invalidations so running work and cooldown stay task-owned.
+		if t.compactor == nil {
+			tid := t.ID
+			t.compactor = agent.NewCompactor(plannerRuntime, "task-router")
+			t.compactor.SetTaskOperation(func() func() {
+				if !s.engine.beginTaskOperation(tid) {
+					return nil
+				}
+				live, ok := s.m.Task(tid)
+				if !ok || !s.engine.taskExecutionAllowed(live) {
+					s.engine.decInflight(tid)
+					return nil
+				}
+				return func() { s.engine.decInflight(tid) }
 			})
 		}
-		return nil
-	}
-	wsFor := func(role string) agent.WebSearchOpts {
-		if proxyInfo.StrictScope {
-			return agent.WebSearchOpts{Enabled: false}
+		pl.SetCompactor(t.compactor)
+		bundle := &taskAgentBundle{
+			runtime: goalRuntime, plannerRuntime: plannerRuntime, workerRuntime: workerRuntime,
+			mainRuntime: mainRuntime, pl: pl, wk: wk, main: main,
 		}
-		return s.webSearchFor(role)
+		if s.taskAgents == nil {
+			s.taskAgents = map[string]*taskAgentBundle{}
+		}
+		s.taskAgents[t.ID] = bundle
+		s.taskAgentMu.Unlock()
+		return bundle
 	}
-	goalRuntime := &taskLLMRuntime{s: s, taskID: t.ID, agentKey: "goals"}
-	plannerRuntime := &taskLLMRuntime{s: s, taskID: t.ID, agentKey: "planner"}
-	workerRuntime := &taskLLMRuntime{s: s, taskID: t.ID, agentKey: "worker"}
-	mainRuntime := &taskLLMRuntime{s: s, taskID: t.ID, agentKey: "mainagent"}
-	tx := transcript.NewStore(filepath.Join(s.m.dir, "transcripts"))
-	window := workerRuntime.CompactionWindow()
-	wk := agent.NewWorker(workerRuntime, "task-router", s.m.dir, tx, window, s.agentMaxTurns("worker"))
-	wk.SetHooks(s.agentHooks)
-	wk.SetFindingRecorder(s.evidenceStore())
-	wk.SetCompactionWindowResolver(workerRuntime.CompactionWindow)
-	wk.SetNonStreaming(workerRuntime.nonStreaming) // 按任务当前激活 profile 的流式开关(每轮读)
-	wk.SetMaxTokens(workerRuntime.maxTokens)       // 同上,输出上限也跟随当前激活 profile
-	wk.SetNoaEnabled(s.m.NoaCompactionEnabled)     // 实验功能:noa 上下文压缩(平台级开关,每 run 读)
-	wk.SetRunTimeout(time.Duration(s.agentRunSeconds("worker")) * time.Second)
-	wk.SetProxy(proxyInfo.ProxyAddr, proxyInfo.CACertPath)
-	wk.SetStrictScope(proxyInfo.StrictScope)
-	wk.SetTrafficRecording(proxyInfo.TrafficRecording)
-	wk.SetWebSearch(wsFor("worker"))
-	wk.SetConstraintInject(s.constraintInjectWorker) // 操作约束注入 worker(可配置,默认开)
-	pl := agent.NewPlanner(plannerRuntime, "task-router", s.m.dir, tx, plannerRuntime.CompactionWindow(), s.agentMaxTurns("planner"))
-	pl.SetHooks(s.agentHooks)
-	pl.SetFindingRecorder(s.evidenceStore())
-	pl.SetCompactionWindowResolver(plannerRuntime.CompactionWindow)
-	pl.SetNonStreaming(plannerRuntime.nonStreaming)
-	pl.SetMaxTokens(plannerRuntime.maxTokens)
-	pl.SetNoaEnabled(s.m.NoaCompactionEnabled) // 实验功能:noa 上下文压缩(平台级开关,每 run 读)
-	pl.SetKillWork(s.engine.KillWork)
-	pl.SetSteerWork(s.engine.SteerWork)
-	pl.SetProxy(proxyInfo.ProxyAddr, proxyInfo.CACertPath)
-	pl.SetStrictScope(proxyInfo.StrictScope)
-	pl.SetTrafficRecording(proxyInfo.TrafficRecording)
-	pl.SetWebSearch(wsFor("planner"))
-	pl.SetConstraintInject(s.constraintInjectPlanner) // 操作约束注入 planner(可配置,默认开)
-	// Its task router resolves profiles dynamically. Keep the same compactor
-	// across bundle invalidations so running work and cooldown stay task-owned.
-	if t.compactor == nil {
-		taskID := t.ID
-		t.compactor = agent.NewCompactor(plannerRuntime, "task-router")
-		t.compactor.SetTaskOperation(func() func() {
-			if !s.engine.beginTaskOperation(taskID) {
-				return nil
-			}
-			live, ok := s.m.Task(taskID)
-			if !ok || !s.engine.taskExecutionAllowed(live) {
-				s.engine.decInflight(taskID)
-				return nil
-			}
-			return func() { s.engine.decInflight(taskID) }
-		})
-	}
-	pl.SetCompactor(t.compactor)
-	main := agent.NewMainAgent(mainRuntime, "task-router", s.m.dir, tx, mainRuntime.CompactionWindow(), s.agentMaxTurns("mainagent"))
-	main.SetHooks(s.agentHooks)
-	main.SetFindingRecorder(s.evidenceStore())
-	main.SetCompactionWindowResolver(mainRuntime.CompactionWindow)
-	main.SetNonStreaming(mainRuntime.nonStreaming)
-	main.SetMaxTokens(mainRuntime.maxTokens)
-	main.SetNoaEnabled(s.m.NoaCompactionEnabled) // 实验功能:noa 上下文压缩(平台级开关,每 run 读)
-	main.SetProxy(proxyInfo.ProxyAddr, proxyInfo.CACertPath)
-	main.SetStrictScope(proxyInfo.StrictScope)
-	main.SetTrafficRecording(proxyInfo.TrafficRecording)
-	main.SetWebSearch(wsFor("mainagent"))
-	main.SetSteerWork(s.engine.SteerWork) // steer_work：人对运行中 work 实时纠偏
-	bundle := &taskAgentBundle{
-		runtime: goalRuntime, plannerRuntime: plannerRuntime, workerRuntime: workerRuntime,
-		mainRuntime: mainRuntime, pl: pl, wk: wk, main: main,
-	}
-	s.taskAgents[t.ID] = bundle
-	return bundle
+	return nil
 }
 
 func (s *Server) syncTaskLLMState(pt *db.Task) {

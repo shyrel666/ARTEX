@@ -265,7 +265,13 @@ func (s *Server) restoreTaskArchive(job *pgdb.TaskArchive) (runErr error) {
 	if err != nil {
 		return err
 	}
-	defer func() { _ = os.RemoveAll(extracted) }()
+	defer func() {
+		// Preserve the extracted directory and restore-journal.json when file
+		// rollback fails so startup recovery can finish cleaning up safely.
+		if !errors.Is(runErr, errArchiveRestoreRollbackFailed) {
+			_ = os.RemoveAll(extracted)
+		}
+	}()
 	if err := extractTaskArchivePackage(job.ArchivePath, job.SHA256, extracted); err != nil {
 		return err
 	}
@@ -277,7 +283,11 @@ func (s *Server) restoreTaskArchive(job *pgdb.TaskArchive) (runErr error) {
 	if err := json.Unmarshal(manifestRaw, &snapshot); err != nil {
 		return err
 	}
-	if snapshot.TaskID != job.TaskID || !pgdb.IsTaskArchiveFormatSupported(snapshot.FormatVersion) {
+	dbTaskID, dbExpID, _, err := s.m.pg.GetTaskArchiveIdentity(job.ID)
+	if err != nil {
+		return err
+	}
+	if snapshot.TaskID != job.TaskID || snapshot.TaskID != dbTaskID || snapshot.ExplorationID != dbExpID || !pgdb.IsTaskArchiveFormatSupported(snapshot.FormatVersion) {
 		return pgdb.ErrTaskArchiveFormatMismatch
 	}
 	evidenceSnapshots, err := pgdb.ArchiveEvidenceSnapshots(&snapshot)
@@ -316,14 +326,19 @@ func (s *Server) restoreTaskArchivePayload(job *pgdb.TaskArchive, snapshot *pgdb
 		}
 	}
 	_ = s.m.pg.UpdateTaskArchiveProgress(job.ID, "restore_files", 55)
-	files, err := installTaskArchiveFiles(s.m.dir, extracted, strconv.FormatInt(job.TaskID, 10), job.ID)
+	files, err := installTaskArchiveFiles(s.m.dir, extracted, strconv.FormatInt(job.TaskID, 10), job.ID, snapshot.ExplorationID)
 	if err != nil {
 		return err
 	}
 	databaseRestored := false
 	defer func() {
 		if !databaseRestored {
-			runErr = errors.Join(runErr, files.rollback())
+			if hook := taskArchiveBeforeRestoreRollbackHook; hook != nil {
+				hook(extracted)
+			}
+			if rbErr := files.rollback(); rbErr != nil {
+				runErr = errors.Join(runErr, fmt.Errorf("%w: %w", errArchiveRestoreRollbackFailed, rbErr))
+			}
 		}
 	}()
 	_ = s.m.pg.UpdateTaskArchiveProgress(job.ID, "restore_database", 70)

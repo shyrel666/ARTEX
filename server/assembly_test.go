@@ -2,12 +2,17 @@ package server
 
 import (
 	"context"
+	"database/sql"
+	"database/sql/driver"
+	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/intercept"
 	actool "github.com/Autumn-27/norma/tool"
 )
 
@@ -89,5 +94,97 @@ func TestAssembleVisibleSkill(t *testing.T) {
 	defer c2()
 	if !hasSkillTool(combined) {
 		t.Fatalf("AugmentTools should surface the Skill meta-tool")
+	}
+}
+
+type fakeToolListDriver struct{}
+type fakeToolListConn struct{}
+type fakeToolListRows struct {
+	cols []string
+	data [][]driver.Value
+	idx  int
+}
+
+func (fakeToolListDriver) Open(string) (driver.Conn, error) { return &fakeToolListConn{}, nil }
+func (*fakeToolListConn) Prepare(string) (driver.Stmt, error) {
+	return nil, driver.ErrSkip
+}
+func (*fakeToolListConn) Close() error              { return nil }
+func (*fakeToolListConn) Begin() (driver.Tx, error) { return nil, driver.ErrSkip }
+func (*fakeToolListConn) QueryContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Rows, error) {
+	if strings.Contains(query, "FROM tools") {
+		cols := []string{"key", "system", "description", "schema", "agents", "enabled", "kind", "exec", "deferred"}
+		data := [][]driver.Value{
+			{"add_task_scope", true, "add task scope", []byte(`{"type":"object"}`), []byte(`["planner","mainagent"]`), true, "builtin", []byte(`{}`), false},
+			{"add_company_scope", true, "add company scope", []byte(`{"type":"object"}`), []byte(`["planner","mainagent"]`), true, "builtin", []byte(`{}`), false},
+			{"list_assets", true, "list assets", []byte(`{"type":"object"}`), []byte(`["planner","mainagent"]`), true, "builtin", []byte(`{}`), false},
+		}
+		return &fakeToolListRows{cols: cols, data: data}, nil
+	}
+	return &fakeToolListRows{cols: []string{"id"}}, nil
+}
+
+func (r *fakeToolListRows) Columns() []string { return r.cols }
+func (r *fakeToolListRows) Close() error      { return nil }
+func (r *fakeToolListRows) Next(dest []driver.Value) error {
+	if r.idx >= len(r.data) {
+		return io.EOF
+	}
+	copy(dest, r.data[r.idx])
+	r.idx++
+	return nil
+}
+
+func TestBuildToolResolve_StrictScopeDoesNotReinjectScopeTools(t *testing.T) {
+	const drvName = "artex_fake_tool_resolve_driver"
+	sql.Register(drvName, fakeToolListDriver{})
+	sqlDB, err := sql.Open(drvName, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sqlDB.Close()
+	pg := &db.DB{DB: sqlDB}
+	mgr := &Manager{
+		tasks: map[string]*Task{
+			"42": {ID: "42", StrictScope: true},
+			"43": {ID: "43", StrictScope: false},
+		},
+	}
+	resolve := buildToolResolveWithManager(pg, pg.Assets(), mgr)
+
+	hasTool := func(tools []actool.CoreTool, name string) bool {
+		for _, tool := range tools {
+			if tool.Name() == name {
+				return true
+			}
+		}
+		return false
+	}
+
+	for _, role := range []string{"mainagent", "planner"} {
+		// 1. Strict via context flag: add_task_scope & add_company_scope must NOT be re-injected.
+		strictCtx := intercept.WithStrictScope(context.Background(), true)
+		got := resolve(strictCtx, role, nil)
+		if hasTool(got, "add_task_scope") || hasTool(got, "add_company_scope") {
+			t.Fatalf("%s strict ctx re-injected scope tools: got add_task_scope=%v add_company_scope=%v",
+				role, hasTool(got, "add_task_scope"), hasTool(got, "add_company_scope"))
+		}
+		if !hasTool(got, "list_assets") {
+			t.Fatalf("%s strict ctx dropped legitimate list_assets tool", role)
+		}
+
+		// 2. Strict via taskID on Manager (even if ctx lacked WithStrictScope).
+		taskCtx := agent.WithRunInfo(context.Background(), agent.RunInfo{TaskID: 42})
+		gotByTask := resolve(taskCtx, role, nil)
+		if hasTool(gotByTask, "add_task_scope") || hasTool(gotByTask, "add_company_scope") {
+			t.Fatalf("%s strict taskID re-injected scope tools", role)
+		}
+
+		// 3. Non-strict run still gets them injected normally.
+		nonStrictCtx := agent.WithRunInfo(context.Background(), agent.RunInfo{TaskID: 43})
+		gotNonStrict := resolve(nonStrictCtx, role, nil)
+		if !hasTool(gotNonStrict, "add_task_scope") || !hasTool(gotNonStrict, "add_company_scope") {
+			t.Fatalf("%s non-strict run missing scope tools", role)
+		}
 	}
 }

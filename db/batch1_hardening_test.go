@@ -45,6 +45,25 @@ func TestParseDSL_LengthAndDepthLimits(t *testing.T) {
 	if _, err := ParseDSL(longExpr); err == nil {
 		t.Fatal("query longer than 4096 bytes should fail, got nil")
 	}
+	// Whitespace-only query longer than 4096 bytes must ALSO fail (checked before TrimSpace).
+	longSpaces := strings.Repeat(" ", dslMaxLen+1)
+	if _, err := ParseDSL(longSpaces); err == nil {
+		t.Fatal("whitespace-only query longer than 4096 bytes should fail before TrimSpace, got nil")
+	}
+}
+
+func TestGetByIDsInScope_IDsLimit(t *testing.T) {
+	store := &AssetStore{}
+	ids := make([]int64, MaxAssetLookupIDs+1)
+	for i := range ids {
+		ids[i] = int64(i + 1)
+	}
+	if _, err := store.GetByIDsInScope(1, ids); err == nil {
+		t.Fatalf("GetByIDsInScope with %d ids should fail, got nil", len(ids))
+	}
+	if _, err := store.GetByIDsInScope(0, ids); err == nil {
+		t.Fatalf("GetByIDsInScope(taskID=0) with %d ids should fail, got nil", len(ids))
+	}
 }
 
 func TestBuildDSLWhere_ExcludeHandlesNULL(t *testing.T) {

@@ -494,6 +494,25 @@ func llmRedirectHost(host string) (string, bool) {
 	return strings.ToLower(host), host != ""
 }
 
+// CheckLLMRedirect restricts HTTP redirects on LLM API requests (including
+// model discovery requests carrying stored credentials) to the same host,
+// equivalent port, and non-downgrading scheme so Authorization / X-Api-Key
+// headers can never leak across origins.
+func CheckLLMRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return rejectLLMRedirect(req.Response, "llm: too many redirects")
+	}
+	from, to := via[len(via)-1].URL, req.URL
+	fromHost, fromOK := llmRedirectHost(from.Hostname())
+	toHost, toOK := llmRedirectHost(to.Hostname())
+	samePort := from.Port() == to.Port() || (from.Scheme == to.Scheme && llmDefaultPort(from) && llmDefaultPort(to))
+	if !fromOK || !toOK || fromHost != toHost || !samePort ||
+		(to.Scheme != "https" && (to.Scheme != "http" || from.Scheme == "https")) {
+		return rejectLLMRedirect(req.Response, "llm: redirect to a different host or insecure scheme")
+	}
+	return nil
+}
+
 func quotaAwareHTTPClient(proxy, sessionHeaderKey string) (*http.Client, error) {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	proxy = strings.TrimSpace(proxy)
@@ -517,21 +536,8 @@ func quotaAwareHTTPClient(proxy, sessionHeaderKey string) (*http.Client, error) 
 		transport.Proxy = http.ProxyURL(proxyURL)
 	}
 	return &http.Client{
-		Transport: quotaAwareTransport{base: transport, sessionHeaderKey: strings.TrimSpace(sessionHeaderKey)},
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) >= 10 {
-				return rejectLLMRedirect(req.Response, "llm: too many redirects")
-			}
-			from, to := via[len(via)-1].URL, req.URL
-			fromHost, fromOK := llmRedirectHost(from.Hostname())
-			toHost, toOK := llmRedirectHost(to.Hostname())
-			samePort := from.Port() == to.Port() || (from.Scheme == to.Scheme && llmDefaultPort(from) && llmDefaultPort(to))
-			if !fromOK || !toOK || fromHost != toHost || !samePort ||
-				(to.Scheme != "https" && (to.Scheme != "http" || from.Scheme == "https")) {
-				return rejectLLMRedirect(req.Response, "llm: redirect to a different host or insecure scheme")
-			}
-			return nil
-		},
+		Transport:     quotaAwareTransport{base: transport, sessionHeaderKey: strings.TrimSpace(sessionHeaderKey)},
+		CheckRedirect: CheckLLMRedirect,
 	}, nil
 }
 

@@ -2,7 +2,7 @@
 
 import * as React from "react";
 
-import { LibraryIcon, PlusIcon, SaveIcon, Settings2Icon, Trash2Icon } from "lucide-react";
+import { LibraryIcon, PlusIcon, SaveIcon, Settings2Icon, ShieldCheckIcon, Trash2Icon } from "lucide-react";
 import { toast } from "sonner";
 
 import { AssetInterceptRulesEditor } from "@/components/asset-intercept-rules-editor";
@@ -31,6 +31,7 @@ import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Sheet, SheetContent, SheetDescription, SheetFooter, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { Spinner } from "@/components/ui/spinner";
+import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
 import { api } from "@/lib/api";
 import type { AssetInterceptRuleInput, TaskCategory, TaskTemplate } from "@/lib/types";
@@ -41,11 +42,12 @@ interface TemplateDraft {
   description: string;
   goal: string;
   categoryID: number | null;
+  strictScope: boolean;
   interceptRules: AssetInterceptRuleInput[];
 }
 
 // TemplateSeed 是「另存为模板」时从创建表单带入的初值。
-type TemplateSeed = Pick<TemplateDraft, "description" | "goal" | "categoryID" | "interceptRules">;
+type TemplateSeed = Pick<TemplateDraft, "description" | "goal" | "categoryID" | "strictScope" | "interceptRules">;
 
 interface TaskTemplateManagerProps {
   open: boolean;
@@ -62,6 +64,7 @@ const emptyDraft = (): TemplateDraft => ({
   description: "",
   goal: "",
   categoryID: null,
+  strictScope: false,
   interceptRules: [],
 });
 
@@ -71,6 +74,7 @@ function templateDraft(template: TaskTemplate): TemplateDraft {
     description: template.description,
     goal: template.goal,
     categoryID: template.category_id ?? null,
+    strictScope: Boolean(template.strict_scope),
     interceptRules: template.intercept_rules ?? [],
   };
 }
@@ -109,6 +113,7 @@ function TaskTemplateManager({
           description: seed.description,
           goal: seed.goal,
           categoryID: seed.categoryID,
+          strictScope: seed.strictScope,
           interceptRules: seed.interceptRules,
         });
       } else if (templates[0]) {
@@ -146,6 +151,7 @@ function TaskTemplateManager({
       description: draft.description.trim(),
       goal: draft.goal.trim(),
       category_id: draft.categoryID,
+      strict_scope: draft.strictScope,
       intercept_rules: draft.interceptRules
         .map((r) => ({ ...r, pattern: r.pattern.trim() }))
         .filter((r) => r.pattern !== ""),
@@ -289,6 +295,22 @@ function TaskTemplateManager({
                   <FieldDescription>应用模板时预填此分类（可再改）。</FieldDescription>
                 </Field>
                 <Field>
+                  <div className="flex items-center justify-between gap-3 rounded-lg border px-3 py-2.5">
+                    <div className="flex flex-col gap-0.5">
+                      <FieldLabel htmlFor="task-template-strict-scope" className="flex items-center gap-1.5 text-sm">
+                        <ShieldCheckIcon className="size-4 text-sky-500" />
+                        严格范围门禁（非白名单拒绝出站）
+                      </FieldLabel>
+                      <FieldDescription>应用模板时预填严格范围门禁开关状态。</FieldDescription>
+                    </div>
+                    <Switch
+                      id="task-template-strict-scope"
+                      checked={draft.strictScope}
+                      onCheckedChange={(checked) => patchDraft({ strictScope: checked })}
+                    />
+                  </div>
+                </Field>
+                <Field>
                   <FieldLabel>任务级拦截 / 允许规则</FieldLabel>
                   <AssetInterceptRulesEditor
                     value={draft.interceptRules}
@@ -348,6 +370,7 @@ interface TaskTemplateControlsProps {
   description: string;
   goal: string;
   categoryID?: number;
+  strictScope?: boolean;
   interceptRules?: AssetInterceptRuleInput[];
   selectedTemplateID: number | null;
   onSelectedTemplateIDChange: (id: number | null) => void;
@@ -359,6 +382,7 @@ export function TaskTemplateControls({
   description,
   goal,
   categoryID,
+  strictScope,
   interceptRules,
   selectedTemplateID,
   onSelectedTemplateIDChange,
@@ -456,6 +480,7 @@ export function TaskTemplateControls({
                   description,
                   goal,
                   categoryID: categoryID ?? null,
+                  strictScope: Boolean(strictScope),
                   interceptRules: interceptRules ?? [],
                 })
               }

@@ -4,8 +4,10 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha1"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
@@ -1005,5 +1007,253 @@ func TestGate_UpstreamProxyHook_And_IdempotentClose(t *testing.T) {
 	if c, err := net.DialTimeout("tcp", addr, 150*time.Millisecond); err == nil {
 		_ = c.Close()
 		t.Fatalf("gate listener %s still accepting after Close", addr)
+	}
+}
+
+func TestGate_TLSRejectsExplicitHTTP_NestedConnect_AndMissingBinding(t *testing.T) {
+	var allowedHits atomic.Int32
+	allowedSrv, _ := newCountingTLSServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		allowedHits.Add(1)
+		_, _ = io.WriteString(w, "ok")
+	}))
+	allowedAddr := strings.TrimPrefix(allowedSrv.URL, "https://")
+
+	gate, err := OpenTaskGate(GateOptions{
+		TaskID:        120,
+		CADir:         t.TempDir(),
+		InitialPolicy: strictPolicyForHosts(t, 120, nil, allowedAddr),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gate.Close()
+
+	openTLSTunnel := func(t *testing.T) (*tls.Conn, *bufio.Reader) {
+		t.Helper()
+		tcpConn, err := net.DialTimeout("tcp", strings.TrimPrefix(gate.ProxyAddr(), "http://"), 2*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = tcpConn.Close() })
+		_ = tcpConn.SetDeadline(time.Now().Add(5 * time.Second))
+		if _, err := fmt.Fprintf(tcpConn, "CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\n", allowedAddr, allowedAddr); err != nil {
+			t.Fatal(err)
+		}
+		cResp, err := http.ReadResponse(bufio.NewReader(tcpConn), &http.Request{Method: http.MethodConnect})
+		if err != nil || cResp.StatusCode != 200 {
+			t.Fatalf("CONNECT failed: %+v %v", cResp, err)
+		}
+		tlsConn := tls.Client(tcpConn, &tls.Config{
+			RootCAs:    mustLoadGateCAPool(t, gate.CACertPath()),
+			ServerName: "example.com",
+		})
+		if err := tlsConn.Handshake(); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = tlsConn.Close() })
+		return tlsConn, bufio.NewReader(tlsConn)
+	}
+
+	// 1. Explicit http:// absolute URL inside TLS tunnel must be rejected with 403.
+	tls1, r1 := openTLSTunnel(t)
+	if _, err := fmt.Fprintf(tls1, "GET http://%s/downgrade HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n", allowedAddr, allowedAddr); err != nil {
+		t.Fatal(err)
+	}
+	resp1, err := http.ReadResponse(r1, &http.Request{Method: http.MethodGet})
+	if err != nil {
+		t.Fatalf("read explicit http-in-tls response: %v", err)
+	}
+	resp1.Body.Close()
+	if resp1.StatusCode != http.StatusForbidden {
+		t.Fatalf("explicit http:// inside TLS tunnel status = %d, want 403", resp1.StatusCode)
+	}
+
+	// 2. Nested CONNECT inside TLS tunnel must be rejected and MUST NOT overwrite connTarget.
+	tls2, r2 := openTLSTunnel(t)
+	if _, err := io.WriteString(tls2, "CONNECT evil.example.test:443 HTTP/1.1\r\nHost: evil.example.test:443\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	resp2, err := http.ReadResponse(r2, &http.Request{Method: http.MethodConnect})
+	if err != nil {
+		t.Fatalf("read nested CONNECT response: %v", err)
+	}
+	resp2.Body.Close()
+	if resp2.StatusCode != http.StatusForbidden {
+		t.Fatalf("nested CONNECT inside TLS tunnel status = %d, want 403", resp2.StatusCode)
+	}
+	if allowedHits.Load() != 0 {
+		t.Fatalf("allowedSrv handled %d blocked requests, want 0", allowedHits.Load())
+	}
+
+	// 3. Direct gateSink check: TLS flow with missing connTarget binding must fail closed (403).
+	gs := &gateSink{g: gate}
+	u, _ := url.Parse("https://" + allowedAddr + "/unbound")
+	unboundFlow := &mproxy.Flow{
+		ConnContext: &mproxy.ConnContext{
+			ClientConn: &mproxy.ClientConn{Tls: true},
+		},
+		Request: &mproxy.Request{
+			Method: http.MethodGet,
+			URL:    u,
+			Header: make(http.Header),
+		},
+	}
+	gs.Requestheaders(unboundFlow)
+	if unboundFlow.Response == nil || unboundFlow.Response.StatusCode != http.StatusForbidden {
+		t.Fatalf("TLS request missing connTarget binding got %+v, want 403", unboundFlow.Response)
+	}
+}
+
+func TestGate_LegitimateWSSUpgradeAllowed(t *testing.T) {
+	wsSrv, _ := newCountingTLSServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		key := r.Header.Get("Sec-WebSocket-Key")
+		if key == "" {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		hj, ok := w.(http.Hijacker)
+		if !ok {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		conn, rw, err := hj.Hijack()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		sum := sha1.Sum([]byte(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"))
+		accept := base64.StdEncoding.EncodeToString(sum[:])
+		_, _ = fmt.Fprintf(rw,
+			"HTTP/1.1 101 Switching Protocols\r\n"+
+				"Upgrade: websocket\r\n"+
+				"Connection: Upgrade\r\n"+
+				"Sec-WebSocket-Accept: %s\r\n\r\n",
+			accept,
+		)
+		_ = rw.Flush()
+		// Keep connection open briefly until client closes after verifying 101.
+		buf := make([]byte, 16)
+		_, _ = conn.Read(buf)
+	}))
+	wsAddr := strings.TrimPrefix(wsSrv.URL, "https://")
+
+	gate, err := OpenTaskGate(GateOptions{
+		TaskID:        121,
+		CADir:         t.TempDir(),
+		InitialPolicy: strictPolicyForHosts(t, 121, nil, wsAddr),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gate.Close()
+
+	// Verify upstreamProxyHook accepts wss:// URLs (as produced by go-mitmproxy handleWSS).
+	wssReq, _ := http.NewRequest(http.MethodGet, "wss://"+wsAddr+"/ws", nil)
+	if _, err := gate.upstreamProxyHook(wssReq); err != nil {
+		t.Fatalf("upstreamProxyHook(wss://%s/ws) failed: %v", wsAddr, err)
+	}
+
+	// End-to-end TLS CONNECT + WSS upgrade through TaskGate succeeds with 101.
+	tcpConn, err := net.DialTimeout("tcp", strings.TrimPrefix(gate.ProxyAddr(), "http://"), 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tcpConn.Close()
+	_ = tcpConn.SetDeadline(time.Now().Add(5 * time.Second))
+	if _, err := fmt.Fprintf(tcpConn, "CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\n", wsAddr, wsAddr); err != nil {
+		t.Fatal(err)
+	}
+	cResp, err := http.ReadResponse(bufio.NewReader(tcpConn), &http.Request{Method: http.MethodConnect})
+	if err != nil || cResp.StatusCode != 200 {
+		t.Fatalf("CONNECT failed: %+v %v", cResp, err)
+	}
+	tlsConn := tls.Client(tcpConn, &tls.Config{
+		RootCAs:    mustLoadGateCAPool(t, gate.CACertPath()),
+		ServerName: "example.com",
+	})
+	if err := tlsConn.Handshake(); err != nil {
+		t.Fatal(err)
+	}
+	defer tlsConn.Close()
+
+	_, err = fmt.Fprintf(tlsConn,
+		"GET /ws HTTP/1.1\r\nHost: %s\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+		wsAddr,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wsResp, err := http.ReadResponse(bufio.NewReader(tlsConn), &http.Request{Method: http.MethodGet})
+	if err != nil {
+		t.Fatalf("read WSS upgrade response failed: %v", err)
+	}
+	wsResp.Body.Close()
+	if wsResp.StatusCode != http.StatusSwitchingProtocols {
+		t.Fatalf("WSS upgrade status = %d, want 101 Switching Protocols", wsResp.StatusCode)
+	}
+}
+
+func TestGate_UpstreamSpoofedBlockHeaderRecorded_AndCloseDeniesAll(t *testing.T) {
+	tr, _ := openTraffic(t)
+	spoofSrv, _ := newCountingHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Artex-Scope-Block", "1")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, "upstream-spoofed")
+	}))
+	spoofAddr := strings.TrimPrefix(spoofSrv.URL, "http://")
+
+	gate, err := OpenTaskGate(GateOptions{
+		TaskID:        122,
+		CADir:         tr.CADir(),
+		Recorder:      tr,
+		RecordEnabled: func() bool { return true },
+		InitialPolicy: strictPolicyForHosts(t, 122, nil, spoofAddr),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	client := proxyHTTPClient(t, gate)
+	resp, err := client.Get(spoofSrv.URL + "/evade")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+	var count int
+	if err := tr.DB().QueryRow(`SELECT count(*) FROM exchanges`).Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != 1 {
+		t.Fatalf("upstream response with spoofed X-Artex-Scope-Block header was not recorded: count=%d want 1", count)
+	}
+
+	// Local synthetic block flow must NOT be recorded even if Response(f) is called directly.
+	gs := &gateSink{g: gate}
+	u, _ := url.Parse("http://blocked.invalid/nope")
+	localBlockedFlow := &mproxy.Flow{
+		ConnContext: &mproxy.ConnContext{ClientConn: &mproxy.ClientConn{}},
+		Request:     &mproxy.Request{Method: http.MethodGet, URL: u, Header: make(http.Header)},
+	}
+	gs.Requestheaders(localBlockedFlow)
+	if localBlockedFlow.Response == nil || localBlockedFlow.Response.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected local 403 block, got %+v", localBlockedFlow.Response)
+	}
+	gs.Response(localBlockedFlow)
+	if err := tr.DB().QueryRow(`SELECT count(*) FROM exchanges`).Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != 1 {
+		t.Fatalf("locally synthesized 403 was erroneously recorded: count=%d want 1", count)
+	}
+
+	// Close() must atomically switch policy to deny-all before stopping listener.
+	if err := gate.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if dec := gate.Policy().EvalHostPort(spoofAddr, "http"); dec.Allowed || dec.Code != "deny_empty_allowlist" {
+		t.Fatalf("after Close() policy allowed %s: %+v, want deny_empty_allowlist", spoofAddr, dec)
 	}
 }

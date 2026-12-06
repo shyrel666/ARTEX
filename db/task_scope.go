@@ -219,7 +219,7 @@ func (s *AssetStore) AddAgentScope(taskID int64, kind, value, reason, source str
 		if root == "" {
 			root = d
 		}
-		if root == "" {
+		if root == "" || scope.IsPublicSuffix(root) {
 			return ts, fmt.Errorf("无效根域: %s", value)
 		}
 		ts.Domain = root

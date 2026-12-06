@@ -3,11 +3,19 @@ package server
 import (
 	"archive/tar"
 	"bytes"
+	"context"
+	"database/sql"
+	"database/sql/driver"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 
 	pgdb "github.com/Autumn-27/artex/db"
@@ -493,7 +501,7 @@ func TestTaskArchiveBatch2BWindowsHandleReleaseRoundTrip(t *testing.T) {
 		t.Fatalf("remove staged archive failed: %v", err)
 	}
 
-	installed, err := installTaskArchiveFiles(dataDir, extracted, taskID, 3)
+	installed, err := installTaskArchiveFiles(dataDir, extracted, taskID, 3, expID)
 	if err != nil {
 		t.Fatalf("installTaskArchiveFiles: %v", err)
 	}
@@ -565,5 +573,546 @@ func TestTaskArchiveBatch2BDetectsTOCTOUFileSwapAndCleansPartial(t *testing.T) {
 	}
 	if err := os.RemoveAll(payload); err != nil {
 		t.Fatalf("failed to remove payload after error (leaked os.Root?): %v", err)
+	}
+}
+
+func TestRecoverTaskArchiveRestoreVerifiesDBTaskAndExplorationID(t *testing.T) {
+	m := openRouteTestManager(t)
+
+	victim, err := m.pg.CreateTask("victim live task", "keep victim files", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	target, err := m.pg.CreateTask("cold target task", "archive me", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.pg.SetPaused(target.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	archive, err := m.pg.QueueTaskArchive(target.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Mark archive row as cold/restoring while leaving victim live.
+	if _, err := m.pg.Exec(`UPDATE task_archives SET state=$2 WHERE id=$1`, archive.ID, pgdb.Restoring); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.pg.Exec(`UPDATE tasks SET archived_at=now(), deleted_at=now() WHERE id=$1`, target.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	victimIDStr := strconv.FormatInt(victim.ID, 10)
+	victimTaskFile := filepath.Join(m.dir, "tasks", victimIDStr, "secret.txt")
+	victimTranscript := filepath.Join(m.dir, "transcripts", fmt.Sprintf("exp%d-main.jsonl", victim.ExplorationID))
+	for _, p := range []string{victimTaskFile, victimTranscript} {
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte("victim-intact"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("task_id_mismatch_aborts_and_preserves_scene", func(t *testing.T) {
+		extracted := filepath.Join(taskArchiveRoot(m.dir), ".restore", fmt.Sprintf("%d-taskmismatch", archive.ID))
+		if err := os.MkdirAll(extracted, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(extracted) })
+		journal := archiveRestoreJournal{
+			ArchiveID: archive.ID,
+			TaskID:    victim.ID, // Forged: archive belongs to target.ID, not victim.ID
+			Moves: []restoredArchivePath{{
+				Source:      filepath.Join(extracted, "files", "tasks", victimIDStr),
+				Destination: filepath.Join(m.dir, "tasks", victimIDStr),
+			}},
+		}
+		raw, _ := json.Marshal(journal)
+		journalPath := filepath.Join(extracted, "restore-journal.json")
+		if err := os.WriteFile(journalPath, raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := recoverTaskArchiveRestoreStages(m.dir, m.pg); err == nil {
+			t.Fatal("expected error when restore journal task_id mismatches DB archive task_id")
+		}
+		if got, err := os.ReadFile(victimTaskFile); err != nil || string(got) != "victim-intact" {
+			t.Fatalf("victim task file disturbed: got=%q err=%v", got, err)
+		}
+		if _, err := os.Stat(journalPath); err != nil {
+			t.Fatalf("mismatch scene was not preserved: %v", err)
+		}
+	})
+
+	t.Run("exploration_id_mismatch_aborts_and_preserves_scene", func(t *testing.T) {
+		extracted := filepath.Join(taskArchiveRoot(m.dir), ".restore", fmt.Sprintf("%d-expmismatch", archive.ID))
+		if err := os.MkdirAll(extracted, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(extracted) })
+		transcriptName := filepath.Base(victimTranscript)
+		journal := archiveRestoreJournal{
+			ArchiveID: archive.ID,
+			TaskID:    target.ID,
+			Moves: []restoredArchivePath{{
+				Source:      filepath.Join(extracted, "files", "transcripts", transcriptName),
+				Destination: victimTranscript, // Belongs to victim.ExplorationID, not target.ExplorationID
+			}},
+		}
+		raw, _ := json.Marshal(journal)
+		journalPath := filepath.Join(extracted, "restore-journal.json")
+		if err := os.WriteFile(journalPath, raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := recoverTaskArchiveRestoreStages(m.dir, m.pg); err == nil {
+			t.Fatal("expected error when restore journal transcript mismatches DB exploration_id")
+		}
+		if got, err := os.ReadFile(victimTranscript); err != nil || string(got) != "victim-intact" {
+			t.Fatalf("victim transcript disturbed: got=%q err=%v", got, err)
+		}
+		if _, err := os.Stat(journalPath); err != nil {
+			t.Fatalf("mismatch scene was not preserved: %v", err)
+		}
+	})
+
+	t.Run("nonexistent_archive_and_task_aborts_and_preserves_scene", func(t *testing.T) {
+		extracted := filepath.Join(taskArchiveRoot(m.dir), ".restore", "999999-ghost")
+		if err := os.MkdirAll(extracted, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(extracted) })
+		transcriptName := filepath.Base(victimTranscript)
+		journal := archiveRestoreJournal{
+			ArchiveID: 999999,
+			TaskID:    999998,
+			Moves: []restoredArchivePath{{
+				Source:      filepath.Join(extracted, "files", "transcripts", transcriptName),
+				Destination: victimTranscript,
+			}},
+		}
+		raw, _ := json.Marshal(journal)
+		journalPath := filepath.Join(extracted, "restore-journal.json")
+		if err := os.WriteFile(journalPath, raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := recoverTaskArchiveRestoreStages(m.dir, m.pg); err == nil {
+			t.Fatal("expected error when archive and task do not exist in DB")
+		}
+		if got, err := os.ReadFile(victimTranscript); err != nil || string(got) != "victim-intact" {
+			t.Fatalf("victim transcript disturbed: got=%q err=%v", got, err)
+		}
+		if _, err := os.Stat(journalPath); err != nil {
+			t.Fatalf("unverified scene was not preserved: %v", err)
+		}
+	})
+}
+
+func TestRestoreTaskArchivePreservesExtractedOnRollbackFailure(t *testing.T) {
+	m := openRouteTestManager(t)
+	s := newRouteTestServer(t, m)
+	defer s.Close()
+
+	task, err := m.pg.CreateTask("rollback fail test", "preserve scene", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	taskIDStr := strconv.FormatInt(task.ID, 10)
+	taskFile := filepath.Join(m.dir, "tasks", taskIDStr, "note.txt")
+	if err := os.MkdirAll(filepath.Dir(taskFile), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(taskFile, []byte("important"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.pg.SetPaused(task.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	queued, err := m.pg.QueueTaskArchive(task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	claimed, err := m.pg.ClaimTaskArchiveJob(t.Context())
+	if err != nil || claimed == nil || claimed.ID != queued.ID {
+		t.Fatalf("claim archive job: got=%+v err=%v", claimed, err)
+	}
+	if err := s.archiveTask(claimed); err != nil {
+		t.Fatalf("archiveTask: %v", err)
+	}
+	if _, err := m.pg.QueueTaskArchiveRestore(claimed.ID); err != nil {
+		t.Fatal(err)
+	}
+	restoreJob, err := m.pg.ClaimTaskArchiveJob(t.Context())
+	if err != nil || restoreJob == nil {
+		t.Fatalf("claim restore job: got=%+v err=%v", restoreJob, err)
+	}
+
+	// Corrupt DB restore state right before RestoreTaskArchive runs AND make
+	// files.rollback() fail deterministically by recreating the extracted source path.
+	oldHook := taskArchiveBeforeRestoreRollbackHook
+	t.Cleanup(func() { taskArchiveBeforeRestoreRollbackHook = oldHook })
+	var capturedExtracted string
+	taskArchiveBeforeRestoreRollbackHook = func(extractedDir string) {
+		capturedExtracted = extractedDir
+		// Recreate move.Source so rollback fails with "restore rollback source exists".
+		conflict := filepath.Join(extractedDir, "files", "tasks", taskIDStr)
+		_ = os.MkdirAll(conflict, 0o700)
+	}
+
+	// Flip state away from restoring so DB RestoreTaskArchive fails after files are installed.
+	// Wait: restoreTaskArchive checks IsTaskArchiveRestored (false), extracts, installs files,
+	// then calls RestoreTaskArchive which checks state == Restoring.
+	// Use a separate trigger: change state right inside the hook? No, DB restore runs BEFORE rollback!
+	// Simply set state to ready AFTER claiming — restoreTaskArchive does not check job.State before RestoreTaskArchive!
+	if _, err := m.pg.Exec(`UPDATE task_archives SET state=$2 WHERE id=$1`, restoreJob.ID, pgdb.ArchiveReady); err != nil {
+		t.Fatal(err)
+	}
+
+	err = s.restoreTaskArchive(restoreJob)
+	if err == nil {
+		t.Fatal("expected restoreTaskArchive to fail when DB state is not restoring")
+	}
+	if capturedExtracted == "" {
+		t.Fatal("expected restore rollback hook to fire")
+	}
+	if _, statErr := os.Stat(filepath.Join(capturedExtracted, "restore-journal.json")); statErr != nil {
+		t.Fatalf("restore-journal.json was deleted despite rollback failure: %v", statErr)
+	}
+	if _, statErr := os.Stat(taskFile); statErr != nil {
+		t.Fatalf("partially installed file should still exist on disk until manual/startup recovery: %v", statErr)
+	}
+}
+
+type archiveFakeDriver struct{}
+type archiveFakeConn struct{}
+type archiveFakeTx struct{}
+type archiveFakeRows struct {
+	cols []string
+	rows [][]driver.Value
+	idx  int
+}
+
+var (
+	registerArchiveFakeDriverOnce sync.Once
+	archiveFakeMu                 sync.Mutex
+	archiveFakeHandler            func(query string, args []driver.NamedValue) ([]string, [][]driver.Value, error)
+	archiveFakeBeginHandler       func() (driver.Tx, error)
+)
+
+func (archiveFakeTx) Commit() error                          { return nil }
+func (archiveFakeTx) Rollback() error                        { return nil }
+func (archiveFakeDriver) Open(string) (driver.Conn, error)   { return archiveFakeConn{}, nil }
+func (archiveFakeConn) Prepare(string) (driver.Stmt, error)  { return nil, errors.New("unused") }
+func (archiveFakeConn) Close() error                         { return nil }
+func (archiveFakeConn) Begin() (driver.Tx, error) {
+	archiveFakeMu.Lock()
+	h := archiveFakeBeginHandler
+	archiveFakeMu.Unlock()
+	if h != nil {
+		return h()
+	}
+	return nil, errors.New("simulated db tx failure")
+}
+func (archiveFakeConn) ExecContext(_ context.Context, _ string, _ []driver.NamedValue) (driver.Result, error) {
+	return driver.RowsAffected(1), nil
+}
+func (archiveFakeConn) QueryContext(_ context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
+	archiveFakeMu.Lock()
+	h := archiveFakeHandler
+	archiveFakeMu.Unlock()
+	if h == nil {
+		return &archiveFakeRows{cols: []string{"x"}}, nil
+	}
+	cols, rows, err := h(query, args)
+	if err != nil {
+		return nil, err
+	}
+	return &archiveFakeRows{cols: cols, rows: rows}, nil
+}
+
+func (r *archiveFakeRows) Columns() []string { return r.cols }
+func (r *archiveFakeRows) Close() error      { return nil }
+func (r *archiveFakeRows) Next(dest []driver.Value) error {
+	if r.idx >= len(r.rows) {
+		return io.EOF
+	}
+	copy(dest, r.rows[r.idx])
+	r.idx++
+	return nil
+}
+
+func openOfflineArchiveDB(t *testing.T, h func(query string, args []driver.NamedValue) ([]string, [][]driver.Value, error)) *pgdb.DB {
+	t.Helper()
+	registerArchiveFakeDriverOnce.Do(func() {
+		sql.Register("artex_test_archive_fake", archiveFakeDriver{})
+	})
+	raw, err := sql.Open("artex_test_archive_fake", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = raw.Close() })
+	archiveFakeMu.Lock()
+	prev := archiveFakeHandler
+	archiveFakeHandler = h
+	archiveFakeMu.Unlock()
+	t.Cleanup(func() {
+		archiveFakeMu.Lock()
+		archiveFakeHandler = prev
+		archiveFakeMu.Unlock()
+	})
+	return &pgdb.DB{DB: raw}
+}
+
+func TestRecoverTaskArchiveRestoreVerifiesDBIdentityOffline(t *testing.T) {
+	pg := openOfflineArchiveDB(t, func(query string, args []driver.NamedValue) ([]string, [][]driver.Value, error) {
+		q := strings.ToLower(query)
+		if strings.Contains(q, "from task_archives") && strings.Contains(q, "exploration_id") {
+			if len(args) == 1 && args[0].Value == int64(11) {
+				return []string{"task_id", "exploration_id", "restored"}, [][]driver.Value{{int64(42), int64(73), false}}, nil
+			}
+			return []string{"task_id", "exploration_id", "restored"}, nil, nil
+		}
+		if strings.Contains(q, "from tasks") {
+			return []string{"id"}, nil, nil // sql.ErrNoRows -> GetTask returns nil, nil
+		}
+		return []string{"x"}, nil, nil
+	})
+
+	t.Run("task_id_mismatch_preserves_scene", func(t *testing.T) {
+		dataDir := t.TempDir()
+		victimFile := filepath.Join(dataDir, "tasks", "99", "secret.txt")
+		if err := os.MkdirAll(filepath.Dir(victimFile), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(victimFile, []byte("keep-99"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		extracted := filepath.Join(taskArchiveRoot(dataDir), ".restore", "11-mismatch")
+		if err := os.MkdirAll(extracted, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		j := archiveRestoreJournal{
+			ArchiveID: 11,
+			TaskID:    99, // DB says archive 11 belongs to task 42!
+			Moves: []restoredArchivePath{{
+				Source:      filepath.Join(extracted, "files", "tasks", "99"),
+				Destination: filepath.Join(dataDir, "tasks", "99"),
+			}},
+		}
+		raw, _ := json.Marshal(j)
+		journalPath := filepath.Join(extracted, "restore-journal.json")
+		if err := os.WriteFile(journalPath, raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := recoverTaskArchiveRestoreStages(dataDir, pg); err == nil {
+			t.Fatal("expected error for task_id mismatch")
+		}
+		if got, err := os.ReadFile(victimFile); err != nil || string(got) != "keep-99" {
+			t.Fatalf("victim task file disturbed: got=%q err=%v", got, err)
+		}
+		if _, err := os.Stat(journalPath); err != nil {
+			t.Fatalf("restore-journal.json was not preserved: %v", err)
+		}
+	})
+
+	t.Run("exploration_id_mismatch_preserves_scene", func(t *testing.T) {
+		dataDir := t.TempDir()
+		victimTranscript := filepath.Join(dataDir, "transcripts", "exp888-main.jsonl")
+		if err := os.MkdirAll(filepath.Dir(victimTranscript), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(victimTranscript, []byte("keep-exp888"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		extracted := filepath.Join(taskArchiveRoot(dataDir), ".restore", "11-wrongexp")
+		if err := os.MkdirAll(extracted, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		j := archiveRestoreJournal{
+			ArchiveID: 11,
+			TaskID:    42,
+			Moves: []restoredArchivePath{{
+				Source:      filepath.Join(extracted, "files", "transcripts", "exp888-main.jsonl"),
+				Destination: victimTranscript, // DB says archive 11 belongs to exploration 73!
+			}},
+		}
+		raw, _ := json.Marshal(j)
+		journalPath := filepath.Join(extracted, "restore-journal.json")
+		if err := os.WriteFile(journalPath, raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := recoverTaskArchiveRestoreStages(dataDir, pg); err == nil {
+			t.Fatal("expected error for exploration_id mismatch")
+		}
+		if got, err := os.ReadFile(victimTranscript); err != nil || string(got) != "keep-exp888" {
+			t.Fatalf("victim transcript disturbed: got=%q err=%v", got, err)
+		}
+		if _, err := os.Stat(journalPath); err != nil {
+			t.Fatalf("restore-journal.json was not preserved: %v", err)
+		}
+	})
+
+	t.Run("missing_archive_and_task_preserves_scene", func(t *testing.T) {
+		dataDir := t.TempDir()
+		victimTranscript := filepath.Join(dataDir, "transcripts", "exp888-main.jsonl")
+		if err := os.MkdirAll(filepath.Dir(victimTranscript), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(victimTranscript, []byte("keep-exp888"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		extracted := filepath.Join(taskArchiveRoot(dataDir), ".restore", "999-ghost")
+		if err := os.MkdirAll(extracted, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		j := archiveRestoreJournal{
+			ArchiveID: 999,
+			TaskID:    42,
+			Moves: []restoredArchivePath{{
+				Source:      filepath.Join(extracted, "files", "transcripts", "exp888-main.jsonl"),
+				Destination: victimTranscript,
+			}},
+		}
+		raw, _ := json.Marshal(j)
+		journalPath := filepath.Join(extracted, "restore-journal.json")
+		if err := os.WriteFile(journalPath, raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := recoverTaskArchiveRestoreStages(dataDir, pg); err == nil {
+			t.Fatal("expected error for missing archive and task")
+		}
+		if got, err := os.ReadFile(victimTranscript); err != nil || string(got) != "keep-exp888" {
+			t.Fatalf("victim transcript disturbed: got=%q err=%v", got, err)
+		}
+		if _, err := os.Stat(journalPath); err != nil {
+			t.Fatalf("restore-journal.json was not preserved: %v", err)
+		}
+	})
+
+	t.Run("matching_identity_rolls_back_and_cleans_up", func(t *testing.T) {
+		dataDir := t.TempDir()
+		hotFile := filepath.Join(dataDir, "tasks", "42", "evidence.txt")
+		hotTranscript := filepath.Join(dataDir, "transcripts", "exp73-main.jsonl")
+		for _, p := range []string{hotFile, hotTranscript} {
+			if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(p, []byte("installed"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		extracted := filepath.Join(taskArchiveRoot(dataDir), ".restore", "11-ok")
+		if err := os.MkdirAll(extracted, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		j := archiveRestoreJournal{
+			ArchiveID:     11,
+			TaskID:        42,
+			ExplorationID: 73,
+			Moves: []restoredArchivePath{
+				{Source: filepath.Join(extracted, "files", "tasks", "42"), Destination: filepath.Join(dataDir, "tasks", "42")},
+				{Source: filepath.Join(extracted, "files", "transcripts", "exp73-main.jsonl"), Destination: hotTranscript},
+			},
+		}
+		raw, _ := json.Marshal(j)
+		if err := os.WriteFile(filepath.Join(extracted, "restore-journal.json"), raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := recoverTaskArchiveRestoreStages(dataDir, pg); err != nil {
+			t.Fatalf("valid restore recovery failed: %v", err)
+		}
+		if _, err := os.Stat(hotFile); !os.IsNotExist(err) {
+			t.Fatalf("hot task file was not rolled back: %v", err)
+		}
+		if _, err := os.Stat(hotTranscript); !os.IsNotExist(err) {
+			t.Fatalf("hot transcript was not rolled back: %v", err)
+		}
+		if _, err := os.Stat(extracted); !os.IsNotExist(err) {
+			t.Fatalf("extracted dir was not cleaned up after successful rollback: %v", err)
+		}
+	})
+}
+
+func TestRestoreTaskArchivePreservesExtractedOnRollbackFailureOffline(t *testing.T) {
+	dataDir := t.TempDir()
+	payload := filepath.Join(t.TempDir(), "payload")
+	taskFile := filepath.Join(payload, "files", "tasks", "42", "note.txt")
+	if err := os.MkdirAll(filepath.Dir(taskFile), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(taskFile, []byte("important-note"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	archivePath := taskArchivePath(dataDir, 11, "42")
+	snap := &pgdb.TaskArchiveSnapshot{
+		FormatVersion: pgdb.TaskArchiveFormatVersion,
+		TaskID:        42,
+		ExplorationID: 73,
+	}
+	_, _, sha, err := writeTaskArchivePackage(archivePath, payload, snap)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	pg := openOfflineArchiveDB(t, func(query string, args []driver.NamedValue) ([]string, [][]driver.Value, error) {
+		q := strings.ToLower(query)
+		if strings.Contains(q, "from task_archives") && strings.Contains(q, "exploration_id") {
+			return []string{"task_id", "exploration_id", "restored"}, [][]driver.Value{{int64(42), int64(73), false}}, nil
+		}
+		if strings.Contains(q, "from task_archives") {
+			return []string{"restored"}, [][]driver.Value{{false}}, nil
+		}
+		return []string{"x"}, nil, nil
+	})
+	s := &Server{
+		ctx: t.Context(),
+		m:   &Manager{dir: dataDir, pg: pg},
+	}
+	job := &pgdb.TaskArchive{
+		ID:          11,
+		TaskID:      42,
+		ArchivePath: archivePath,
+		SHA256:      sha,
+	}
+
+	oldHook := taskArchiveBeforeRestoreRollbackHook
+	t.Cleanup(func() { taskArchiveBeforeRestoreRollbackHook = oldHook })
+	var capturedExtracted string
+	taskArchiveBeforeRestoreRollbackHook = func(extractedDir string) {
+		capturedExtracted = extractedDir
+		// Recreate move.Source so rollback fails deterministically.
+		_ = os.MkdirAll(filepath.Join(extractedDir, "files", "tasks", "42"), 0o700)
+	}
+
+	// Allow the outer WithEvidenceTx transaction, then fail RestoreTaskArchive's Begin.
+	beginCount := 0
+	archiveFakeMu.Lock()
+	prevBegin := archiveFakeBeginHandler
+	archiveFakeBeginHandler = func() (driver.Tx, error) {
+		beginCount++
+		if beginCount == 1 {
+			return archiveFakeTx{}, nil
+		}
+		return nil, errors.New("simulated restore db failure")
+	}
+	archiveFakeMu.Unlock()
+	t.Cleanup(func() {
+		archiveFakeMu.Lock()
+		archiveFakeBeginHandler = prevBegin
+		archiveFakeMu.Unlock()
+	})
+
+	// RestoreTaskArchive calls pg.Begin() (2nd tx) which fails -> triggers files.rollback().
+	err = s.restoreTaskArchive(job)
+	if err == nil {
+		t.Fatal("expected restoreTaskArchive to fail")
+	}
+	if capturedExtracted == "" {
+		t.Fatalf("expected rollback hook to run; restoreTaskArchive err=%v", err)
+	}
+	if _, statErr := os.Stat(filepath.Join(capturedExtracted, "restore-journal.json")); statErr != nil {
+		t.Fatalf("restore-journal.json was deleted despite rollback failure: %v", statErr)
+	}
+	if _, statErr := os.Stat(filepath.Join(dataDir, "tasks", "42", "note.txt")); statErr != nil {
+		t.Fatalf("installed task file should remain until startup recovery: %v", statErr)
 	}
 }

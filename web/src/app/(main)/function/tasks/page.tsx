@@ -454,11 +454,14 @@ export default function TasksPage() {
   // POLL_MS but usually comes back unchanged, and setTasks on an identical payload would
   // re-render the whole page for nothing. Bail out when it matches.
   const lastRef = React.useRef<string>("");
+  const loadSeqRef = React.useRef(0);
 
   const load = React.useCallback(() => {
-    api
+    const seq = ++loadSeqRef.current;
+    return api
       .tasks()
       .then((r) => {
+        if (seq !== loadSeqRef.current) return;
         const next = r.tasks.map((t) => (t.id === r.active ? { ...t, active: true } : t));
         const sig = JSON.stringify(next);
         if (sig === lastRef.current) return;
@@ -3087,7 +3090,9 @@ function CreateTaskSheet({
   const [heartbeatMin, setHeartbeatMin] = React.useState("10"); // planner 心跳(分钟);默认10,下限10(与后端一致)
   const [seedFirstIntent, setSeedFirstIntent] = React.useState(false); // 创建时下发种子意图,worker 免等首轮 planner 直接开跑;默认关闭,走标准先规划再执行
   const [coverageEnabled, setCoverageEnabled] = React.useState(true); // 资产覆盖度功能;默认开。关闭=不计算/展示覆盖度、不累积范围、隐藏范围类工具(company 关联不受影响)
-  const [strictScope, setStrictScope] = React.useState(false); // 严格范围门禁：仅放行人工授权白名单，默认关闭
+  const [defaultStrictScope, setDefaultStrictScope] = React.useState(false); // 服务端 default_strict_scope
+  const [strictScope, setStrictScope] = React.useState(false); // 严格范围门禁：仅放行人工授权白名单，未手动改动时跟随服务端默认
+  const [strictScopeTouched, setStrictScopeTouched] = React.useState(false);
   const [manualScopesText, setManualScopesText] = React.useState(""); // 严格模式下创建时一次性录入的初始人工白名单
   const [interceptRules, setInterceptRules] = React.useState<AssetInterceptRuleInput[]>([]); // 任务级资产拦截规则(仅本任务生效,不进全局表)
   // 方式1 文件上传:建任务前把文件暂存到 drafts/<draftId>/uploads/,拿回绝对路径追加进描述。
@@ -3096,8 +3101,10 @@ function CreateTaskSheet({
   const draftIdRef = React.useRef<string>("");
   const fileInputRef = React.useRef<HTMLInputElement>(null);
   const sheetContentRef = React.useRef<HTMLDivElement>(null);
+  const strictScopeTouchedRef = React.useRef(false);
+  strictScopeTouchedRef.current = strictScopeTouched;
 
-  // load LLM profiles once for the create-task profile picker.
+  // load LLM profiles, companies, and server default_strict_scope.
   React.useEffect(() => {
     api
       .llmProfiles()
@@ -3108,6 +3115,27 @@ function CreateTaskSheet({
       .then(setCompanies)
       .catch(() => setCompanies([]));
   }, []);
+
+  React.useEffect(() => {
+    if (!open) return;
+    let alive = true;
+    api
+      .settings()
+      .then((s) => {
+        if (!alive) return;
+        const serverDefault = Boolean(s.default_strict_scope);
+        setDefaultStrictScope(serverDefault);
+        if (!strictScopeTouchedRef.current) {
+          setStrictScope(serverDefault);
+        }
+      })
+      .catch(() => {
+        // Unreachable settings falls back to omitting strict_scope so server default still applies.
+      });
+    return () => {
+      alive = false;
+    };
+  }, [open]);
 
   // pickFiles uploads the chosen files into this draft's staging dir and appends their
   // absolute paths to the description; the task's agents open them by path via Read/Bash.
@@ -3144,10 +3172,13 @@ function CreateTaskSheet({
     try {
       const timeoutSec = Math.max(0, Math.floor(Number(timeoutMin) || 0)) * 60;
       const heartbeatSec = Math.max(10, Math.floor(Number(heartbeatMin) || 10)) * 60; // 下限 10min，与后端归一一致
-      const manualScopes = manualScopesText
-        .split(/\r?\n/)
-        .map((line) => line.trim())
-        .filter(Boolean);
+      const effectiveStrict = strictScopeTouched ? strictScope : defaultStrictScope;
+      const manualScopes = effectiveStrict
+        ? manualScopesText
+            .split(/\r?\n/)
+            .map((line) => line.trim())
+            .filter(Boolean)
+        : [];
       await api.createTask({
         name: name.trim(),
         categoryId: categoryID,
@@ -3160,7 +3191,7 @@ function CreateTaskSheet({
         seedFirstIntent,
         planHeartbeatSeconds: heartbeatSec,
         coverageEnabled,
-        strictScope,
+        strictScope: strictScopeTouched ? strictScope : undefined,
         manualScopes,
         interceptRules: interceptRules
           .map((r) => ({ ...r, pattern: r.pattern.trim() }))
@@ -3179,7 +3210,8 @@ function CreateTaskSheet({
       setHeartbeatMin("10");
       setSeedFirstIntent(false);
       setCoverageEnabled(true);
-      setStrictScope(false);
+      setStrictScope(defaultStrictScope);
+      setStrictScopeTouched(false);
       setManualScopesText("");
       setInterceptRules([]);
       setUploadCount(0);
@@ -3218,6 +3250,7 @@ function CreateTaskSheet({
               description={description}
               goal={goal}
               categoryID={categoryID}
+              strictScope={strictScope}
               interceptRules={interceptRules}
               selectedTemplateID={selectedTemplateID}
               onSelectedTemplateIDChange={setSelectedTemplateID}
@@ -3228,6 +3261,7 @@ function CreateTaskSheet({
                 setInterceptRules(template.intercept_rules ?? []);
                 if (template.strict_scope !== undefined) {
                   setStrictScope(Boolean(template.strict_scope));
+                  setStrictScopeTouched(true);
                 }
                 setUploadCount(0);
               }}
@@ -3335,7 +3369,14 @@ function CreateTaskSheet({
                     仅人工录入的测试范围、关联企业人工范围与「允许」规则生效；未配置白名单时将拒绝全部出站，且自动禁用 WebFetch / Monitor / web_search。
                   </p>
                 </div>
-                <Switch id="strict-scope" checked={strictScope} onCheckedChange={setStrictScope} />
+                <Switch
+                  id="strict-scope"
+                  checked={strictScope}
+                  onCheckedChange={(checked) => {
+                    setStrictScope(checked);
+                    setStrictScopeTouched(true);
+                  }}
+                />
               </div>
               {strictScope && (
                 <div className="mt-2 grid gap-2 rounded-lg border border-sky-500/30 bg-sky-500/5 p-3">

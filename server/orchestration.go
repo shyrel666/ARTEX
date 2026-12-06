@@ -268,17 +268,21 @@ type spawnScopeSource struct {
 //   - Neither parent nor any source is strict: inherit defaultStrict with no
 //     copied scopes/rules.
 func resolveSpawnScopeInheritance(parent *spawnScopeSource, sources []spawnScopeSource, defaultStrict bool) (strict bool, manualScopes []db.TaskScope, rules []db.TaskInterceptRuleInput) {
-	seenRule := map[string]bool{}
+	seenRule := map[string]int{}
 	addRule := func(r db.AssetInterceptRule) {
 		action := r.Action
 		if action != "allow" {
 			action = "block"
 		}
 		key := action + "\x00" + r.Kind + "\x00" + strings.TrimSpace(r.Pattern)
-		if seenRule[key] {
+		if idx, exists := seenRule[key]; exists {
+			rules[idx].Enabled = rules[idx].Enabled || r.Enabled
+			if rules[idx].Note == "" && r.Note != "" {
+				rules[idx].Note = r.Note
+			}
 			return
 		}
-		seenRule[key] = true
+		seenRule[key] = len(rules)
 		rules = append(rules, db.TaskInterceptRuleInput{
 			Enabled: r.Enabled,
 			Action:  action,
@@ -371,6 +375,78 @@ func (s *Server) loadSpawnScopeSource(taskID int64) (*spawnScopeSource, error) {
 	return src, nil
 }
 
+// resolveSpawnTaskScope always includes the real calling task (when callerTID > 0)
+// alongside any explicit parent_ref and source_task_ids so forging a non-strict,
+// nonexistent, or cross-task parent_ref can never downgrade or hijack strict scope.
+func resolveSpawnTaskScope(
+	callerTID int64,
+	parentRef string,
+	sourceIDs []int64,
+	defaultStrict bool,
+	load func(int64) (*spawnScopeSource, error),
+) (strict bool, manualScopes []db.TaskScope, rules []db.TaskInterceptRuleInput, err error) {
+	var callerSrc *spawnScopeSource
+	if callerTID > 0 {
+		callerSrc, err = load(callerTID)
+		if err != nil {
+			return false, nil, nil, fmt.Errorf("读取调用任务 #%d 范围策略失败（fail-closed）: %w", callerTID, err)
+		}
+	}
+
+	var explicitParent *spawnScopeSource
+	trimmedRef := strings.TrimSpace(parentRef)
+	if trimmedRef != "" {
+		if pid, perr := strconv.ParseInt(trimmedRef, 10, 64); perr == nil && pid > 0 {
+			if callerSrc != nil && pid == callerSrc.TaskID {
+				explicitParent = callerSrc
+			} else {
+				ps, lerr := load(pid)
+				if lerr != nil && !errors.Is(lerr, sql.ErrNoRows) {
+					return false, nil, nil, fmt.Errorf("读取父任务 #%d 范围策略失败（fail-closed）: %w", pid, lerr)
+				}
+				explicitParent = ps
+			}
+		}
+	}
+
+	srcSnapshots := make([]spawnScopeSource, 0, len(sourceIDs)+2)
+	for _, sid := range sourceIDs {
+		ss, lerr := load(sid)
+		if lerr != nil {
+			return false, nil, nil, fmt.Errorf("读取来源任务 #%d 范围策略失败（fail-closed）: %w", sid, lerr)
+		}
+		if ss != nil {
+			srcSnapshots = append(srcSnapshots, *ss)
+		}
+	}
+
+	var parentSrc *spawnScopeSource
+	switch {
+	case callerSrc == nil:
+		parentSrc = explicitParent
+	case explicitParent == nil || explicitParent.TaskID == callerSrc.TaskID:
+		parentSrc = callerSrc
+	case callerSrc.StrictScope && explicitParent.StrictScope:
+		// Two distinct strict tasks: fail closed (empty allowlist + union of all block rules)
+		// so a strict caller cannot pivot into another strict task's allowlist via parent_ref.
+		srcSnapshots = append([]spawnScopeSource{*callerSrc, *explicitParent}, srcSnapshots...)
+		parentSrc = nil
+	case callerSrc.StrictScope:
+		// Strict caller passing a non-strict parent_ref: keep caller as authoritative strict parent
+		// and fold explicitParent's block rules into sources (cannot downgrade).
+		parentSrc = callerSrc
+		srcSnapshots = append([]spawnScopeSource{*explicitParent}, srcSnapshots...)
+	default:
+		// Non-strict caller referencing explicitParent (which may be strict): inherit explicitParent
+		// and fold caller's block rules into sources.
+		parentSrc = explicitParent
+		srcSnapshots = append([]spawnScopeSource{*callerSrc}, srcSnapshots...)
+	}
+
+	strict, manualScopes, rules = resolveSpawnScopeInheritance(parentSrc, srcSnapshots, defaultStrict)
+	return strict, manualScopes, rules, nil
+}
+
 func (s *Server) toolSpawnTask() actool.CoreTool {
 	return wrTool("spawn_task",
 		"新建一个子任务并启动探索引擎，返回 task_id。用于把一件事(如一道题/一个目标)派成独立任务。parent_ref 可选：填当前编排关联的父任务 id 做父子关联。",
@@ -438,35 +514,15 @@ func (s *Server) toolSpawnTask() actool.CoreTool {
 			if pin != nil {
 				llmIDs = []int64{*pin}
 			}
-			// Strict-scope inheritance: explicit parent_ref (or caller's own task if
-			// invoked from inside a task session) plus source_task_ids.
-			var parentSrc *spawnScopeSource
-			effectiveParentRef := strings.TrimSpace(a.ParentRef)
-			if effectiveParentRef == "" {
-				if callerTID := agent.RunInfoFrom(ctx).TaskID; callerTID > 0 {
-					effectiveParentRef = strconv.FormatInt(callerTID, 10)
-				}
+			// Strict-scope inheritance: ALWAYS include real caller task (when invoked
+			// inside a task session) alongside parent_ref and source_task_ids.
+			callerTID := agent.RunInfoFrom(ctx).TaskID
+			strictScope, inheritedScopes, inheritedRules, scopeErr := resolveSpawnTaskScope(
+				callerTID, a.ParentRef, sourceIDs, s.m.DefaultStrictScope(), s.loadSpawnScopeSource,
+			)
+			if scopeErr != nil {
+				return actool.Errorf(scopeErr.Error()), nil
 			}
-			if effectiveParentRef != "" {
-				if pid, perr := strconv.ParseInt(effectiveParentRef, 10, 64); perr == nil && pid > 0 {
-					ps, lerr := s.loadSpawnScopeSource(pid)
-					if lerr != nil && !errors.Is(lerr, sql.ErrNoRows) {
-						return actool.Errorf(fmt.Sprintf("读取父任务 #%d 范围策略失败（fail-closed）: %v", pid, lerr)), nil
-					}
-					parentSrc = ps
-				}
-			}
-			srcSnapshots := make([]spawnScopeSource, 0, len(sourceIDs))
-			for _, sid := range sourceIDs {
-				ss, lerr := s.loadSpawnScopeSource(sid)
-				if lerr != nil {
-					return actool.Errorf(fmt.Sprintf("读取来源任务 #%d 范围策略失败（fail-closed）: %v", sid, lerr)), nil
-				}
-				if ss != nil {
-					srcSnapshots = append(srcSnapshots, *ss)
-				}
-			}
-			strictScope, inheritedScopes, inheritedRules := resolveSpawnScopeInheritance(parentSrc, srcSnapshots, s.m.DefaultStrictScope())
 			t, err := s.m.CreateTaskWithOptions(a.Description, a.Goal, db.TaskCreateOptions{
 				SourceTaskIDs:        sourceIDs,
 				LLMProfileIDs:        llmIDs,

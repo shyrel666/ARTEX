@@ -31,37 +31,67 @@ var workspaceDeniedPrefixes = []string{
 	"archives",
 }
 
-// workspaceCanonicalRel normalizes a workspace-relative path for policy checks:
-// converts backslashes and slashes uniformly, lowercases every segment, and
-// strips trailing dots/spaces (which Windows NTFS treats as equivalent names).
-func workspaceCanonicalRel(rel string) string {
-	s := strings.ReplaceAll(strings.TrimSpace(rel), "\\", "/")
+// workspaceNormalizeRel parses a workspace-relative path into a single canonical
+// slash-separated relative path (preserving original segment case for OS calls,
+// or "." for the workspace root). Both policy checks and filesystem operations
+// MUST operate on this exact normalized path.
+//
+// It rejects NUL bytes, volume/UNC prefixes, traversal segments (".."), non-local
+// paths, and any path segment altered by stripping trailing '.' or ' ' (which
+// Windows NTFS silently strips, turning e.g. "traffic/..." into "traffic" or
+// "traffic/_ca." into "traffic/_ca").
+func workspaceNormalizeRel(raw string) (string, bool) {
+	if strings.ContainsRune(raw, 0) {
+		return "", false
+	}
+	s := strings.ReplaceAll(raw, "\\", "/")
+	if filepath.VolumeName(raw) != "" || filepath.VolumeName(filepath.FromSlash(s)) != "" {
+		return "", false
+	}
 	s = strings.TrimLeft(s, "/")
 	if s == "" || s == "." {
-		return "."
+		return ".", true
 	}
 	segs := strings.Split(s, "/")
 	out := make([]string, 0, len(segs))
 	for _, seg := range segs {
-		if seg == "" || seg == "." {
+		if seg == "" {
 			continue
 		}
 		if seg == ".." {
-			return ".."
+			return "", false
 		}
-		out = append(out, strings.ToLower(strings.TrimRight(seg, ". ")))
+		if trimmed := strings.TrimRight(seg, ". "); trimmed == "" || trimmed != seg {
+			return "", false
+		}
+		out = append(out, seg)
 	}
 	if len(out) == 0 {
-		return "."
+		return ".", true
 	}
-	return strings.Join(out, "/")
+	rel := strings.Join(out, "/")
+	if !filepath.IsLocal(filepath.FromSlash(rel)) {
+		return "", false
+	}
+	return rel, true
 }
 
-// workspacePathDenied reports whether rel lands inside a platform-internal
-// subtree that the workspace file manager must never expose or mutate.
+// workspaceCanonicalRel normalizes a workspace-relative path for case-insensitive
+// policy checks using the exact same segment validation as workspacePath.
+func workspaceCanonicalRel(rel string) (string, bool) {
+	norm, ok := workspaceNormalizeRel(rel)
+	if !ok {
+		return "", false
+	}
+	return strings.ToLower(norm), true
+}
+
+// workspacePathDenied reports whether rel is invalid or lands inside a
+// platform-internal subtree that the workspace file manager must never expose
+// or mutate.
 func workspacePathDenied(rel string) bool {
-	canon := workspaceCanonicalRel(rel)
-	if canon == ".." {
+	canon, ok := workspaceCanonicalRel(rel)
+	if !ok {
 		return true
 	}
 	for _, prefix := range workspaceDeniedPrefixes {
@@ -75,15 +105,12 @@ func workspacePathDenied(rel string) bool {
 // workspaceDeleteDenied reports whether deleting rel would remove a denied
 // subtree directly or indirectly (e.g. deleting "traffic" removes "traffic/_ca").
 func workspaceDeleteDenied(rel string) bool {
-	if workspacePathDenied(rel) {
-		return true
-	}
-	canon := workspaceCanonicalRel(rel)
-	if canon == "." {
+	canon, ok := workspaceCanonicalRel(rel)
+	if !ok || canon == "." {
 		return true
 	}
 	for _, prefix := range workspaceDeniedPrefixes {
-		if strings.HasPrefix(prefix, canon+"/") {
+		if canon == prefix || strings.HasPrefix(canon, prefix+"/") || strings.HasPrefix(prefix, canon+"/") {
 			return true
 		}
 	}
@@ -131,23 +158,18 @@ func isRegularWorkspaceMode(m fs.FileMode) bool {
 }
 
 // workspacePath normalizes UI paths relative to the workspace directory and
-// rejects volume prefixes, traversal escapes, and denied internal subtrees.
+// rejects volume prefixes, traversal escapes, Windows trailing dot/space
+// aliasing segments, and denied internal subtrees. Policy checks and filesystem
+// operations share this exact normalized path.
 func workspacePath(raw string) (string, bool) {
-	normalized := strings.ReplaceAll(strings.TrimSpace(raw), "\\", "/")
-	name := filepath.FromSlash(normalized)
-	if filepath.VolumeName(name) != "" {
+	norm, ok := workspaceNormalizeRel(raw)
+	if !ok || workspacePathDenied(norm) {
 		return "", false
 	}
-	sep := string(os.PathSeparator)
-	name = strings.TrimLeft(name, sep)
-	name = strings.TrimPrefix(filepath.Clean(sep+name), sep)
-	if name == "" || name == "." {
+	if norm == "." {
 		return ".", true
 	}
-	if !filepath.IsLocal(name) || workspacePathDenied(name) {
-		return "", false
-	}
-	return name, true
+	return filepath.FromSlash(norm), true
 }
 
 func workspaceDisplayPath(name string) string {
@@ -494,12 +516,13 @@ func (s *Server) wsUpload(w http.ResponseWriter, r *http.Request) {
 	}
 	saved := 0
 	for _, hdr := range files {
-		name := filepath.Base(strings.ReplaceAll(hdr.Filename, "\\", "/")) // strip any path component
-		if name == "." || !filepath.IsLocal(name) {
+		rawName := strings.ReplaceAll(hdr.Filename, "\\", "/")
+		name := filepath.Base(rawName) // strip any path component
+		if name == "" || name == "." || name == ".." {
 			continue
 		}
-		dest := filepath.Join(dir, name)
-		if workspacePathDenied(dest) {
+		dest, ok := workspacePath(filepath.ToSlash(filepath.Join(dir, name)))
+		if !ok || dest == "." || filepath.Base(dest) != name {
 			writeErr(w, 400, "非法路径")
 			return
 		}

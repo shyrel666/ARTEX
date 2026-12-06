@@ -10,6 +10,7 @@ import (
 
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/intercept"
 	"github.com/Autumn-27/artex/traffic"
 	"github.com/Autumn-27/norma/skill"
 	actool "github.com/Autumn-27/norma/tool"
@@ -268,21 +269,47 @@ func seedTools(pg *db.DB) {
 }
 
 func buildToolResolve(pg *db.DB, assets *db.AssetStore) func(context.Context, string, []actool.CoreTool) []actool.CoreTool {
+	return buildToolResolveWithManager(pg, assets, nil)
+}
+
+func buildToolResolveWithManager(pg *db.DB, assets *db.AssetStore, mgr *Manager) func(context.Context, string, []actool.CoreTool) []actool.CoreTool {
 	// bashInteractiveShellNote is appended to Bash's description ONLY for agents whose
 	// interactive_shell is on, so Bash points at shell_open for interactive programs
 	// without ever referencing a tool that isn't injected (§14.1/§14.2).
 	const bashInteractiveShellNote = "\n\n需要【交互输入】的程序（msfconsole / ssh 交互登录 / mysql、psql、python 等 REPL / 密码或 yes/no 提示 / nc 反弹 shell）不要用 Bash（它没有 stdin、会卡住），改用 shell_open 开交互会话（用完 shell_close）。一次性、非交互命令仍用 Bash。"
 	return func(ctx context.Context, agentKey string, tools []actool.CoreTool) []actool.CoreTool {
+		runInfo := agent.RunInfoFrom(ctx)
+		strictScope := intercept.StrictScopeFromContext(ctx)
+		if !strictScope && mgr != nil && runInfo.TaskID > 0 {
+			strictScope = mgr.IsTaskStrictScope(runInfo.TaskID)
+		}
+		var strictDrop map[string]bool
+		if strictScope {
+			disallowed := agent.StrictScopeDisallowedTools()
+			strictDrop = make(map[string]bool, len(disallowed))
+			for _, name := range disallowed {
+				strictDrop[name] = true
+			}
+		}
 		rows, err := pg.ListTools()
 		if err != nil {
 			log.Printf("[tools] 读取工具表失败，按代码默认放行: %v", err)
-			return tools
+			if len(strictDrop) == 0 {
+				return tools
+			}
+			filtered := make([]actool.CoreTool, 0, len(tools))
+			for _, t := range tools {
+				if t != nil && strictDrop[t.Name()] {
+					continue
+				}
+				filtered = append(filtered, t)
+			}
+			return filtered
 		}
 		byKey := make(map[string]*db.Tool, len(rows))
 		for _, t := range rows {
 			byKey[t.Key] = t
 		}
-		runInfo := agent.RunInfoFrom(ctx)
 		resolve := func(t actool.CoreTool, row *db.Tool) actool.CoreTool {
 			var schema map[string]any
 			if len(row.Schema) > 0 {
@@ -292,6 +319,9 @@ func buildToolResolve(pg *db.DB, assets *db.AssetStore) func(context.Context, st
 		}
 		out := tools[:0:0]
 		for _, t := range tools {
+			if t != nil && strictDrop[t.Name()] {
+				continue
+			}
 			row, known := byKey[t.Name()]
 			if !known { // MCP/skill/host tool: no row → untouched
 				out = append(out, t)
@@ -314,6 +344,9 @@ func buildToolResolve(pg *db.DB, assets *db.AssetStore) func(context.Context, st
 				inList[t.Name()] = true
 			}
 			for _, row := range rows {
+				if strictDrop[row.Key] {
+					continue
+				}
 				if row.Kind == "shell" || !row.Enabled || !contains(row.Agents, agentKey) || inList[row.Key] {
 					continue
 				}

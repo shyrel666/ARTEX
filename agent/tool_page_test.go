@@ -2,9 +2,12 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
 	"iter"
+	"strings"
 	"testing"
 
+	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/norma/llm"
 )
 
@@ -66,4 +69,46 @@ func TestDecomposeGoalsSetsDynamicBoundary(t *testing.T) {
 	if prov.boundary != 1 {
 		t.Fatalf("DynamicBoundary = %d, want 1", prov.boundary)
 	}
+}
+
+func TestListAssetsToolValidatesIDsCapAndDSL(t *testing.T) {
+	ts := &ToolSet{as: &db.AssetStore{}}
+	tool := ts.listAssets()
+
+	t.Run("rejects excessive ids count", func(t *testing.T) {
+		ids := make([]int64, toolPageMax+1)
+		for i := range ids {
+			ids[i] = int64(i + 1)
+		}
+		raw, _ := json.Marshal(map[string]any{"ids": ids})
+		res, err := tool.Call(context.Background(), raw, nil)
+		if err != nil {
+			t.Fatalf("unexpected call err: %v", err)
+		}
+		if !res.IsError {
+			t.Fatalf("expected error result for %d ids, got: %s", len(ids), res.Flatten())
+		}
+	})
+
+	t.Run("rejects oversized whitespace dsl before trim", func(t *testing.T) {
+		raw, _ := json.Marshal(map[string]any{"dsl": strings.Repeat(" ", 4097)})
+		res, err := tool.Call(context.Background(), raw, nil)
+		if err != nil {
+			t.Fatalf("unexpected call err: %v", err)
+		}
+		if !res.IsError || !strings.Contains(res.Flatten(), "4096") {
+			t.Fatalf("expected DSL length error, got isError=%v content=%q", res.IsError, res.Flatten())
+		}
+	})
+
+	t.Run("rejects whitespace-only dsl", func(t *testing.T) {
+		raw, _ := json.Marshal(map[string]any{"dsl": "   \t\n  "})
+		res, err := tool.Call(context.Background(), raw, nil)
+		if err != nil {
+			t.Fatalf("unexpected call err: %v", err)
+		}
+		if !res.IsError {
+			t.Fatalf("expected error for whitespace-only dsl, got: %s", res.Flatten())
+		}
+	})
 }

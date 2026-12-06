@@ -3,7 +3,9 @@ package server
 import (
 	"bufio"
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -12,6 +14,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -520,19 +523,19 @@ func TestSpawnTask_InheritsStrictScopeAndRules(t *testing.T) {
 	}
 
 	// 4. Initial manual scopes parser preserves apex vs subdomain granularity and rejects broad CIDR.
-	parsed, err := parseInitialManualScopes([]db.ScopeInput{
+	parsed, extraRules, err := parseInitialManualScopes([]db.ScopeInput{
 		{Value: "example.com"},
 		{Value: "api.example.com"},
 		{Value: "10.0.1.5"},
 		{Value: "10.0.1.0/24"},
 	})
-	if err != nil || len(parsed) != 4 {
-		t.Fatalf("parseInitialManualScopes = (%+v, %v)", parsed, err)
+	if err != nil || len(parsed) != 4 || len(extraRules) != 0 {
+		t.Fatalf("parseInitialManualScopes = (%+v, %+v, %v)", parsed, extraRules, err)
 	}
 	if parsed[0].Kind != "root_domain" || parsed[1].Kind != "subdomain" || parsed[2].Kind != "ip" || parsed[3].Kind != "cidr" {
 		t.Fatalf("unexpected parsed kinds: %+v", parsed)
 	}
-	if _, err := parseInitialManualScopes([]db.ScopeInput{{Value: "10.0.0.0/8"}}); err == nil {
+	if _, _, err := parseInitialManualScopes([]db.ScopeInput{{Value: "10.0.0.0/8"}}); err == nil {
 		t.Fatal("parseInitialManualScopes must reject over-broad 10.0.0.0/8")
 	}
 }
@@ -605,5 +608,257 @@ func TestNonStrictAndChat_BackwardCompatible(t *testing.T) {
 	m.gateMu.Unlock()
 	if gateCount != 0 {
 		t.Fatalf("non-strict / chat must not spin up TaskGate, got %d", gateCount)
+	}
+}
+
+func TestCompilePolicy_RejectsPublicSuffixRootAndCompanyDomains(t *testing.T) {
+	cid := int64(77)
+	taskScopes := []db.TaskScope{
+		{ID: 1, Kind: "root_domain", Domain: "github.io", Source: "manual"},
+		{ID: 2, Kind: "root_domain", Domain: "co.uk", Source: "manual"},
+		{ID: 3, Kind: "root_domain", Domain: "com", Source: "manual"},
+		{ID: 4, Kind: "company", CompanyID: &cid, CompanyName: "BadCo", Source: "manual"},
+	}
+	companyScopes := map[int64][]db.ScopeRule{
+		cid: {
+			{ID: 10, CompanyID: cid, Kind: "domain", Domain: "github.io", Source: "manual"},
+			{ID: 11, CompanyID: cid, Kind: "domain", Domain: "appspot.com", Source: "manual"},
+			{ID: 12, CompanyID: cid, Kind: "domain", Domain: "app.github.io", Source: "manual"},
+		},
+	}
+	pol := compileTaskScopePolicyFromData(10, 1, nil, nil, nil, taskScopes, companyScopes)
+	for _, denied := range []string{"victim.github.io:443", "github.io:443", "evil.co.uk:443", "evil.com:443", "other.appspot.com:443"} {
+		if d := pol.EvalHostPort(denied, "https"); d.Allowed {
+			t.Errorf("public suffix leak: %q should be denied, got %+v", denied, d)
+		}
+	}
+	if d := pol.EvalHostPort("app.github.io:443", "https"); !d.Allowed {
+		t.Errorf("registrable private-suffix child app.github.io should be allowed, got %+v", d)
+	}
+}
+
+func TestParseInitialManualScopes_PortPathCIDRAndPublicSuffix(t *testing.T) {
+	// Port-bearing entries must become port-restricted allow rules (never widened to all ports).
+	scopes, rules, err := parseInitialManualScopes([]db.ScopeInput{
+		{Value: "api.example.com:8443"},
+		{Value: "example.com:8443"},
+		{Value: "10.0.1.5:8080"},
+		{Value: "[2001:db8::1]:9443"},
+		{Value: "10.0.1.0/24:8080"},
+		{Value: "*.svc.example.com:8443"},
+		{Value: "::ffff:192.0.2.1/120"},
+	})
+	if err != nil {
+		t.Fatalf("parseInitialManualScopes valid port/CIDR inputs failed: %v", err)
+	}
+	if len(scopes) != 1 || scopes[0].Kind != "cidr" || scopes[0].Net != "192.0.2.0/24" {
+		t.Fatalf("unexpected scopes: %+v", scopes)
+	}
+	if len(rules) != 6 {
+		t.Fatalf("expected 6 port-restricted allow rules, got %+v", rules)
+	}
+	// Verify compiled policy strictly enforces ports and never widens example.com:8443 to *.example.com or :443.
+	var taskAllows []db.AssetInterceptRule
+	for i, r := range rules {
+		taskAllows = append(taskAllows, db.AssetInterceptRule{
+			ID: int64(i + 1), Enabled: r.Enabled, Action: r.Action, Kind: r.Kind, Pattern: r.Pattern, Note: r.Note,
+		})
+	}
+	pol := compileTaskScopePolicyFromData(1, 1, nil, nil, taskAllows, scopes, nil)
+	for _, allow := range [][2]string{
+		{"api.example.com:8443", "https"},
+		{"example.com:8443", "https"},
+		{"10.0.1.5:8080", "http"},
+		{"[2001:db8::1]:9443", "https"},
+		{"10.0.1.42:8080", "http"},
+		{"a.svc.example.com:8443", "https"},
+	} {
+		if d := pol.EvalHostPort(allow[0], allow[1]); !d.Allowed {
+			t.Errorf("expected allow for %q, got %+v", allow[0], d)
+		}
+	}
+	for _, deny := range [][2]string{
+		{"api.example.com:443", "https"},
+		{"sub.example.com:8443", "https"},
+		{"example.com:443", "https"},
+		{"10.0.1.5:80", "http"},
+		{"10.0.1.42:80", "http"},
+	} {
+		if d := pol.EvalHostPort(deny[0], deny[1]); d.Allowed {
+			t.Errorf("expected deny (no silent widening) for %q, got %+v", deny[0], d)
+		}
+	}
+
+	// Reject paths, URL schemes, userinfo, public suffixes, and mapped IPv6 < /96.
+	for _, bad := range []db.ScopeInput{
+		{Value: "https://api.example.com/admin"},
+		{Value: "https://api.example.com:8443/admin"},
+		{Value: "api.example.com/admin"},
+		{Value: "http://user:pass@example.com"},
+		{Value: "example.com?a=1"},
+		{Value: "github.io"},
+		{Kind: "root_domain", Value: "github.io"},
+		{Kind: "root_domain", Value: "co.uk"},
+		{Value: "*.github.io"},
+		{Value: "::ffff:192.0.2.1/64"},
+		{Value: "::ffff:192.0.2.1/104"},
+	} {
+		if sc, rl, err := parseInitialManualScopes([]db.ScopeInput{bad}); err == nil {
+			t.Errorf("parseInitialManualScopes(%+v) = (%+v, %+v), want error", bad, sc, rl)
+		}
+	}
+}
+
+func TestTaskGate_RefreshFailClosed_EvictCache_MissingTaskFailClosed_AndSerialize(t *testing.T) {
+	m := &Manager{
+		dir:   t.TempDir(),
+		tasks: map[string]*Task{"55": {ID: "55", StrictScope: true}},
+	}
+	s := &Server{
+		m:          m,
+		taskAgents: map[string]*taskAgentBundle{"55": {}},
+	}
+	m.servers = map[*Server]struct{}{s: {}}
+	defer m.CloseAllTaskGates()
+
+	// 1. Positive missing taskID must fail closed in both ProxyInfoForTask and IsTaskStrictScope.
+	if _, err := m.ProxyInfoForTask(99999); err == nil {
+		t.Fatal("ProxyInfoForTask(missing positive taskID) must fail closed with error")
+	}
+	if !m.IsTaskStrictScope(99999) {
+		t.Fatal("IsTaskStrictScope(missing positive taskID) must return true (fail-closed)")
+	}
+
+	// 2. RefreshTaskGatePolicy failure switches running gate to fail-closed deny-all and returns error.
+	g, err := m.EnsureTaskGate(55)
+	if err != nil {
+		t.Fatal(err)
+	}
+	allowRule, _ := scope.ParseRule(1, "task_allow", scope.ActionAllow, scope.KindExactDomain, "allowed.example.com", "")
+	g.UpdatePolicy(scope.CompilePolicy(55, 1, scope.Options{Strict: true}, nil, []scope.Rule{allowRule}))
+	if !g.Policy().EvalHostPort("allowed.example.com:443", "https").Allowed {
+		t.Fatal("precondition: allowed.example.com should be allowed before failed refresh")
+	}
+	// m.pg == nil -> CompileTaskScopePolicy returns error.
+	if err := m.RefreshTaskGatePolicy(55); err == nil {
+		t.Fatal("RefreshTaskGatePolicy expected compile error when DB unavailable")
+	}
+	if dec := g.Policy().EvalHostPort("allowed.example.com:443", "https"); dec.Allowed || dec.Code != "deny_empty_allowlist" {
+		t.Fatalf("failed refresh must switch active gate to deny-all, got %+v", dec)
+	}
+
+	// RefreshAllTaskGatePolicies must also surface refresh errors.
+	if err := m.RefreshAllTaskGatePolicies(); err == nil {
+		t.Fatal("RefreshAllTaskGatePolicies must surface error when refresh fails")
+	}
+
+	// 3. CloseTaskGate synchronously evicts cached taskAgents for that task.
+	m.CloseTaskGate(55)
+	s.taskAgentMu.Lock()
+	_, stillCached := s.taskAgents["55"]
+	s.taskAgentMu.Unlock()
+	if stillCached {
+		t.Fatal("CloseTaskGate must evict cached taskAgents entry for closed task")
+	}
+
+	// 4. Concurrent Ensure/Refresh/Close for the same taskID completes cleanly without race.
+	var wg sync.WaitGroup
+	for i := 0; i < 6; i++ {
+		wg.Add(3)
+		go func() {
+			defer wg.Done()
+			_, _ = m.EnsureTaskGate(55)
+		}()
+		go func() {
+			defer wg.Done()
+			_ = m.RefreshTaskGatePolicy(55)
+		}()
+		go func() {
+			defer wg.Done()
+			m.CloseTaskGate(55)
+		}()
+	}
+	wg.Wait()
+	m.CloseTaskGate(55)
+}
+
+func TestSpawnTask_MandatoryCallerStrictScopeAndRuleEnabledOR(t *testing.T) {
+	strictCaller := &spawnScopeSource{
+		TaskID:      10,
+		StrictScope: true,
+		ManualScopes: []db.TaskScope{
+			{ID: 1, Kind: "root_domain", Domain: "caller.example.com", Source: "manual"},
+		},
+		Rules: []db.AssetInterceptRule{
+			{Enabled: false, Action: "block", Kind: "exact_domain", Pattern: "admin.example.com"},
+		},
+	}
+	nonStrictOther := &spawnScopeSource{
+		TaskID:      99,
+		StrictScope: false,
+		Rules: []db.AssetInterceptRule{
+			{Enabled: true, Action: "block", Kind: "exact_domain", Pattern: "admin.example.com", Note: "must stay enabled"},
+		},
+	}
+	strictOther := &spawnScopeSource{
+		TaskID:      88,
+		StrictScope: true,
+		ManualScopes: []db.TaskScope{
+			{ID: 2, Kind: "root_domain", Domain: "other-strict.example.com", Source: "manual"},
+		},
+		Rules: []db.AssetInterceptRule{
+			{Enabled: true, Action: "block", Kind: "exact_domain", Pattern: "admin.example.com"},
+		},
+	}
+	loader := func(id int64) (*spawnScopeSource, error) {
+		switch id {
+		case 10:
+			return strictCaller, nil
+		case 99:
+			return nonStrictOther, nil
+		case 88:
+			return strictOther, nil
+		default:
+			return nil, sql.ErrNoRows
+		}
+	}
+
+	// 1. Strict caller passing non-strict parent_ref="99" MUST NOT downgrade to non-strict,
+	//    and duplicate block rule Enabled must be logical OR (false || true == true).
+	strict, scopes, rules, err := resolveSpawnTaskScope(10, "99", nil, false, loader)
+	if err != nil {
+		t.Fatalf("resolveSpawnTaskScope(caller=10, parent=99) err: %v", err)
+	}
+	if !strict {
+		t.Fatal("strict caller forged non-strict parent_ref and downgraded strict_scope to false")
+	}
+	if len(scopes) != 1 || scopes[0].Domain != "caller.example.com" {
+		t.Fatalf("expected caller manual scopes preserved, got %+v", scopes)
+	}
+	if len(rules) != 1 || !rules[0].Enabled {
+		t.Fatalf("duplicate block rule must OR Enabled to true, got %+v", rules)
+	}
+
+	// 2. Strict caller passing non-numeric or missing parent_ref must still enforce caller's strict scope.
+	strictBogus, scopesBogus, _, err := resolveSpawnTaskScope(10, "not-a-task", nil, false, loader)
+	if err != nil || !strictBogus || len(scopesBogus) != 1 {
+		t.Fatalf("strict caller with bogus parent_ref got (%v, %+v, %v)", strictBogus, scopesBogus, err)
+	}
+
+	// 3. Strict caller passing DIFFERENT strict task parent_ref="88" must NOT hijack #88's allowlist.
+	strictPivot, scopesPivot, rulesPivot, err := resolveSpawnTaskScope(10, "88", nil, false, loader)
+	if err != nil {
+		t.Fatalf("resolveSpawnTaskScope(caller=10, parent=88) err: %v", err)
+	}
+	if !strictPivot || len(scopesPivot) != 0 {
+		t.Fatalf("cross-strict parent_ref must fail-closed with empty allowlist, got strict=%v scopes=%+v", strictPivot, scopesPivot)
+	}
+	if len(rulesPivot) != 1 || !rulesPivot[0].Enabled {
+		t.Fatalf("expected merged enabled block rule, got %+v", rulesPivot)
+	}
+
+	// 4. Missing caller task -> fail-closed error.
+	if _, _, _, err := resolveSpawnTaskScope(404, "99", nil, false, loader); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("missing caller task must fail closed with error, got %v", err)
 	}
 }

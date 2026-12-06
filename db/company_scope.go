@@ -7,8 +7,8 @@ import (
 	"strings"
 	"unicode"
 
+	"github.com/Autumn-27/artex/scope"
 	"golang.org/x/net/idna"
-	"golang.org/x/net/publicsuffix"
 )
 
 // ParsedScope is one parsed asset-scope entry. Its kind selects Domain, Net, or Value.
@@ -180,6 +180,9 @@ func scopeHostname(raw string) (string, error) {
 		}
 		return "", err
 	}
+	if parsed.Port() != "" {
+		return "", fmt.Errorf("范围条目不支持端口 %q，请去掉端口或使用任务拦截规则", parsed.Host)
+	}
 	host := strings.TrimSuffix(strings.TrimSpace(parsed.Hostname()), ".")
 	if host == "" {
 		return "", fmt.Errorf("主机名为空")
@@ -222,16 +225,17 @@ func ParseScopeLine(line string) (ParsedScope, error) {
 		return r, fmt.Errorf("空行")
 	}
 	// CIDR first because URL parsing treats its slash as a path separator.
-	if _, ipnet, err := net.ParseCIDR(raw); err == nil {
-		ones, bits := ipnet.Mask.Size()
-		if bits == 32 && ones < 16 {
-			return r, fmt.Errorf("网段过宽(IPv4 需 >= /16): %s", raw)
+	// Normalize via scope.NormalizeCIDR BEFORE masking so IPv4-mapped IPv6
+	// prefixes like ::ffff:192.0.2.1/64 cannot silently collapse to ::/64.
+	if strings.Contains(raw, "/") {
+		if _, _, err := net.ParseCIDR(raw); err == nil {
+			prefix, cerr := scope.NormalizeCIDR(raw, true)
+			if cerr != nil {
+				return r, cerr
+			}
+			r.Kind, r.Net = "cidr", prefix.String()
+			return r, nil
 		}
-		if bits == 128 && ones < 32 {
-			return r, fmt.Errorf("网段过宽(IPv6 需 >= /32): %s", raw)
-		}
-		r.Kind, r.Net = "cidr", ipnet.String()
-		return r, nil
 	}
 	// Single IP.
 	if ip := net.ParseIP(raw); ip != nil {
@@ -262,10 +266,10 @@ func ParseScopeLine(line string) (ParsedScope, error) {
 	if strings.Contains(raw, "-") && strings.Count(raw, ".") >= 6 {
 		return r, fmt.Errorf("IP 段请用 CIDR 表示(如 1.2.3.0/24): %s", raw)
 	}
-	// Domain (registrable). Reject bare TLDs / public suffixes.
+	// Domain (registrable). Reject bare TLDs and all public suffixes (ICANN + private).
 	d := DomainKey(host)
-	if suf, icann := publicsuffix.PublicSuffix(d); icann && suf == d {
-		return r, fmt.Errorf("不能用裸 TLD 作为范围: %s", raw)
+	if scope.IsPublicSuffix(d) {
+		return r, fmt.Errorf("不能用公共后缀或裸 TLD 作为范围: %s", raw)
 	}
 	r.Kind, r.Domain = "domain", d
 	return r, nil

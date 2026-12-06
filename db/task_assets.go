@@ -127,6 +127,15 @@ SET source=EXCLUDED.source,
 	return nil
 }
 
+// ClassifyDomainScopeKind classifies a normalized domain into "root_domain"
+// (apex / registrable domain) or "subdomain", matching task scope semantics.
+func ClassifyDomainScopeKind(domain string) string {
+	if _, isApex := RootDomain(domain); isApex {
+		return "root_domain"
+	}
+	return "subdomain"
+}
+
 // RegisterTaskAssetScopes accepts the same structured scope rules as enterprise
 // assets. The entire request is atomic: invalid input or any storage failure
 // leaves both global assets and task scope unchanged.
@@ -179,17 +188,30 @@ func (s *AssetStore) RegisterTaskAssetScopes(taskID int64, inputs []ScopeInput) 
 		var assetID int64
 		switch rule.Kind {
 		case "domain":
-			taskScope.Kind = "root_domain"
+			scopeKind := ClassifyDomainScopeKind(rule.Domain)
+			taskScope.Kind = scopeKind
 			taskScope.Domain = rule.Domain
 			var alreadyLinked bool
-			err := tx.QueryRow(`SELECT id, $2=ANY(task_ids) FROM assets WHERE type='root_domain' AND domain=$1`, rule.Domain, taskID).
-				Scan(&assetID, &alreadyLinked)
-			if err != nil && !errors.Is(err, sql.ErrNoRows) {
-				return mutation, err
-			}
-			assetID, err = scoped.UpsertRootDomain(UpsertRootDomainReq{Domain: rule.Domain, TaskID: taskID})
-			if err != nil {
-				return mutation, err
+			if scopeKind == "root_domain" {
+				err := tx.QueryRow(`SELECT id, $2=ANY(task_ids) FROM assets WHERE type='root_domain' AND domain=$1`, rule.Domain, taskID).
+					Scan(&assetID, &alreadyLinked)
+				if err != nil && !errors.Is(err, sql.ErrNoRows) {
+					return mutation, err
+				}
+				assetID, err = scoped.UpsertRootDomain(UpsertRootDomainReq{Domain: rule.Domain, TaskID: taskID})
+				if err != nil {
+					return mutation, err
+				}
+			} else {
+				err := tx.QueryRow(`SELECT id, $2=ANY(task_ids) FROM assets WHERE type='subdomain' AND domain=$1 AND COALESCE(record_type,'')=''`, rule.Domain, taskID).
+					Scan(&assetID, &alreadyLinked)
+				if err != nil && !errors.Is(err, sql.ErrNoRows) {
+					return mutation, err
+				}
+				assetID, err = scoped.upsertSubdomain(UpsertSubdomainReq{Domain: rule.Domain, TaskID: taskID}, false)
+				if err != nil {
+					return mutation, err
+				}
 			}
 			if alreadyLinked {
 				mutation.AssetsExisting++

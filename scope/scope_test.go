@@ -522,3 +522,47 @@ func TestEvalResolvedIPsPrivateVsExplicitAllow(t *testing.T) {
 		t.Fatalf("blocked resolved IP got %+v, want deny_resolved_block", d)
 	}
 }
+
+func TestSuffixDomainRejectsPrivatePublicSuffixes(t *testing.T) {
+	for _, dom := range []string{"com", "co.uk", "github.io", "appspot.com", "s3.amazonaws.com", "local"} {
+		if !IsPublicSuffix(dom) {
+			t.Errorf("IsPublicSuffix(%q) = false, want true", dom)
+		}
+		if got, err := ParseRule(1, "task_allow", ActionAllow, KindSuffixDomain, "*."+dom, ""); err == nil {
+			t.Errorf("ParseRule(suffix_domain, *.%s) = %+v, want error", dom, got)
+		}
+	}
+	for _, dom := range []string{"example.com", "app.github.io", "corp.co.uk", "portal.test"} {
+		if IsPublicSuffix(dom) {
+			t.Errorf("IsPublicSuffix(%q) = true, want false", dom)
+		}
+		if _, err := ParseRule(2, "task_allow", ActionAllow, KindSuffixDomain, "*."+dom, ""); err != nil {
+			t.Errorf("ParseRule(suffix_domain, *.%s) unexpected error: %v", dom, err)
+		}
+	}
+}
+
+func TestNormalizeURLMapsWSAndWSS(t *testing.T) {
+	cases := []struct {
+		in      string
+		scheme  string
+		port    uint16
+		normURL string
+	}{
+		{"ws://example.com/chat", "http", 80, "http://example.com/chat"},
+		{"ws://example.com:80/chat", "http", 80, "http://example.com/chat"},
+		{"ws://example.com:8080/chat", "http", 8080, "http://example.com:8080/chat"},
+		{"wss://example.com/ws", "https", 443, "https://example.com/ws"},
+		{"wss://example.com:443/ws", "https", 443, "https://example.com/ws"},
+		{"wss://127.0.0.1:8443/ws?a=1", "https", 8443, "https://127.0.0.1:8443/ws?a=1"},
+	}
+	for _, tc := range cases {
+		got, err := NormalizeURL(tc.in)
+		if err != nil {
+			t.Fatalf("NormalizeURL(%q) error: %v", tc.in, err)
+		}
+		if got.Scheme != tc.scheme || got.Port != tc.port || got.NormURL != tc.normURL {
+			t.Fatalf("NormalizeURL(%q) = %+v, want scheme=%q port=%d normURL=%q", tc.in, got, tc.scheme, tc.port, tc.normURL)
+		}
+	}
+}

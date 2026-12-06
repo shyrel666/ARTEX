@@ -46,10 +46,14 @@ type ScopeRule struct {
 }
 
 func normalizeCompanyScopeSource(source string) string {
-	if strings.TrimSpace(source) == "agent" {
+	switch strings.ToLower(strings.TrimSpace(source)) {
+	case "agent":
 		return "agent"
+	case "sync", "scopesentry":
+		return "sync"
+	default:
+		return "manual"
 	}
-	return "manual"
 }
 
 // CompanyStore operates on the companies + company_scope tables.

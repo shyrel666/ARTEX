@@ -137,8 +137,9 @@ func tokenize(s string) ([]tok, error) {
 //   atom     = FIELD | BARE | '(' expr ')'
 
 const (
-	dslMaxLen   = 4096
-	dslMaxDepth = 32
+	dslMaxLen         = 4096
+	dslMaxDepth       = 32
+	MaxAssetLookupIDs = 100
 )
 
 type dslParser struct {
@@ -242,11 +243,11 @@ func (p *dslParser) parseAtom() (*astNode, error) {
 // Operators: AND OR (case-insensitive), parentheses for grouping.
 // AND binds tighter than OR.
 func ParseDSL(s string) (*astNode, error) {
-	if strings.TrimSpace(s) == "" {
-		return nil, nil
-	}
 	if len(s) > dslMaxLen {
 		return nil, fmt.Errorf("DSL 查询过长（最多 %d 字节）", dslMaxLen)
+	}
+	if strings.TrimSpace(s) == "" {
+		return nil, nil
 	}
 	tokens, err := tokenize(s)
 	if err != nil {
@@ -638,6 +639,9 @@ func (s *AssetStore) QueryDSLInScope(dsl, typ string, taskID int64, limit, offse
 // assets by id. taskID<=0 (non-task contexts) falls back to the global GetByIDs.
 // Out-of-scope ids are silently dropped from the result (not an error).
 func (s *AssetStore) GetByIDsInScope(taskID int64, ids []int64) ([]*Asset, error) {
+	if len(ids) > MaxAssetLookupIDs {
+		return nil, fmt.Errorf("ids 数量过多（最多 %d 个）", MaxAssetLookupIDs)
+	}
 	if taskID <= 0 {
 		return s.GetByIDs(ids)
 	}

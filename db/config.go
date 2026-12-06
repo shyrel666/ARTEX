@@ -985,6 +985,43 @@ func updateMCP(ctx context.Context, q configRowQueryer, id int64, m *MCPServer) 
 		m.Name, m.Transport, m.Command, args, env, m.URL, m.Enabled, m.Insecure, m.AllowInStrictScope, m.TimeoutSeconds, id).Scan(&id)
 }
 
+func mcpArgsEqual(a, b json.RawMessage) bool {
+	var sa, sb []string
+	_ = json.Unmarshal(a, &sa)
+	_ = json.Unmarshal(b, &sb)
+	if len(sa) != len(sb) {
+		return false
+	}
+	for i := range sa {
+		if sa[i] != sb[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func mcpTargetChanged(before, after *MCPServer) bool {
+	if before == nil || after == nil {
+		return false
+	}
+	if before.Transport != after.Transport {
+		return true
+	}
+	if strings.TrimSpace(before.URL) != strings.TrimSpace(after.URL) {
+		return true
+	}
+	if strings.TrimSpace(before.Command) != strings.TrimSpace(after.Command) {
+		return true
+	}
+	if after.Transport == "stdio" && !mcpArgsEqual(before.Args, after.Args) {
+		return true
+	}
+	if after.Transport != "stdio" && !before.Insecure && after.Insecure {
+		return true
+	}
+	return false
+}
+
 // PatchMCP reads and updates an existing row under a single row lock.
 func (d *DB) PatchMCP(ctx context.Context, id int64, patch func(*MCPServer) error) error {
 	if id <= 0 {
@@ -999,8 +1036,13 @@ func (d *DB) PatchMCP(ctx context.Context, id int64, patch func(*MCPServer) erro
 	if err != nil {
 		return err
 	}
+	before := *m
 	if err := patch(m); err != nil {
 		return err
+	}
+	// Defense-in-depth: changing transport/target via partial patch revokes strict-scope approval.
+	if before.AllowInStrictScope && m.AllowInStrictScope && mcpTargetChanged(&before, m) {
+		m.AllowInStrictScope = false
 	}
 	if err := updateMCP(ctx, tx, id, m); err != nil {
 		return err

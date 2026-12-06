@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"mime/multipart"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -96,19 +98,12 @@ func (s *Server) chatUpload(w http.ResponseWriter, r *http.Request) {
 	}
 	out := make([]chatAttachment, 0, len(files))
 	for _, hdr := range files {
-		name := filepath.Base(hdr.Filename) // strip any path component
+		name := filepath.Base(strings.ReplaceAll(hdr.Filename, "\\", "/")) // strip any path component
 		if name == "" || name == "." || name == ".." || strings.ContainsAny(name, `/\`) {
 			continue
 		}
-		dest, err := uniqueUploadPath(dir, name)
+		dest, err := saveUniqueUpload(hdr, dir, name, maxUploadNameTries)
 		if err != nil {
-			writeErr(w, 500, "保存失败: "+err.Error())
-			return
-		}
-		createExcl := func(p string) (*os.File, error) {
-			return os.OpenFile(p, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-		}
-		if err := saveUpload(hdr, dest, createExcl); err != nil {
 			writeErr(w, 500, "保存失败: "+err.Error())
 			return
 		}
@@ -116,6 +111,54 @@ func (s *Server) chatUpload(w http.ResponseWriter, r *http.Request) {
 		out = append(out, chatAttachment{Name: base, Path: "uploads/" + base, Size: hdr.Size, Abs: dest})
 	}
 	writeJSON(w, 200, map[string]any{"attachments": out})
+}
+
+// saveUniqueUpload combines unique filename suffixing and O_CREATE|O_EXCL file
+// creation inside a single bounded loop so concurrent uploads with the same
+// filename never race into a spurious EEXIST 500 or clobber existing entries.
+func saveUniqueUpload(hdr *multipart.FileHeader, dir, name string, maxTries int) (string, error) {
+	src, err := hdr.Open()
+	if err != nil {
+		return "", err
+	}
+	defer src.Close()
+	out, dest, err := createUniqueUploadFile(dir, name, maxTries)
+	if err != nil {
+		return "", err
+	}
+	_, copyErr := io.Copy(out, src)
+	closeErr := out.Close()
+	if err := errors.Join(copyErr, closeErr); err != nil {
+		_ = os.Remove(dest)
+		return "", err
+	}
+	return dest, nil
+}
+
+func createUniqueUploadFile(dir, name string, maxTries int) (*os.File, string, error) {
+	ext := filepath.Ext(name)
+	stem := strings.TrimSuffix(name, ext)
+	for i := 0; i <= maxTries; i++ {
+		candName := name
+		if i > 0 {
+			candName = fmt.Sprintf("%s-%d%s", stem, i, ext)
+		}
+		cand := filepath.Join(dir, candName)
+		if _, ok, err := uploadPathFree(cand); err != nil {
+			return nil, "", err
+		} else if !ok {
+			continue
+		}
+		f, err := os.OpenFile(cand, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+		if err == nil {
+			return f, cand, nil
+		}
+		if errors.Is(err, os.ErrExist) {
+			continue
+		}
+		return nil, "", err
+	}
+	return nil, "", fmt.Errorf("无法为上传文件 %q 分配可用文件名（超过 %d 次冲突）", name, maxTries)
 }
 
 // uniqueUploadPath returns dir/name, or dir/name-1, dir/name-2… when it already exists,

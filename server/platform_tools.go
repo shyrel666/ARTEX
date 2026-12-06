@@ -436,6 +436,8 @@ func applyMCPPatch(existing *db.MCPServer, in json.RawMessage, fields map[string
 	if err := json.Unmarshal(in, existing); err != nil {
 		return err
 	}
+	// Agent-driven update_mcp can never escalate allow_in_strict_scope.
+	existing.AllowInStrictScope = before.AllowInStrictScope
 	if fields["timeout_seconds"] != nil {
 		if existing.TimeoutSeconds != 0 && (existing.TimeoutSeconds < db.MinMCPTimeoutSeconds || existing.TimeoutSeconds > db.MaxMCPTimeoutSeconds) {
 			return fmt.Errorf("timeout_seconds 必须为 0 或在 %d-%d 秒之间", db.MinMCPTimeoutSeconds, db.MaxMCPTimeoutSeconds)
@@ -457,9 +459,16 @@ func applyMCPPatch(existing *db.MCPServer, in json.RawMessage, fields map[string
 	}
 	argsChanged := existing.Transport == "stdio" && fields["args"] != nil && !slices.Equal(previousArgs, jsonStrSlice(existing.Args))
 	tlsDowngrade := existing.Transport != "stdio" && !before.Insecure && existing.Insecure
-	if before.Transport == existing.Transport && before.Command == existing.Command && before.URL == existing.URL && !argsChanged && !tlsDowngrade {
+	targetChanged := before.Transport != existing.Transport ||
+		strings.TrimSpace(before.Command) != strings.TrimSpace(existing.Command) ||
+		strings.TrimSpace(before.URL) != strings.TrimSpace(existing.URL) ||
+		argsChanged || tlsDowngrade
+	if !targetChanged {
 		return nil
 	}
+	// Any modification to transport or target address/command/args revokes
+	// prior operator strict-scope approval until re-approved in the UI.
+	existing.AllowInStrictScope = false
 	boundaryChanged := before.Transport != existing.Transport
 	switch existing.Transport {
 	case "stdio":

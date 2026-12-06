@@ -10,7 +10,6 @@ import (
 	"io"
 	"log"
 	"net/http"
-	"net/url"
 	"os"
 	"path"
 	"path/filepath"
@@ -25,6 +24,7 @@ import (
 
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/traffic"
 	"github.com/Autumn-27/norma/llm"
 	"github.com/Autumn-27/norma/skill"
 )
@@ -1793,10 +1793,6 @@ func (s *Server) pgListProfiles(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) pgSaveProfile(w http.ResponseWriter, r *http.Request) {
-	pg := s.pg(w)
-	if pg == nil {
-		return
-	}
 	// APIKey has json:"-" on db.LLMProfile so it is never leaked to the UI on
 	// read; accept it here via a sibling field for create/update. Streaming is a
 	// *bool shadowing the embedded json:"streaming": an absent field must default
@@ -1812,8 +1808,25 @@ func (s *Server) pgSaveProfile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	p := body.LLMProfile
-	p.APIKey = body.APIKey
+	p.APIKey = strings.TrimSpace(body.APIKey)
 	p.Streaming = body.Streaming == nil || *body.Streaming
+	if p.ID > 0 && p.APIKey == "" {
+		existing, err := s.lookupProfile(p.ID)
+		if err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+		if existing != nil && strings.TrimSpace(existing.APIKey) != "" {
+			if !sameLLMRoute(p.Format, p.BaseURL, p.Proxy, existing.Format, existing.BaseURL, existing.Proxy) {
+				writeErr(w, 400, storedLLMKeyWithheldMsg)
+				return
+			}
+		}
+	}
+	pg := s.pg(w)
+	if pg == nil {
+		return
+	}
 	// 输出上限:负数无意义,归零(= 不发送该字段)。字段名开关只有 Chat Completions
 	// 用得上——anthropic 与 openai-responses 各自定死了字段名,存下来只会误导后续读者,
 	// 故非 openai 格式一律清空。未知取值同样清空,避免把 DB CHECK 的报错甩给用户。
@@ -2068,14 +2081,22 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Build HTTP client with optional proxy.
+	// Build HTTP client with optional proxy and strict same-origin redirect policy
+	// so stored credentials (especially Anthropic's x-api-key) can never leak across origins.
 	transport := &http.Transport{}
 	if p := strings.TrimSpace(req.Proxy); p != "" {
-		if pu, err := url.Parse(p); err == nil {
-			transport.Proxy = http.ProxyURL(pu)
+		pu, err := traffic.ValidateProxyURL(p)
+		if err != nil {
+			writeJSON(w, 200, map[string]any{"ok": false, "error": err.Error()})
+			return
 		}
+		transport.Proxy = http.ProxyURL(pu)
 	}
-	client := &http.Client{Transport: transport, Timeout: 30 * time.Second}
+	client := &http.Client{
+		Transport:     transport,
+		Timeout:       30 * time.Second,
+		CheckRedirect: agent.CheckLLMRedirect,
+	}
 
 	// Try each candidate; return the first that yields a non-empty model list.
 	var lastErr string

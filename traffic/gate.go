@@ -88,6 +88,11 @@ type TaskGate struct {
 	// TLS requests can detect domain fronting / Host header drift.
 	connTarget sync.Map // connID(string) -> scope.Target
 
+	// localBlocked marks flows whose 403 response was synthesized locally by
+	// this TaskGate so Response() skips recording them without trusting any
+	// attacker-controlled upstream response header.
+	localBlocked sync.Map // *mproxy.Flow -> struct{}
+
 	closeOnce sync.Once
 	done      chan struct{}
 }
@@ -274,19 +279,54 @@ func (g *TaskGate) CACertPath() string {
 	return g.caCertPath
 }
 
-// Close shuts down the listener and waits for the background serve goroutine
-// to exit. Safe to call multiple times.
+// Close atomically switches the active policy to deny-all before shutting
+// down the listener, then waits for the background serve goroutine to exit.
+// Safe to call multiple times.
 func (g *TaskGate) Close() error {
 	var closeErr error
 	g.closeOnce.Do(func() {
+		g.UpdatePolicy(nil)
 		if g.proxy != nil {
 			closeErr = g.proxy.Close()
 		}
 		if g.done != nil {
 			<-g.done
 		}
+		g.localBlocked.Range(func(key, _ any) bool {
+			g.localBlocked.Delete(key)
+			return true
+		})
 	})
 	return closeErr
+}
+
+func (g *TaskGate) markLocalBlock(f *mproxy.Flow) {
+	if f == nil {
+		return
+	}
+	g.localBlocked.Store(f, struct{}{})
+	if done := f.Done(); done != nil {
+		gateDone := g.done
+		go func() {
+			if gateDone != nil {
+				select {
+				case <-done:
+				case <-gateDone:
+				}
+			} else {
+				<-done
+			}
+			g.localBlocked.Delete(f)
+		}()
+	}
+}
+
+func (g *TaskGate) consumeLocalBlock(f *mproxy.Flow) bool {
+	if f == nil {
+		return false
+	}
+	_, ok := g.localBlocked.LoadAndDelete(f)
+	return ok
 }
 
 func (g *TaskGate) upstreamURL() *url.URL {
@@ -492,7 +532,9 @@ func targetFromProxyReq(req *http.Request) (scope.Target, error) {
 		return scope.NormalizeURL(req.URL.String())
 	}
 	scheme := "http"
-	if req.TLS != nil {
+	if req.URL != nil && strings.TrimSpace(req.URL.Scheme) != "" {
+		scheme = strings.ToLower(strings.TrimSpace(req.URL.Scheme))
+	} else if req.TLS != nil {
 		scheme = "https"
 	}
 	host := req.Host
@@ -603,25 +645,6 @@ func (s *gateSink) Requestheaders(f *mproxy.Flow) {
 	}
 
 	connID := f.ConnContext.ClientConn.Id.String()
-	if f.Request.Method == http.MethodConnect {
-		connectHost := ""
-		if rawReq != nil {
-			connectHost = rawReq.Host
-		}
-		if strings.TrimSpace(connectHost) == "" && f.Request.URL != nil {
-			connectHost = f.Request.URL.Host
-		}
-		if ct, err := scope.NormalizeHostPort(connectHost, "https"); err == nil {
-			s.g.connTarget.Store(connID, ct)
-		}
-		return
-	}
-
-	// Preserve plain-HTTP keep-alive socket isolation across distinct hosts.
-	if f.Request.URL != nil && otherUpstream(f) {
-		f.UseSeparateClient = true
-	}
-
 	stage := "inner_request"
 	if isWebSocketUpgrade(f.Request.Header) {
 		stage = "inner_ws"
@@ -636,7 +659,45 @@ func (s *gateSink) Requestheaders(f *mproxy.Flow) {
 			targetStr = f.Request.URL.String()
 		}
 		s.g.emitBlock(stage, f.Request.Method, targetStr, rawHost, nil, dec)
+		s.g.markLocalBlock(f)
 		f.Response = scopeBlockedFlowResponse(dec)
+	}
+
+	if f.Request.Method == http.MethodConnect {
+		// Only register connTarget on the first outer CONNECT. Reject nested
+		// CONNECT requests inside an established TLS tunnel or repeated CONNECT
+		// attempts on the same client connection.
+		if f.ConnContext.ClientConn.Tls {
+			block(scope.Decision{
+				Allowed: false,
+				Code:    "deny_invalid_host",
+				Reason:  "TLS 隧道内禁止嵌套 CONNECT 请求",
+			})
+			return
+		}
+		connectHost := rawHost
+		if connectHost == "" && f.Request.URL != nil {
+			connectHost = f.Request.URL.Host
+		}
+		ct, err := scope.NormalizeHostPort(connectHost, "https")
+		if err != nil {
+			block(scope.Decision{Allowed: false, Code: hostErrorCode(err), Reason: err.Error()})
+			return
+		}
+		if _, existed := s.g.connTarget.LoadOrStore(connID, ct); existed {
+			block(scope.Decision{
+				Allowed: false,
+				Code:    "deny_host_mismatch",
+				Reason:  "同一连接禁止重复或嵌套 CONNECT 请求",
+			})
+			return
+		}
+		return
+	}
+
+	// Preserve plain-HTTP keep-alive socket isolation across distinct hosts.
+	if f.Request.URL != nil && otherUpstream(f) {
+		f.UseSeparateClient = true
 	}
 
 	if f.Request.URL == nil {
@@ -644,13 +705,23 @@ func (s *gateSink) Requestheaders(f *mproxy.Flow) {
 		return
 	}
 
-	scheme := strings.ToLower(strings.TrimSpace(f.Request.URL.Scheme))
-	if scheme == "" {
-		if f.ConnContext.ClientConn.Tls {
+	origScheme := strings.ToLower(strings.TrimSpace(f.Request.URL.Scheme))
+	scheme := origScheme
+	if f.ConnContext.ClientConn.Tls {
+		switch scheme {
+		case "":
 			scheme = "https"
-		} else {
-			scheme = "http"
+		case "https", "wss":
+		default:
+			block(scope.Decision{
+				Allowed: false,
+				Code:    "deny_invalid_host",
+				Reason:  fmt.Sprintf("TLS 隧道内禁止显式非 HTTPS 协议 %q", origScheme),
+			})
+			return
 		}
+	} else if scheme == "" {
+		scheme = "http"
 	}
 	uCopy := *f.Request.URL
 	uCopy.Scheme = scheme
@@ -684,40 +755,48 @@ func (s *gateSink) Requestheaders(f *mproxy.Flow) {
 	}
 
 	// Enforce inner Host == CONNECT target inside TLS tunnels to block domain
-	// fronting and virtual-host pivots across CDNs.
+	// fronting and virtual-host pivots across CDNs. Fail closed if connTarget
+	// binding is missing.
 	if f.ConnContext.ClientConn.Tls {
-		if v, ok := s.g.connTarget.Load(connID); ok {
-			ct := v.(scope.Target)
-			if urlTarget.Host != ct.Host || (urlExplicitPort && urlTarget.Port != ct.Port) {
-				block(scope.Decision{
-					Allowed: false,
-					Code:    "deny_host_mismatch",
-					Reason:  fmt.Sprintf("TLS 隧道内层主机(%s)与 CONNECT 目标(%s:%d)不一致，已拒绝（防止域前置越界）", uCopy.Host, ct.Host, ct.Port),
-				})
-				return
+		v, ok := s.g.connTarget.Load(connID)
+		if !ok {
+			block(scope.Decision{
+				Allowed: false,
+				Code:    "deny_host_mismatch",
+				Reason:  "TLS 隧道缺少 CONNECT 目标绑定，已拒绝（fail-closed）",
+			})
+			return
+		}
+		ct := v.(scope.Target)
+		if urlTarget.Host != ct.Host || (urlExplicitPort && urlTarget.Port != ct.Port) {
+			block(scope.Decision{
+				Allowed: false,
+				Code:    "deny_host_mismatch",
+				Reason:  fmt.Sprintf("TLS 隧道内层主机(%s)与 CONNECT 目标(%s:%d)不一致，已拒绝（防止域前置越界）", uCopy.Host, ct.Host, ct.Port),
+			})
+			return
+		}
+		if rawHost != "" && (hdrTarget.Host != ct.Host || (hdrExplicitPort && hdrTarget.Port != ct.Port)) {
+			block(scope.Decision{
+				Allowed: false,
+				Code:    "deny_host_mismatch",
+				Reason:  fmt.Sprintf("TLS 隧道内层 Host 头(%s)与 CONNECT 目标(%s:%d)不一致，已拒绝（防止域前置越界）", rawHost, ct.Host, ct.Port),
+			})
+			return
+		}
+		// If the inner request omitted an explicit port on a non-default CONNECT
+		// port, re-normalize with the actual connected tunnel port so both Port
+		// and NormURL reflect the real destination (e.g. exact_url block rules).
+		if !urlExplicitPort && ct.Port > 0 && urlTarget.Port != ct.Port {
+			hostPart := ct.Host
+			if ct.IP.IsValid() && ct.IP.Is6() {
+				hostPart = "[" + ct.Host + "]"
 			}
-			if rawHost != "" && (hdrTarget.Host != ct.Host || (hdrExplicitPort && hdrTarget.Port != ct.Port)) {
-				block(scope.Decision{
-					Allowed: false,
-					Code:    "deny_host_mismatch",
-					Reason:  fmt.Sprintf("TLS 隧道内层 Host 头(%s)与 CONNECT 目标(%s:%d)不一致，已拒绝（防止域前置越界）", rawHost, ct.Host, ct.Port),
-				})
-				return
-			}
-			// If the inner request omitted an explicit port on a non-default CONNECT
-			// port, re-normalize with the actual connected tunnel port so both Port
-			// and NormURL reflect the real destination (e.g. exact_url block rules).
-			if !urlExplicitPort && ct.Port > 0 && urlTarget.Port != ct.Port {
-				hostPart := ct.Host
-				if ct.IP.IsValid() && ct.IP.Is6() {
-					hostPart = "[" + ct.Host + "]"
-				}
-				uCopy.Host = fmt.Sprintf("%s:%d", hostPart, ct.Port)
-				if reNorm, rerr := scope.NormalizeURL(uCopy.String()); rerr == nil {
-					urlTarget = reNorm
-				} else {
-					urlTarget.Port = ct.Port
-				}
+			uCopy.Host = fmt.Sprintf("%s:%d", hostPart, ct.Port)
+			if reNorm, rerr := scope.NormalizeURL(uCopy.String()); rerr == nil {
+				urlTarget = reNorm
+			} else {
+				urlTarget.Port = ct.Port
 			}
 		}
 	}
@@ -759,7 +838,7 @@ func (s *gateSink) Response(f *mproxy.Flow) {
 	if f == nil || f.Request == nil || f.Response == nil {
 		return
 	}
-	if f.Response.Header.Get("X-Artex-Scope-Block") == "1" {
+	if s.g.consumeLocalBlock(f) {
 		return
 	}
 	if s.g.recorder != nil && s.g.recordEnabled != nil && s.g.recordEnabled() {
@@ -769,4 +848,8 @@ func (s *gateSink) Response(f *mproxy.Flow) {
 
 // RequestError deliberately does NOT call maybePassthrough: strict TaskGate
 // never degrades a host to uninspected transparent tunneling.
-func (s *gateSink) RequestError(_ *mproxy.Flow, _ error) {}
+func (s *gateSink) RequestError(f *mproxy.Flow, _ error) {
+	if f != nil {
+		s.g.localBlocked.Delete(f)
+	}
+}

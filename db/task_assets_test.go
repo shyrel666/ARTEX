@@ -77,7 +77,7 @@ func TestRegisterTaskAssetScopesCreatesAssetsAndPersistsTextScope(t *testing.T) 
 		t.Fatalf("invalid CIDR error=%v", err)
 	}
 	var rollbackAssets int
-	if err := d.QueryRow(`SELECT count(*) FROM assets WHERE type='root_domain' AND domain=$1`, rollbackDomain).Scan(&rollbackAssets); err != nil {
+	if err := d.QueryRow(`SELECT count(*) FROM assets WHERE type IN ('root_domain','subdomain') AND domain=$1`, rollbackDomain).Scan(&rollbackAssets); err != nil {
 		t.Fatal(err)
 	}
 	if rollbackAssets != 0 {
@@ -194,5 +194,25 @@ func TestIntentAssetsIncludesDirectSourceProvenance(t *testing.T) {
 	}
 	if assets[0].Source != "agent" || assets[0].SourceSummary == "" || assets[0].SourceNodeID == nil || *assets[0].SourceNodeID != intentID {
 		t.Fatalf("unexpected intent provenance: %+v", assets[0])
+	}
+}
+
+func TestClassifyDomainScopeKindAndSubdomainNotRoot(t *testing.T) {
+	cases := []struct {
+		domain string
+		want   string
+	}{
+		{"example.com", "root_domain"},
+		{"api.example.com", "subdomain"},
+		{"a.b.example.com", "subdomain"},
+		{"example.co.uk", "root_domain"},
+		{"sub.example.co.uk", "subdomain"},
+		{"app.github.io", "root_domain"},
+		{"sub.app.github.io", "subdomain"},
+	}
+	for _, tc := range cases {
+		if got := ClassifyDomainScopeKind(tc.domain); got != tc.want {
+			t.Errorf("ClassifyDomainScopeKind(%q) = %q, want %q", tc.domain, got, tc.want)
+		}
 	}
 }

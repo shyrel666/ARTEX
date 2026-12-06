@@ -149,17 +149,19 @@ export function FindingsTab({ taskId }: { taskId: string }) {
 
   React.useEffect(() => {
     let active = true;
+    let seq = 0;
     const load = () => {
-      api
+      const current = ++seq;
+      return api
         .findings(taskId)
         .then((fs) => {
-          if (active) setFindings(fs);
+          if (active && current === seq) setFindings(fs);
         })
         .catch(() => {
           // Keep the last successful snapshot during transient refresh failures.
         });
     };
-    load();
+    void load();
     const stopPolling = setVisibleInterval(load, 3000);
     return () => {
       active = false;

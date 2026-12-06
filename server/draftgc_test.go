@@ -2,12 +2,17 @@ package server
 
 import (
 	"context"
+	"database/sql"
+	"database/sql/driver"
+	"errors"
+	"io"
 	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -564,4 +569,199 @@ func TestDraftGCRechecksModTimeBeforeDelete(t *testing.T) {
 	assertPathExists(t, touchedDir)
 	assertPathExists(t, filepath.Join(touchedDir, "uploads", "new.apk"))
 	assertPathMissing(t, staleDir)
+}
+
+func TestDraftGCProtectsTemplatesGoalsAndMixedSeparators(t *testing.T) {
+	m := openRouteTestManager(t)
+	now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
+	oldTime := now.Add(-96 * time.Hour)
+
+	taskGoalDir := createDraftFixture(t, m.dir, "task_goal_1", map[string]string{"uploads/a.apk": "1"}, oldTime)
+	archGoalDir := createDraftFixture(t, m.dir, "arch_goal_2", map[string]string{"uploads/b.apk": "2"}, oldTime)
+	tmplDescDir := createDraftFixture(t, m.dir, "tmpl_desc_3", map[string]string{"uploads/c.apk": "3"}, oldTime)
+	tmplGoalDir := createDraftFixture(t, m.dir, "tmpl_goal_4", map[string]string{"uploads/d.apk": "4"}, oldTime)
+	mixedWinSlashDir := createDraftFixture(t, m.dir, "mixed_win_slash_5", map[string]string{"uploads/e.apk": "5"}, oldTime)
+	mixedSlashWinDir := createDraftFixture(t, m.dir, "mixed_slash_win_6", map[string]string{"uploads/f.apk": "6"}, oldTime)
+	mixedJSONSlashDir := createDraftFixture(t, m.dir, "mixed_json_slash_7", map[string]string{"uploads/g.apk": "7"}, oldTime)
+	orphanDir := createDraftFixture(t, m.dir, "orphan_goal_8", map[string]string{"uploads/h.apk": "8"}, oldTime)
+
+	// Task goal references draft (description does not).
+	if _, err := m.pg.CreateTask("plain task description", "verify /var/lib/artex/drafts/task_goal_1/uploads/a.apk", nil, 0, 0); err != nil {
+		t.Fatal(err)
+	}
+	// Task description with mixed Windows/POSIX separators.
+	if _, err := m.pg.CreateTask(
+		`Inspect D:\artex\drafts\mixed_win_slash_5/uploads/e.apk and D:/artex/drafts/mixed_slash_win_6\uploads\f.apk`,
+		"mixed sep check", nil, 0, 0,
+	); err != nil {
+		t.Fatal(err)
+	}
+	// Archived task goal references draft (task_description does not).
+	archTask, err := m.pg.CreateTask("plain desc", "plain goal", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.pg.Exec(`
+INSERT INTO task_archives(task_id, state, task_name, task_description, task_goal)
+VALUES ($1, 'ready', 'arch-goal', 'plain archived desc', $2)`,
+		archTask.ID, `Goal refs X:\data\drafts\arch_goal_2\uploads\b.apk`); err != nil {
+		t.Fatal(err)
+	}
+	// Task template description and goal reference drafts.
+	if _, err := m.pg.CreateTaskTemplate(db.TaskTemplateInput{
+		Name:        "draft-protected-template",
+		Description: "Template desc /data/drafts/tmpl_desc_3/uploads/c.apk",
+		Goal:        `Template goal D:\data\drafts\tmpl_goal_4\uploads\d.apk`,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Conversation detail with JSON-escaped backslash + forward slash mix.
+	conv, err := m.pg.CreateConversation("pentest", "mixed json", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.pg.AppendConvActivity(conv.ID, db.Activity{
+		Worker:  "user",
+		Kind:    "user",
+		Summary: "mixed json ref",
+		Detail:  `{"path":"D:\\artex\\drafts\\mixed_json_slash_7/uploads/g.apk"}`,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	removed, err := sweepStaleDrafts(t.Context(), m.dir, m.pg, now, draftGCTTL)
+	if err != nil {
+		t.Fatalf("sweepStaleDrafts failed: %v", err)
+	}
+	if removed != 1 {
+		t.Fatalf("removed = %d, want 1", removed)
+	}
+	for _, kept := range []string{
+		taskGoalDir,
+		archGoalDir,
+		tmplDescDir,
+		tmplGoalDir,
+		mixedWinSlashDir,
+		mixedSlashWinDir,
+		mixedJSONSlashDir,
+	} {
+		assertPathExists(t, kept)
+	}
+	assertPathMissing(t, orphanDir)
+}
+
+type draftGCFakeDriver struct{}
+type draftGCFakeConn struct{}
+type draftGCFakeRows struct {
+	rows []string
+	idx  int
+}
+
+var (
+	registerDraftGCFakeDriverOnce sync.Once
+	draftGCFakeMu                 sync.Mutex
+	draftGCFakeLastQuery          string
+	draftGCFakeReturnRows         []string
+)
+
+func (draftGCFakeDriver) Open(string) (driver.Conn, error)  { return draftGCFakeConn{}, nil }
+func (draftGCFakeConn) Prepare(string) (driver.Stmt, error) { return nil, errors.New("unused") }
+func (draftGCFakeConn) Close() error                        { return nil }
+func (draftGCFakeConn) Begin() (driver.Tx, error)           { return nil, errors.New("unused") }
+func (draftGCFakeConn) QueryContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Rows, error) {
+	draftGCFakeMu.Lock()
+	draftGCFakeLastQuery = query
+	cp := append([]string(nil), draftGCFakeReturnRows...)
+	draftGCFakeMu.Unlock()
+	return &draftGCFakeRows{rows: cp}, nil
+}
+
+func (r *draftGCFakeRows) Columns() []string { return []string{"txt"} }
+func (r *draftGCFakeRows) Close() error      { return nil }
+func (r *draftGCFakeRows) Next(dest []driver.Value) error {
+	if r.idx >= len(r.rows) {
+		return io.EOF
+	}
+	dest[0] = r.rows[r.idx]
+	r.idx++
+	return nil
+}
+
+func TestDraftGCOfflineMixedSeparatorsAndQueryCoverage(t *testing.T) {
+	// 1. Direct collectDraftRefs mixed-separator verification.
+	want := map[string]struct{}{
+		"posix_1":      {},
+		"win_2":        {},
+		"json_3":       {},
+		"win_slash_4":  {},
+		"slash_win_5":  {},
+		"json_slash_6": {},
+		"slash_json_7": {},
+		"prefix_1":     {},
+		"unmatched_9":  {},
+	}
+	found := map[string]struct{}{}
+	sample := strings.Join([]string{
+		"/var/data/drafts/posix_1/uploads/a.apk",
+		`D:\data\drafts\win_2\uploads\b.apk`,
+		`{"abs":"D:\\data\\drafts\\json_3\\uploads\\c.apk"}`,
+		`D:\data\drafts\win_slash_4/uploads/d.apk`,
+		`D:/data/drafts/slash_win_5\uploads\e.apk`,
+		`{"abs":"D:\\data\\drafts\\json_slash_6/uploads/f.apk"}`,
+		`{"abs":"D:/data/drafts/slash_json_7\\uploads\\g.apk"}`,
+		"/var/data/drafts/prefix_10/uploads/h.apk",
+	}, "\n")
+	collectDraftRefs(sample, want, found)
+
+	for _, id := range []string{"posix_1", "win_2", "json_3", "win_slash_4", "slash_win_5", "json_slash_6", "slash_json_7"} {
+		if _, ok := found[id]; !ok {
+			t.Fatalf("collectDraftRefs missed %q (found=%v)", id, found)
+		}
+	}
+	for _, id := range []string{"prefix_1", "unmatched_9"} {
+		if _, ok := found[id]; ok {
+			t.Fatalf("collectDraftRefs falsely matched %q", id)
+		}
+	}
+
+	// 2. Verify findReferencedDraftIDs SQL scans tasks.goal, task_archives.task_goal, and task_templates.
+	registerDraftGCFakeDriverOnce.Do(func() {
+		sql.Register("artex_test_draftgc_fake", draftGCFakeDriver{})
+	})
+	rawDB, err := sql.Open("artex_test_draftgc_fake", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rawDB.Close()
+
+	draftGCFakeMu.Lock()
+	draftGCFakeLastQuery = ""
+	draftGCFakeReturnRows = []string{
+		`template goal D:\data\drafts\tmpl_ref_1/uploads/x.apk`,
+	}
+	draftGCFakeMu.Unlock()
+
+	pg := &db.DB{DB: rawDB}
+	refs, err := findReferencedDraftIDs(t.Context(), pg, []draftCandidate{
+		{id: "tmpl_ref_1"},
+		{id: "orphan_2"},
+	})
+	if err != nil {
+		t.Fatalf("findReferencedDraftIDs: %v", err)
+	}
+	if _, ok := refs["tmpl_ref_1"]; !ok {
+		t.Fatalf("expected tmpl_ref_1 to be referenced, got %v", refs)
+	}
+	if _, ok := refs["orphan_2"]; ok {
+		t.Fatalf("orphan_2 should not be referenced, got %v", refs)
+	}
+
+	draftGCFakeMu.Lock()
+	q := strings.ToLower(draftGCFakeLastQuery)
+	draftGCFakeMu.Unlock()
+	for _, fragment := range []string{"from tasks", "goal", "from task_archives", "task_goal", "from task_templates", "from conversation_activities"} {
+		if !strings.Contains(q, fragment) {
+			t.Fatalf("findReferencedDraftIDs SQL missing %q:\n%s", fragment, q)
+		}
+	}
 }

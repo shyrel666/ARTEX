@@ -107,7 +107,10 @@ func (s *Server) taskInterceptCreateRule(w http.ResponseWriter, r *http.Request)
 		writeErr(w, 500, err.Error())
 		return
 	}
-	_ = s.m.RefreshTaskGatePolicy(taskID)
+	if err := s.m.RefreshTaskGatePolicy(taskID); err != nil {
+		writeErr(w, 500, "规则已创建，但刷新门禁代理策略失败（门禁已切为全拒绝）: "+err.Error())
+		return
+	}
 	writeJSON(w, 200, rule)
 }
 
@@ -140,7 +143,10 @@ func (s *Server) taskInterceptUpdateRule(w http.ResponseWriter, r *http.Request)
 		writeErr(w, 500, err.Error())
 		return
 	}
-	_ = s.m.RefreshTaskGatePolicy(taskID)
+	if err := s.m.RefreshTaskGatePolicy(taskID); err != nil {
+		writeErr(w, 500, "规则已创建，但刷新门禁代理策略失败（门禁已切为全拒绝）: "+err.Error())
+		return
+	}
 	writeJSON(w, 200, rule)
 }
 
@@ -164,7 +170,10 @@ func (s *Server) taskInterceptDeleteRule(w http.ResponseWriter, r *http.Request)
 		writeErr(w, 500, err.Error())
 		return
 	}
-	_ = s.m.RefreshTaskGatePolicy(taskID)
+	if err := s.m.RefreshTaskGatePolicy(taskID); err != nil {
+		writeErr(w, 500, "规则已删除，但刷新门禁代理策略失败（门禁已切为全拒绝）: "+err.Error())
+		return
+	}
 	writeJSON(w, 200, map[string]any{"deleted": deleted})
 }
 
@@ -194,6 +203,9 @@ func (s *Server) taskInterceptToggleRule(w http.ResponseWriter, r *http.Request)
 		writeErr(w, 500, err.Error())
 		return
 	}
-	_ = s.m.RefreshTaskGatePolicy(taskID)
+	if err := s.m.RefreshTaskGatePolicy(taskID); err != nil {
+		writeErr(w, 500, "规则状态已更新，但刷新门禁代理策略失败（门禁已切为全拒绝）: "+err.Error())
+		return
+	}
 	writeJSON(w, 200, map[string]any{"ok": true, "enabled": req.Enabled})
 }

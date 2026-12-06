@@ -54,7 +54,10 @@ func (s *Server) attachTaskAssets(w http.ResponseWriter, r *http.Request) {
 			writeTaskAssetError(w, err)
 			return
 		}
-		_ = s.m.RefreshTaskGatePolicy(taskID)
+		if err := s.m.RefreshTaskGatePolicy(taskID); err != nil {
+			writeErr(w, http.StatusInternalServerError, "任务范围已更新，但刷新门禁代理策略失败（门禁已切为全拒绝）: "+err.Error())
+			return
+		}
 		task.Notify()
 		writeJSON(w, http.StatusOK, mutation)
 		return

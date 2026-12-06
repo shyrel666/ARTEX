@@ -261,9 +261,10 @@ type Manager struct {
 	// injected into agent bash env / WebFetch directly. See ProxyAddr.
 	globalProxy string
 
-	gateMu  sync.Mutex
-	gates   map[int64]*traffic.TaskGate // key = PG task_id（仅严格模式活跃任务）
-	gateVer atomic.Uint64               // 全局单调策略版本号
+	gateMu     sync.Mutex
+	gates      map[int64]*traffic.TaskGate // key = PG task_id（仅严格模式活跃任务）
+	gateTaskMu map[int64]*sync.Mutex       // per-task serialization for Ensure/Refresh/Close
+	gateVer    atomic.Uint64               // 全局单调策略版本号
 }
 
 // Settings keys the UI toggles at runtime.

@@ -169,6 +169,17 @@ func splitCIDRPatternPort(raw string) (cidrPart, portPart string, err error) {
 	return s, "", nil
 }
 
+// IsPublicSuffix reports whether normalized domain dom is a public suffix
+// (covering both ICANN and private sections of the Public Suffix List, such as
+// co.uk, github.io, and appspot.com) or a single-label hostname.
+func IsPublicSuffix(dom string) bool {
+	if dom == "" || !strings.Contains(dom, ".") {
+		return true
+	}
+	suf, _ := publicsuffix.PublicSuffix(dom)
+	return suf == dom
+}
+
 // ParseRule validates and compiles a single scope rule. It rejects wildcards in
 // exact_domain, public suffixes / malformed wildcards in suffix_domain, any
 // fuzzy_* kind when action == ActionAllow, and overly broad CIDRs when
@@ -246,8 +257,7 @@ func ParseRule(id int64, source string, action Action, kind RuleKind, pattern, n
 		if err != nil {
 			return Rule{}, fmt.Errorf("suffix_domain 域名部分无效：%w", err)
 		}
-		suf, icann := publicsuffix.PublicSuffix(dom)
-		if (icann && suf == dom) || !strings.Contains(dom, ".") {
+		if IsPublicSuffix(dom) {
 			return Rule{}, fmt.Errorf("suffix_domain 不能使用公共后缀或顶级域名：%s", p)
 		}
 		r.Domain = dom

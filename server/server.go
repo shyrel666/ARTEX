@@ -125,8 +125,10 @@ type Server struct {
 	// Explicit task chains use one task-scoped dynamic provider shared by goals,
 	// planner, workers, and the main agent. Bundles are stable; their runtime reads
 	// the persisted current profile at every new LLM call.
-	taskAgentMu sync.Mutex
-	taskAgents  map[string]*taskAgentBundle
+	taskAgentMu    sync.Mutex
+	taskAgents     map[string]*taskAgentBundle
+	taskAgentEpoch uint64
+	taskAgentGen   map[string]uint64
 
 	// Cold task archives run through one persistent FIFO worker. The buffered wake
 	// channel coalesces enqueue bursts; the database remains the source of truth.
@@ -332,7 +334,7 @@ func (s *Server) buildAgentHooks() *agent.Hooks {
 		},
 		ToolAugment:                  buildToolAugmentWithManager(pg, s.skillDir, s.hostTools, s.m),
 		FindingTrafficBindingEnabled: buildFindingTrafficBindingEnabled(pg),
-		ToolResolve:                  buildToolResolve(pg, s.m.Assets()),
+		ToolResolve:                  buildToolResolveWithManager(pg, s.m.Assets(), s.m),
 		ScopePolicyForTask:           s.m.TaskGatePolicy,
 	}
 }
@@ -1434,8 +1436,15 @@ func (s *Server) setLLM(w http.ResponseWriter, r *http.Request) {
 	}
 	if cfg.APIKey == "" {
 		s.cfgMu.Lock()
-		cfg.APIKey = s.llmCfg.APIKey // keep existing key if not re-entered
+		existing := s.llmCfg
 		s.cfgMu.Unlock()
+		if strings.TrimSpace(existing.APIKey) != "" {
+			if !sameLLMRoute(req.Provider, req.BaseURL, cfg.Proxy, existing.Provider(), existing.BaseURL, existing.Proxy) {
+				writeErr(w, 400, storedLLMKeyWithheldMsg)
+				return
+			}
+			cfg.APIKey = existing.APIKey // keep existing key only when route is unchanged
+		}
 	}
 	if cfg.APIKey == "" {
 		writeErr(w, 400, "api_key required")
@@ -1632,11 +1641,12 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "任务级拦截规则无效："+err.Error())
 		return
 	}
-	manualScopes, err := parseInitialManualScopes(req.ManualScopes)
+	manualScopes, portAllowRules, err := parseInitialManualScopes(req.ManualScopes)
 	if err != nil {
 		writeErr(w, 400, "初始人工白名单无效："+err.Error())
 		return
 	}
+	interceptRules = append(interceptRules, portAllowRules...)
 	strictScope := s.m.DefaultStrictScope()
 	if req.StrictScope != nil {
 		strictScope = *req.StrictScope
@@ -2008,7 +2018,10 @@ func (s *Server) taskScopeAdd(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err.Error())
 		return
 	}
-	_ = s.m.RefreshTaskGatePolicy(taskID)
+	if err := s.m.RefreshTaskGatePolicy(taskID); err != nil {
+		writeErr(w, 500, "范围已写入，但刷新门禁代理策略失败（门禁已切为全拒绝）: "+err.Error())
+		return
+	}
 	writeJSON(w, 200, ts)
 }
 
@@ -2038,7 +2051,10 @@ func (s *Server) taskScopeDelete(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "scope row not found")
 		return
 	}
-	_ = s.m.RefreshTaskGatePolicy(taskID)
+	if err := s.m.RefreshTaskGatePolicy(taskID); err != nil {
+		writeErr(w, 500, "范围已删除，但刷新门禁代理策略失败（门禁已切为全拒绝）: "+err.Error())
+		return
+	}
 	writeJSON(w, 200, map[string]bool{"ok": true})
 }
 
@@ -3496,6 +3512,7 @@ func (s *Server) settingsPayload() map[string]any {
 	return map[string]any{
 		"traffic_capture":          s.m.TrafficEnabled(),
 		"agent_traffic_binding":    s.m.pg.GetBool(settingAgentTrafficBinding, false),
+		"default_strict_scope":     s.m.DefaultStrictScope(),
 		"llm_record":               s.m.LLMRecordEnabled(),
 		"web_search_enabled":       on,
 		"web_search_backend":       backend,

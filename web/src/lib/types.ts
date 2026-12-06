@@ -921,6 +921,7 @@ export interface TrafficHost {
 export interface Settings {
   traffic_capture: boolean;
   agent_traffic_binding: boolean; // Agent 自动绑定流量证据，默认关闭；不影响人工绑定
+  default_strict_scope?: boolean; // 新建任务默认开启严格范围门禁
   llm_record: boolean; // LLM 录制开关（默认关）；关闭时不记录任何 LLM 调用
   // Web search. brave_key_set / tavily_key_set reflect whether a key is stored
   // (the values are never returned). On PUT, send the corresponding field to set/clear.
@@ -1188,6 +1189,8 @@ export interface MCPServer {
   url?: string;
   enabled: boolean;
   insecure?: boolean; // http: skip TLS cert verification (self-signed servers)
+  allow_in_strict_scope?: boolean; // allow remote HTTP/SSE MCP in strict_scope tasks
+  timeout_seconds?: number;
   tools?: string[]; // mcp_tools_cache (names only, for the count)
 }
 

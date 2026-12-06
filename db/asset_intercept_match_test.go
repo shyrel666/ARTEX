@@ -315,8 +315,12 @@ func TestStrictScopeSchemaMigrationsAndCompanySource(t *testing.T) {
 			t.Errorf("schema.sql missing expected idempotent migration snippet: %s", snippet)
 		}
 	}
-	if normalizeCompanyScopeSource("") != "manual" || normalizeCompanyScopeSource("manual") != "manual" || normalizeCompanyScopeSource("agent") != "agent" {
+	if normalizeCompanyScopeSource("") != "manual" || normalizeCompanyScopeSource("manual") != "manual" || normalizeCompanyScopeSource("agent") != "agent" ||
+		normalizeCompanyScopeSource("sync") != "sync" || normalizeCompanyScopeSource("scopesentry") != "sync" {
 		t.Fatal("unexpected normalizeCompanyScopeSource behavior")
+	}
+	if !containsFoldWhitespace(schemaSQL, "CHECK (source IN ('manual','agent','sync'))") {
+		t.Fatal("schema.sql ck_company_scope_source must allow 'sync'")
 	}
 	// Verify DB-layer idempotency when PostgreSQL is configured.
 	d, err := Open(testDSN(t))

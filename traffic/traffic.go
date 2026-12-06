@@ -394,11 +394,13 @@ func (t *Traffic) Start() error {
 	return t.proxy.Start()
 }
 
+var errTrafficClosed = errors.New("traffic store is closed")
+
 // Close waits for background tree reclamation to finish before closing the
 // index, so shutdown never leaves a goroutine unlinking files out from under a
-// removed data directory. Index-space reclamation is signalled to stop first:
-// it holds a whole minutes-long budget, and finishing it is never worth delaying
-// shutdown for — the next deletion resumes it.
+// removed data directory. New deletions/writes are rejected first, wmu is
+// synchronized so any in-flight deletion finishes scheduling background reap
+// work before reaping.Wait(), and index-space reclamation abandons its budget.
 func (t *Traffic) Close() error {
 	if t.closed != nil {
 		t.closeOnce.Do(func() {
@@ -408,6 +410,12 @@ func (t *Traffic) Close() error {
 			}
 		})
 	}
+	// Synchronize on wmu after signaling closed so any in-flight DeleteHost /
+	// DeleteAll / HostDeleteStage.Commit that already acquired wmu finishes
+	// calling reapStage/reclaim before reaping.Wait(), while new deletions see
+	// stopping() and abort immediately.
+	t.wmu.Lock()
+	t.wmu.Unlock()
 	t.reaping.Wait()
 	if t.ftsq != nil {
 		t.ftsq.closeAndDrain(ftsCloseWaitLimit)
@@ -1139,6 +1147,9 @@ func (t *Traffic) DeleteHost(host string) (int64, error) {
 	like := "%" + host + "%"
 	t.wmu.Lock()
 	defer t.wmu.Unlock()
+	if t.stopping() {
+		return 0, errTrafficClosed
+	}
 	// Resolved before the rows go away: with a substring match, the index is the
 	// only record of which host directories the filter actually hit.
 	legacy, err := t.hostTrees(`host LIKE ?`, like)
@@ -1191,6 +1202,9 @@ func (t *Traffic) DeleteHost(host string) (int64, error) {
 func (t *Traffic) DeleteAll() (deleted int64, reclaimed int64, err error) {
 	t.wmu.Lock()
 	defer t.wmu.Unlock()
+	if t.stopping() {
+		return 0, 0, errTrafficClosed
+	}
 	before := t.indexBytes()
 	trees, err := t.allHostTrees()
 	if err != nil {
@@ -1337,12 +1351,55 @@ func (t *Traffic) hostTrees(where string, args ...any) ([]string, error) {
 }
 
 // isReservedTrafficDir reports whether a sanitized directory entry names one of
-// the traffic store's own internal paths or traversal entries. Matching is
-// case-insensitive to protect case-insensitive filesystems (Windows/macOS).
+// the traffic store's own internal paths, traversal entries, or a Windows-ambiguous
+// name (e.g. trailing dot/space such as "_blobs." or "_ca " or "..."). Matching
+// is case-insensitive to protect case-insensitive filesystems (Windows/macOS).
 func isReservedTrafficDir(name string) bool {
-	switch strings.ToLower(strings.TrimSpace(name)) {
+	if name == "" || strings.ContainsRune(name, 0) || strings.ContainsAny(name, `/\`) {
+		return true
+	}
+	if strings.TrimRight(name, ". ") != name {
+		return true
+	}
+	if !filepath.IsLocal(name) {
+		return true
+	}
+	switch strings.ToLower(strings.TrimRight(strings.TrimSpace(name), ". ")) {
 	case "", ".", "..", "_index", "_blobs", "_ca", "_delete_staging":
 		return true
+	}
+	return false
+}
+
+// reservedDirInfos collects OS file identities for t.dir and its internal store
+// directories so stageTreesForArchive can verify via os.SameFile that no candidate
+// aliases an internal directory (through trailing dots, case-folding, 8.3 names,
+// junctions, or symlinks).
+func (t *Traffic) reservedDirInfos() []os.FileInfo {
+	paths := []string{
+		t.dir,
+		filepath.Join(t.dir, "_index"),
+		filepath.Join(t.dir, "_blobs"),
+		filepath.Join(t.dir, "_ca"),
+		filepath.Join(t.dir, "_delete_staging"),
+	}
+	infos := make([]os.FileInfo, 0, len(paths))
+	for _, p := range paths {
+		if fi, err := os.Stat(p); err == nil {
+			infos = append(infos, fi)
+		}
+	}
+	return infos
+}
+
+func matchesReservedDirInfo(info os.FileInfo, reserved []os.FileInfo) bool {
+	if info == nil {
+		return false
+	}
+	for _, ri := range reserved {
+		if os.SameFile(info, ri) {
+			return true
+		}
 	}
 	return false
 }
@@ -1390,9 +1447,11 @@ func (t *Traffic) stageTrees(dirs []string) (stageDir string, moves []stagedTraf
 func (t *Traffic) stageTreesForArchive(dirs, hosts []string, archiveID, taskID int64) (stageDir string, moves []stagedTrafficPath, err error) {
 	seen := make(map[string]struct{}, len(dirs))
 	planned := make([]stagedTrafficPath, 0, len(dirs))
+	cleanBase := filepath.Clean(t.dir)
+	reserved := t.reservedDirInfos()
 	for _, source := range dirs {
 		clean := filepath.Clean(source)
-		if clean == filepath.Clean(t.dir) || isReservedTrafficDir(filepath.Base(clean)) {
+		if clean == cleanBase || filepath.Dir(clean) != cleanBase || isReservedTrafficDir(filepath.Base(clean)) {
 			continue
 		}
 		if _, dup := seen[clean]; dup {
@@ -1400,11 +1459,18 @@ func (t *Traffic) stageTreesForArchive(dirs, hosts []string, archiveID, taskID i
 		}
 		seen[clean] = struct{}{}
 		source = clean
-		if _, err := os.Lstat(source); err != nil {
+		linfo, err := os.Lstat(source)
+		if err != nil {
 			if os.IsNotExist(err) {
 				continue
 			}
 			return stageDir, moves, fmt.Errorf("检查历史流量目录 %s: %w", source, err)
+		}
+		if linfo.Mode()&os.ModeSymlink != 0 || matchesReservedDirInfo(linfo, reserved) {
+			continue
+		}
+		if sinfo, serr := os.Stat(source); serr == nil && matchesReservedDirInfo(sinfo, reserved) {
+			continue
 		}
 		planned = append(planned, stagedTrafficPath{source: source})
 	}
@@ -1574,6 +1640,9 @@ func (t *Traffic) stageDeleteHostsExact(hosts []string, archiveID, taskID int64)
 		stage.done = true
 		return nil, cause
 	}
+	if t.stopping() {
+		return abort(errTrafficClosed)
+	}
 
 	unique := make([]string, 0, len(hosts))
 	seen := make(map[string]struct{}, len(hosts))
@@ -1624,6 +1693,9 @@ func (t *Traffic) RecoverHostDeleteStages(archiveCommitted func(int64, int64) (b
 	}
 	t.wmu.Lock()
 	defer t.wmu.Unlock()
+	if t.stopping() {
+		return errTrafficClosed
+	}
 	parent := filepath.Join(t.dir, "_delete_staging")
 	entries, err := os.ReadDir(parent)
 	if os.IsNotExist(err) {
@@ -1660,7 +1732,9 @@ func (t *Traffic) RecoverHostDeleteStages(archiveCommitted func(int64, int64) (b
 		}
 		moves := make([]stagedTrafficPath, 0, len(journal.Moves))
 		for _, move := range journal.Moves {
-			if !pathWithin(t.dir, move.Source) || !pathWithin(stageDir, move.Staged) {
+			cleanSrc := filepath.Clean(move.Source)
+			if !pathWithin(t.dir, cleanSrc) || cleanSrc == filepath.Clean(t.dir) ||
+				isReservedTrafficDir(filepath.Base(cleanSrc)) || !pathWithin(stageDir, move.Staged) {
 				errs = append(errs, fmt.Errorf("流量暂存日志包含越界路径: %s", stageDir))
 				moves = nil
 				break
@@ -1862,7 +1936,14 @@ func (t *Traffic) reclaim() {
 		deadline := time.Now().Add(reclaimBudget)
 		merges := reclaimMergeSteps
 		for step := 0; ; step++ {
+			if t.stopping() {
+				return // shutdown must not wait out the remaining budget
+			}
 			t.wmu.Lock()
+			if t.stopping() {
+				t.wmu.Unlock()
+				return
+			}
 			progressed, err := t.reclaimChunk(ctx, conn, &merges)
 			t.wmu.Unlock()
 			if err != nil {
@@ -1884,11 +1965,17 @@ func (t *Traffic) reclaim() {
 				return
 			}
 		}
+		if t.stopping() {
+			return
+		}
 		// Truncating the log is what makes the reclamation visible on disk: in WAL
 		// mode the freed pages are recorded there first, and a PASSIVE checkpoint
 		// would leave the log itself sitting at its high-water mark.
 		t.wmu.Lock()
 		defer t.wmu.Unlock()
+		if t.stopping() {
+			return
+		}
 		if _, err := conn.ExecContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`); err != nil {
 			log.Printf("[traffic] 截断 WAL 失败：%v", err)
 		}

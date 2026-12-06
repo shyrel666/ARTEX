@@ -256,7 +256,7 @@ function TaskDetailInner() {
   const load = React.useCallback(() => {
     if (taskLoadInFlight.current === id) return;
     taskLoadInFlight.current = id;
-    Promise.all([api.task(id), api.stats(id).catch(() => null)])
+    return Promise.all([api.task(id), api.stats(id).catch(() => null)])
       .then(([task, s]) => {
         if (taskLoadInFlight.current !== id) return;
         const base = { ...task };
@@ -282,7 +282,7 @@ function TaskDetailInner() {
       });
   }, [id]);
   React.useEffect(() => {
-    load();
+    void load();
     return setVisibleInterval(load, 5000);
   }, [load]);
 

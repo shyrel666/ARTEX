@@ -19,6 +19,14 @@ func TestParseScopeLine(t *testing.T) {
 		{"10.0.0.0/8", "", true}, // over-broad IPv4 (< /16)
 		{"198.51.100.0/24", "cidr", false},
 		{"co.uk", "", true}, // bare public suffix
+		{"github.io", "", true}, // private public suffix
+		{"appspot.com", "", true}, // private public suffix
+		{"app.github.io", "domain", false},
+		{"::ffff:192.0.2.1/64", "", true}, // IPv4-mapped IPv6 < /96 must be rejected before masking
+		{"::ffff:192.0.2.1/104", "", true}, // IPv4-mapped /8 (< /16) must be rejected
+		{"::ffff:192.0.2.1/120", "cidr", false},
+		{"example.com:8443", "", true}, // port must not be silently stripped
+		{"10.0.1.5:8080", "", true},
 		{"not a host", "", true},
 		{"1.2.3.1-1.2.3.9", "", true}, // ranges must be CIDR
 	}

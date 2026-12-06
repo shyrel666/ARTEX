@@ -565,7 +565,7 @@ func (t *ToolSet) listAssets() actool.CoreTool {
 			"dsl":    str(`DSL 查询表达式（语法/字段见工具描述）。未传 id/ids 时必须非空。`),
 			"type":   str("资产类型过滤：root_domain|ip|subdomain|app|service|endpoint（独立字段，可与 dsl 叠加；单独 type 不足以查询，仍需 dsl）"),
 			"id":     intp("直接按单个资产 id 取（可选，与 dsl/type 互斥）"),
-			"ids":    map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "直接按多个资产 id 取（可选，与 dsl/type 互斥）"},
+			"ids":    map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "直接按多个资产 id 取（可选，与 dsl/type 互斥，最多 100 个）"},
 			"limit":  intp("返回上限，默认 10，最大 100（可选）"),
 			"offset": intp("分页偏移，默认 0（可选）"),
 		}),
@@ -591,8 +591,17 @@ func (t *ToolSet) listAssets() actool.CoreTool {
 			case a.ID > 0:
 				assets, err = t.as.GetByIDsInScope(t.taskID, []int64{a.ID})
 			case len(a.IDs) > 0:
+				if len(a.IDs) > toolPageMax {
+					return actool.Errorf(fmt.Sprintf("ids 数量过多（最多 %d 个，当前 %d 个）", toolPageMax, len(a.IDs))), nil
+				}
 				assets, err = t.as.GetByIDsInScope(t.taskID, a.IDs)
 			case a.DSL != "":
+				if err := db.ValidateDSL(a.DSL); err != nil {
+					return actool.Errorf("DSL 错误: " + err.Error()), nil
+				}
+				if strings.TrimSpace(a.DSL) == "" {
+					return actool.Errorf("未传 id/ids 时 dsl 不能为空：不允许无条件查询全部资产，请提供查询条件"), nil
+				}
 				assets, err = t.as.QueryDSLInScope(a.DSL, a.Type, t.taskID, a.Limit, a.Offset)
 			default:
 				return actool.Errorf("未传 id/ids 时 dsl 不能为空：不允许无条件查询全部资产，请提供查询条件"), nil

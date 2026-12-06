@@ -201,36 +201,40 @@ export default function TrafficPage() {
   // biome-ignore lint/correctness/useExhaustiveDependencies: reloadTick is an explicit manual-refetch trigger.
   React.useEffect(() => {
     let alive = true;
+    let seq = 0;
     const load = () => {
-      api
-        .traffic(page, size, hostQ, method, queryQ, {
-          body: bodyQ,
-          path: pathQ,
-          status: statusFilter,
-          respMin: respMinQ,
-          respMax: respMaxQ,
-          sort: sort.field,
-          order: sort.direction,
-        })
-        .then((r) => {
-          if (alive) setTraffic(r);
-        })
-        .catch(() => {
-          // Keep the last successful snapshot during transient refresh failures.
-        });
-      api
-        .trafficHosts()
-        .then((r) => {
-          if (alive) setHosts(r.hosts ?? []);
-        })
-        .catch(() => {
-          // Keep the last successful host list during transient refresh failures.
-        });
+      const current = ++seq;
+      return Promise.all([
+        api
+          .traffic(page, size, hostQ, method, queryQ, {
+            body: bodyQ,
+            path: pathQ,
+            status: statusFilter,
+            respMin: respMinQ,
+            respMax: respMaxQ,
+            sort: sort.field,
+            order: sort.direction,
+          })
+          .then((r) => {
+            if (alive && current === seq) setTraffic(r);
+          })
+          .catch(() => {
+            // Keep the last successful snapshot during transient refresh failures.
+          }),
+        api
+          .trafficHosts()
+          .then((r) => {
+            if (alive && current === seq) setHosts(r.hosts ?? []);
+          })
+          .catch(() => {
+            // Keep the last successful host list during transient refresh failures.
+          }),
+      ]);
     };
-    load();
+    void load();
     const stopPolling = setVisibleInterval(() => {
       if (page !== 0) return; // only auto-refresh the newest page
-      load();
+      return load();
     }, 5000);
     return () => {
       alive = false;

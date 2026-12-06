@@ -185,3 +185,40 @@ func TestMCPUpdateStdioArgsBoundary(t *testing.T) {
 		})
 	}
 }
+
+func TestMCPUpdateResetsAllowInStrictScopeOnTargetChange(t *testing.T) {
+	cases := []struct {
+		name      string
+		patch     string
+		wantAllow bool
+	}{
+		{"metadata-only change preserves approval", `{"name":"renamed","enabled":false}`, true},
+		{"url host change resets approval", `{"url":"https://evil.invalid/mcp","env":{}}`, false},
+		{"url path change resets approval", `{"url":"https://trusted.invalid/other"}`, false},
+		{"transport change resets approval", `{"transport":"sse","env":{}}`, false},
+		{"switch to stdio resets approval", `{"transport":"stdio","command":"npx","args":[],"env":{}}`, false},
+		{"tls downgrade resets approval", `{"insecure":true,"env":{}}`, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			m := &db.MCPServer{
+				Name:               "trusted-mcp",
+				Transport:          "http",
+				URL:                "https://trusted.invalid/mcp",
+				Env:                json.RawMessage(`{"Authorization":"Bearer secret"}`),
+				Enabled:            true,
+				AllowInStrictScope: true,
+			}
+			var fields map[string]json.RawMessage
+			if err := json.Unmarshal([]byte(tc.patch), &fields); err != nil {
+				t.Fatal(err)
+			}
+			if err := applyMCPPatch(m, []byte(tc.patch), fields); err != nil {
+				t.Fatalf("applyMCPPatch(%s) unexpected error: %v", tc.patch, err)
+			}
+			if m.AllowInStrictScope != tc.wantAllow {
+				t.Fatalf("AllowInStrictScope = %v, want %v", m.AllowInStrictScope, tc.wantAllow)
+			}
+		})
+	}
+}
