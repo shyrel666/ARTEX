@@ -169,18 +169,16 @@ func sweepStaleDrafts(ctx context.Context, dataDir string, pg *db.DB, now time.T
 		return 0, nil
 	}
 
-	// Verify DB references for every stale candidate before deleting anything;
-	// any DB failure aborts the whole sweep round with zero deletions.
+	// Verify DB references for all stale candidates in a single pass across all
+	// three tables before deleting anything; any DB failure aborts the whole
+	// sweep round with zero deletions.
+	referenced, err := findReferencedDraftIDs(ctx, pg, stale)
+	if err != nil {
+		return 0, fmt.Errorf("check draft references: %w", err)
+	}
 	var toDelete []draftCandidate
 	for _, cand := range stale {
-		if err := ctx.Err(); err != nil {
-			return 0, err
-		}
-		referenced, err := isDraftReferenced(ctx, pg, cand.id)
-		if err != nil {
-			return 0, fmt.Errorf("check draft %q references: %w", cand.id, err)
-		}
-		if !referenced {
+		if _, ok := referenced[strings.ToLower(cand.id)]; !ok {
 			toDelete = append(toDelete, cand)
 		}
 	}
@@ -273,50 +271,120 @@ func draftTreeLatestModTime(ctx context.Context, root string, initial time.Time)
 	return newest, err
 }
 
-// isDraftReferenced checks whether draftID is referenced in live tasks,
-// non-delete-queued task archives, or conversation activities using strict
-// literal case-insensitive strpos(LOWER(...), LOWER(...)) matching (never SQL
-// LIKE, so backslashes and underscores in safeChatID are matched literally).
-// Covers POSIX paths (drafts/<id>/), raw Windows paths (drafts\<id>\), and
-// JSON-escaped Windows paths (drafts\\<id>\\) such as attachment payloads
-// persisted in conversation_activities.detail.
-func isDraftReferenced(ctx context.Context, pg *db.DB, draftID string) (bool, error) {
-	posixPattern := "drafts/" + draftID + "/"
-	winPattern := `drafts\` + draftID + `\`
-	winJSONPattern := `drafts\\` + draftID + `\\`
-
-	var referenced bool
-	err := pg.QueryRowContext(ctx, `
-SELECT
-	EXISTS (
-		SELECT 1 FROM tasks
-		WHERE deleted_at IS NULL
-		  AND (
-			  strpos(LOWER(COALESCE(description, '')), LOWER($1)) > 0
-			  OR strpos(LOWER(COALESCE(description, '')), LOWER($2)) > 0
-			  OR strpos(LOWER(COALESCE(description, '')), LOWER($3)) > 0
-		  )
-	)
-	OR EXISTS (
-		SELECT 1 FROM task_archives
-		WHERE state <> 'delete_queued'
-		  AND (
-			  strpos(LOWER(COALESCE(task_description, '')), LOWER($1)) > 0
-			  OR strpos(LOWER(COALESCE(task_description, '')), LOWER($2)) > 0
-			  OR strpos(LOWER(COALESCE(task_description, '')), LOWER($3)) > 0
-		  )
-	)
-	OR EXISTS (
-		SELECT 1 FROM conversation_activities
-		WHERE strpos(LOWER(COALESCE(summary, '')), LOWER($1)) > 0
-		   OR strpos(LOWER(COALESCE(summary, '')), LOWER($2)) > 0
-		   OR strpos(LOWER(COALESCE(summary, '')), LOWER($3)) > 0
-		   OR strpos(LOWER(COALESCE(detail, '')), LOWER($1)) > 0
-		   OR strpos(LOWER(COALESCE(detail, '')), LOWER($2)) > 0
-		   OR strpos(LOWER(COALESCE(detail, '')), LOWER($3)) > 0
-	)`, posixPattern, winPattern, winJSONPattern).Scan(&referenced)
-	if err != nil {
-		return false, err
+// findReferencedDraftIDs returns the lowercased subset of candidate draft IDs
+// referenced in live tasks, non-delete-queued task archives, or conversation
+// activities using a single UNION ALL pass across the three tables (1 scan per
+// table per sweep instead of N scans for N stale drafts).
+//
+// Pre-filtering uses parameterized literal strpos(LOWER(...), $1/$2) for
+// "drafts/" and "drafts\" (which is also a prefix of JSON-escaped "drafts\\"),
+// avoiding SQL LIKE wildcard and standard_conforming_strings pitfalls. Each
+// returned text row is streamed through collectDraftRefs for exact delimiter
+// matching against POSIX (drafts/<id>/), raw Windows (drafts\<id>\), and
+// JSON-escaped Windows (drafts\\<id>\\) references.
+func findReferencedDraftIDs(ctx context.Context, pg *db.DB, candidates []draftCandidate) (map[string]struct{}, error) {
+	want := make(map[string]struct{}, len(candidates))
+	for _, c := range candidates {
+		want[strings.ToLower(c.id)] = struct{}{}
 	}
-	return referenced, nil
+	found := make(map[string]struct{}, len(want))
+	if len(want) == 0 {
+		return found, nil
+	}
+
+	rows, err := pg.QueryContext(ctx, `
+SELECT COALESCE(description, '') AS txt FROM tasks
+WHERE deleted_at IS NULL
+  AND (strpos(LOWER(COALESCE(description, '')), $1) > 0
+       OR strpos(LOWER(COALESCE(description, '')), $2) > 0)
+UNION ALL
+SELECT COALESCE(task_description, '') AS txt FROM task_archives
+WHERE state <> 'delete_queued'
+  AND (strpos(LOWER(COALESCE(task_description, '')), $1) > 0
+       OR strpos(LOWER(COALESCE(task_description, '')), $2) > 0)
+UNION ALL
+SELECT COALESCE(summary, '') || CHR(10) || COALESCE(detail, '') AS txt FROM conversation_activities
+WHERE strpos(LOWER(COALESCE(summary, '')), $1) > 0
+   OR strpos(LOWER(COALESCE(summary, '')), $2) > 0
+   OR strpos(LOWER(COALESCE(detail, '')), $1) > 0
+   OR strpos(LOWER(COALESCE(detail, '')), $2) > 0`, "drafts/", `drafts\`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var txt string
+		if err := rows.Scan(&txt); err != nil {
+			return nil, err
+		}
+		collectDraftRefs(txt, want, found)
+		if len(found) == len(want) {
+			// Every candidate is already proven referenced; nothing will be deleted.
+			return found, nil
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return found, nil
+}
+
+func isLowerDraftIDByte(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+}
+
+// collectDraftRefs scans text case-insensitively for literal "drafts/<id>/",
+// "drafts\<id>\", and "drafts\\<id>\\" occurrences (where <id> matches
+// safeChatID: [A-Za-z0-9_-]+) and records matches present in want (lowercased).
+// Advances past "drafts" (6 bytes) on each hit so overlapping segments like
+// "drafts/drafts/<id>/" are still visited.
+func collectDraftRefs(text string, want, found map[string]struct{}) {
+	lower := strings.ToLower(text)
+	const marker = "drafts"
+	for pos := 0; pos < len(lower); {
+		rel := strings.Index(lower[pos:], marker)
+		if rel < 0 {
+			return
+		}
+		idx := pos + rel
+		pos = idx + len(marker)
+		if pos >= len(lower) {
+			return
+		}
+		var closeDelim string
+		start := pos
+		switch lower[pos] {
+		case '/':
+			closeDelim = "/"
+			start = pos + 1
+		case '\\':
+			if pos+1 < len(lower) && lower[pos+1] == '\\' {
+				closeDelim = `\\`
+				start = pos + 2
+			} else {
+				closeDelim = `\`
+				start = pos + 1
+			}
+		default:
+			continue
+		}
+		end := start
+		for end < len(lower) && isLowerDraftIDByte(lower[end]) {
+			end++
+		}
+		if end == start {
+			continue
+		}
+		if !strings.HasPrefix(lower[end:], closeDelim) {
+			continue
+		}
+		id := lower[start:end]
+		if _, ok := want[id]; ok {
+			found[id] = struct{}{}
+			if len(found) == len(want) {
+				return
+			}
+		}
+	}
 }

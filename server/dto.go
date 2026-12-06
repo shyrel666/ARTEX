@@ -79,9 +79,15 @@ func applyTaskArchiveBlocker(dto *TaskDTO, blockers map[int64]int64) {
 	if err != nil {
 		return
 	}
-	if dependentID := blockers[taskID]; dependentID > 0 {
-		dto.ArchiveBlockedBy = strconv.FormatInt(dependentID, 10)
+	applyTaskArchiveBlockerID(dto, blockers[taskID])
+}
+
+// applyTaskArchiveBlockerID sets ArchiveBlockedBy when dependentID > 0.
+func applyTaskArchiveBlockerID(dto *TaskDTO, dependentID int64) {
+	if dto == nil || dependentID <= 0 {
+		return
 	}
+	dto.ArchiveBlockedBy = strconv.FormatInt(dependentID, 10)
 }
 
 // TokenTotalDTO is a whole-task (all agents) token aggregate.

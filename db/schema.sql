@@ -330,6 +330,11 @@ CREATE INDEX IF NOT EXISTS idx_act_node  ON activity(exploration_id, node_id, id
 CREATE INDEX IF NOT EXISTS idx_act_since ON activity(exploration_id, id);
 CREATE INDEX IF NOT EXISTS idx_act_tool_call ON activity(exploration_id, tool_use_id, id)
   WHERE kind IN ('tool_use', 'tool_result');
+-- db/commands.go joins tool_use to tool_result by tool_use_id across explorations
+-- (without an exploration_id predicate), so idx_act_tool_call has the wrong leading key.
+CREATE INDEX IF NOT EXISTS idx_activity_tool_result_lookup
+  ON activity (tool_use_id) INCLUDE (is_error)
+  WHERE kind = 'tool_result';
 -- Main/Plan history pages filter by worker (both carry NULL node_id, so idx_act_node
 -- can't distinguish them); this covers reverse pagination of those sessions.
 CREATE INDEX IF NOT EXISTS idx_act_worker ON activity(exploration_id, worker, id);
@@ -766,6 +771,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_task_scope_v2 ON task_scope(
 CREATE INDEX IF NOT EXISTS idx_ts_domain  ON task_scope(domain) WHERE kind IN ('root_domain','subdomain');
 CREATE INDEX IF NOT EXISTS idx_ts_net     ON task_scope USING GIST(net inet_ops) WHERE kind IN ('ip','cidr');
 CREATE INDEX IF NOT EXISTS idx_ts_company ON task_scope(company_id) WHERE kind = 'company';
+CREATE INDEX IF NOT EXISTS idx_ts_icp     ON task_scope(value)      WHERE kind = 'icp';
 
 -- =====================================================================
 -- E. Agents / 提示词模板 / 变量目录

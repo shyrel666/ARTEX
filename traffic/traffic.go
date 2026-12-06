@@ -51,7 +51,9 @@ CREATE TABLE IF NOT EXISTS exchanges (
   resp_len     INTEGER,
   path         TEXT
 );
-CREATE INDEX IF NOT EXISTS idx_ex_host ON exchanges(host);
+-- Replaces idx_ex_host(host): host-filtered searches skip ts sorting and Hosts() uses the index.
+CREATE INDEX IF NOT EXISTS idx_ex_host_ts ON exchanges(host, ts);
+DROP INDEX IF EXISTS idx_ex_host;
 CREATE INDEX IF NOT EXISTS idx_ex_tmpl ON exchanges(host, url_template);
 CREATE INDEX IF NOT EXISTS idx_ex_ts   ON exchanges(ts);
 CREATE INDEX IF NOT EXISTS idx_ex_status ON exchanges(status);
@@ -144,7 +146,8 @@ type Traffic struct {
 	// fts reports whether the full-text index is available. False on a driver
 	// build without FTS5: recording and metadata search still work, body search
 	// degrades to unsupported rather than erroring.
-	fts bool
+	fts  bool
+	ftsq *ftsQueue
 	// reaping tracks background reclamation of legacy trees and index space, so
 	// shutdown and tests can wait for it instead of racing it.
 	reaping sync.WaitGroup
@@ -200,6 +203,10 @@ func Open(dir, addr string) (*Traffic, error) {
 		db.Close()
 		return nil, err
 	}
+	if t.fts {
+		t.ftsq = newFTSQueue(t)
+		t.ftsq.resume()
+	}
 
 	p, err := mproxy.NewProxy(&mproxy.Options{
 		Addr:        addr,
@@ -207,6 +214,9 @@ func Open(dir, addr string) (*Traffic, error) {
 		CaRootPath:  filepath.Join(dir, "_ca"),
 	})
 	if err != nil {
+		if t.ftsq != nil {
+			t.ftsq.closeAndDrain(0)
+		}
 		db.Close()
 		return nil, err
 	}
@@ -286,6 +296,9 @@ func (t *Traffic) initIndex() error {
 	if _, err := conn.ExecContext(ctx, ftsSchema); err != nil {
 		log.Printf("[traffic] 全文索引不可用，正文搜索将被禁用（元数据搜索不受影响）：%v", err)
 		return nil
+	}
+	if _, err := conn.ExecContext(ctx, ftsPendingSchema); err != nil {
+		return err
 	}
 	t.fts = true
 	return nil
@@ -381,6 +394,9 @@ func (t *Traffic) Close() error {
 		})
 	}
 	t.reaping.Wait()
+	if t.ftsq != nil {
+		t.ftsq.closeAndDrain(ftsCloseWaitLimit)
+	}
 	t.wmu.Lock()
 	defer t.wmu.Unlock()
 	return t.db.Close()
@@ -402,6 +418,35 @@ func (t *Traffic) DB() *sql.DB { return t.db }
 type sink struct {
 	mproxy.BaseAddon
 	t *Traffic
+}
+
+func (s *sink) Requestheaders(f *mproxy.Flow) {
+	if f == nil || f.Request == nil || f.ConnContext == nil || f.ConnContext.ClientConn == nil {
+		return
+	}
+	if f.Request.Method == http.MethodConnect || f.Request.URL == nil {
+		return
+	}
+	if otherUpstream(f) {
+		f.UseSeparateClient = true
+	}
+}
+
+// otherUpstream reports whether a plain-HTTP request targets a different
+// host:port than the upstream connection go-mitmproxy (v1.9.2) keeps for its
+// client connection. Without UseSeparateClient, a keep-alive client sharing one
+// proxy socket across plain-HTTP hosts sends host B's request (and its Cookie /
+// Authorization headers) over host A's upstream socket.
+func otherUpstream(f *mproxy.Flow) bool {
+	cc := f.ConnContext
+	if cc.ServerConn == nil || cc.ClientConn.Tls || !strings.EqualFold(f.Request.URL.Scheme, "http") {
+		return false
+	}
+	port := f.Request.URL.Port()
+	if port == "" {
+		port = "80"
+	}
+	return !strings.EqualFold(net.JoinHostPort(f.Request.URL.Hostname(), port), cc.ServerConn.Address)
 }
 
 func (s *sink) Response(f *mproxy.Flow) {
@@ -445,16 +490,22 @@ func proxyCausedErr(err error) bool {
 	return false
 }
 
-// record persists one exchange entirely in SQLite: metadata, bodies and the
-// full-text index. Nothing is written to a per-request directory — only bodies
-// above maxInlineBody spill to the content-addressed blob store.
+// record persists one exchange in SQLite (metadata, bodies, and a durable
+// ex_fts_pending row when the async indexer is active) and enqueues FTS5
+// tokenization off the proxy response path.
 func (t *Traffic) record(f *mproxy.Flow) {
+	if job := t.writeRecord(f); job != nil && t.ftsq != nil {
+		t.ftsq.add(*job)
+	}
+}
+
+func (t *Traffic) writeRecord(f *mproxy.Flow) *ftsJob {
 	// The write lock covers blob + index writes, so DeleteHost (and its blob GC)
 	// can run under the same lock without racing a concurrent record.
 	t.wmu.Lock()
 	defer t.wmu.Unlock()
 	if t.stopping() {
-		return
+		return nil
 	}
 	host := f.Request.URL.Hostname()
 	method := f.Request.Method
@@ -475,7 +526,7 @@ func (t *Traffic) record(f *mproxy.Flow) {
 	tx, err := t.db.Begin()
 	if err != nil {
 		log.Printf("[traffic] 记录 %s 失败（开启事务）：%v", url, err)
-		return
+		return nil
 	}
 	defer tx.Rollback() //nolint:errcheck // no-op once committed
 
@@ -487,19 +538,19 @@ VALUES(?,?,?,?,?,?,?,?,?,?,'')`,
 		len(f.Request.Body), len(f.Response.Body))
 	if err != nil {
 		log.Printf("[traffic] 记录 %s 失败（写索引）：%v", url, err)
-		return
+		return nil
 	}
 	rowid, err := res.LastInsertId()
 	if err != nil {
 		log.Printf("[traffic] 记录 %s 失败（取 rowid）：%v", url, err)
-		return
+		return nil
 	}
 
 	if _, err := tx.Exec(`INSERT OR REPLACE INTO exchange_bodies(id,req_head,req_body,req_blob,resp_head,resp_body,resp_blob)
 VALUES(?,?,?,?,?,?,?)`,
 		id, reqHead, reqB.inline, nullIfEmpty(reqB.hash), respHead, respB.inline, nullIfEmpty(respB.hash)); err != nil {
 		log.Printf("[traffic] 记录 %s 失败（写正文）：%v", url, err)
-		return
+		return nil
 	}
 
 	for _, h := range []string{reqB.hash, respB.hash} {
@@ -508,23 +559,32 @@ VALUES(?,?,?,?,?,?,?)`,
 		}
 		if _, err := tx.Exec(`INSERT OR IGNORE INTO blob_refs(hash,exchange_id) VALUES(?,?)`, h, id); err != nil {
 			log.Printf("[traffic] 记录 %s 失败（登记 blob 引用）：%v", url, err)
-			return
+			return nil
 		}
 	}
 
+	var job *ftsJob
 	if t.fts {
 		// The index is fed from memory, so a body that spilled to _blobs is still
 		// fully searchable even though only its preview is stored inline.
 		idx := strings.Join([]string{url, reqHead, reqB.index, respHead, respB.index}, "\n")
-		if _, err := tx.Exec(`INSERT INTO ex_fts(rowid,content) VALUES(?,?)`, rowid, idx); err != nil {
+		if t.ftsq != nil {
+			if _, err := tx.Exec(`INSERT OR REPLACE INTO ex_fts_pending(rowid,id,content) VALUES(?,?,?)`, rowid, id, idx); err != nil {
+				log.Printf("[traffic] 记录 %s 失败（写入待索引队列）：%v", url, err)
+				return nil
+			}
+			job = &ftsJob{rowid: rowid, id: id}
+		} else if _, err := tx.Exec(`INSERT INTO ex_fts(rowid,content) VALUES(?,?)`, rowid, idx); err != nil {
 			log.Printf("[traffic] 记录 %s 失败（写全文索引）：%v", url, err)
-			return
+			return nil
 		}
 	}
 
 	if err := tx.Commit(); err != nil {
 		log.Printf("[traffic] 记录 %s 失败（提交）：%v", url, err)
+		return nil
 	}
+	return job
 }
 
 // storedBody is one body after the inline/spill decision: inline is what goes in
@@ -829,6 +889,9 @@ func (t *Traffic) ftsFilter(term string) (cond string, arg any, ok bool) {
 	term = strings.TrimSpace(term)
 	if !t.fts || utf8.RuneCountInString(term) < minTrigram {
 		return "", nil, false
+	}
+	if t.ftsq != nil {
+		t.ftsq.wait()
 	}
 	return `rowid IN (SELECT rowid FROM ex_fts WHERE ex_fts MATCH ?)`, ftsQuote(term), true
 }
@@ -1211,6 +1274,9 @@ func (t *Traffic) compactIndex() error {
 // Order matters — each sub-select reads exchanges, so that table is emptied last.
 func (t *Traffic) deleteWhere(tx *sql.Tx, where string, args ...any) (int64, error) {
 	if t.fts {
+		if _, err := tx.Exec(`DELETE FROM ex_fts_pending WHERE rowid IN (SELECT rowid FROM exchanges WHERE `+where+`)`, args...); err != nil {
+			return 0, fmt.Errorf("删除待建全文索引: %w", err)
+		}
 		// ex_fts is contentless and addressed by rowid, hence the rowid sub-select.
 		if _, err := tx.Exec(`DELETE FROM ex_fts WHERE rowid IN (SELECT rowid FROM exchanges WHERE `+where+`)`, args...); err != nil {
 			return 0, fmt.Errorf("删除全文索引: %w", err)
@@ -1248,9 +1314,32 @@ func (t *Traffic) hostTrees(where string, args ...any) ([]string, error) {
 		if err := rows.Scan(&h); err != nil {
 			return nil, err
 		}
-		dirs = append(dirs, filepath.Join(t.dir, sanitize(h)))
+		if dir, ok := hostTreeDir(t.dir, h); ok {
+			dirs = append(dirs, dir)
+		}
 	}
 	return dirs, rows.Err()
+}
+
+// isReservedTrafficDir reports whether a sanitized directory entry names one of
+// the traffic store's own internal paths or traversal entries. Matching is
+// case-insensitive to protect case-insensitive filesystems (Windows/macOS).
+func isReservedTrafficDir(name string) bool {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "", ".", "..", "_index", "_blobs", "_ca", "_delete_staging":
+		return true
+	}
+	return false
+}
+
+// hostTreeDir resolves the legacy on-disk host directory under baseDir,
+// returning ok=false when host maps to a reserved store path.
+func hostTreeDir(baseDir, host string) (string, bool) {
+	name := sanitize(host)
+	if isReservedTrafficDir(name) {
+		return "", false
+	}
+	return filepath.Join(baseDir, name), true
 }
 
 type stagedTrafficPath struct {
@@ -1287,10 +1376,15 @@ func (t *Traffic) stageTreesForArchive(dirs, hosts []string, archiveID, taskID i
 	seen := make(map[string]struct{}, len(dirs))
 	planned := make([]stagedTrafficPath, 0, len(dirs))
 	for _, source := range dirs {
-		if _, dup := seen[source]; dup {
+		clean := filepath.Clean(source)
+		if clean == filepath.Clean(t.dir) || isReservedTrafficDir(filepath.Base(clean)) {
 			continue
 		}
-		seen[source] = struct{}{}
+		if _, dup := seen[clean]; dup {
+			continue
+		}
+		seen[clean] = struct{}{}
+		source = clean
 		if _, err := os.Lstat(source); err != nil {
 			if os.IsNotExist(err) {
 				continue
@@ -1481,7 +1575,9 @@ func (t *Traffic) stageDeleteHostsExact(hosts []string, archiveID, taskID int64)
 	// own an orphaned directory that this deletion should take with it.
 	legacy := make([]string, 0, len(unique))
 	for _, h := range unique {
-		legacy = append(legacy, filepath.Join(t.dir, sanitize(h)))
+		if dir, ok := hostTreeDir(t.dir, h); ok {
+			legacy = append(legacy, dir)
+		}
 	}
 
 	tx, err := t.db.Begin()

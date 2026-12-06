@@ -45,6 +45,10 @@ CREATE TABLE IF NOT EXISTS llm_usage (
 CREATE INDEX IF NOT EXISTS idx_llm_usage_task  ON llm_usage(task_id);
 CREATE INDEX IF NOT EXISTS idx_llm_usage_model ON llm_usage(task_id, model);
 CREATE INDEX IF NOT EXISTS idx_llm_usage_exp   ON llm_usage(exploration_id);
+CREATE INDEX IF NOT EXISTS idx_llm_usage_ts    ON llm_usage(ts);
+CREATE INDEX IF NOT EXISTS idx_llm_usage_task_model_tokens
+    ON llm_usage ((COALESCE(task_id, '')), model)
+    INCLUDE (task_id, input_tokens, output_tokens, cache_read, cache_write);
 `
 
 // EnsureLLMUsageTable creates the llm_usage metering table if it does not exist.

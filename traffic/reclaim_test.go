@@ -84,6 +84,9 @@ func TestReclaimMergesFTSTombstones(t *testing.T) {
 			tr.record(newFlow(host, "GET", fmt.Sprintf("/p/%d", i), nil,
 				[]byte(strings.Repeat("secret token 中文正文 padding ", 200))))
 		}
+		if tr.ftsq != nil {
+			tr.ftsq.wait() // ensure rows are indexed so deletion produces tombstones to merge
+		}
 		if _, err := tr.DeleteHostsExact([]string{host}); err != nil {
 			t.Fatal(err)
 		}
