@@ -29,6 +29,7 @@ import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
 import { api } from "@/lib/api";
+import { setVisibleInterval } from "@/lib/polling";
 import { type Tone, toneClasses, toneDot } from "@/lib/status";
 import { taskAssetTypeLabel } from "@/lib/task-assets";
 import type { Edge, ExploreKind, FindingAsset, NewAssetType, TaskNode } from "@/lib/types";
@@ -519,10 +520,10 @@ export function BroadcastTab({ taskId }: { taskId: string }) {
         alive = false;
       };
     }
-    const timer = setInterval(load, POLL_MS);
+    const stopPolling = setVisibleInterval(load, POLL_MS);
     return () => {
       alive = false;
-      clearInterval(timer);
+      stopPolling();
     };
   }, [taskId, page, size, kinds, query, order, live, atLive]);
 

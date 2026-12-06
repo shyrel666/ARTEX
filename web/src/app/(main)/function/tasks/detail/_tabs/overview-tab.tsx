@@ -28,6 +28,7 @@ import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
 import { Progress } from "@/components/ui/progress";
 import { Switch } from "@/components/ui/switch";
 import { api } from "@/lib/api";
+import { setVisibleInterval } from "@/lib/polling";
 import type {
   AssetInterceptKind,
   AssetInterceptRule,
@@ -400,15 +401,13 @@ export function OverviewTab({ taskId }: { taskId: string }) {
     void loadTokens();
     void loadGoals();
     void loadConstraints();
-    const timer = setInterval(() => {
-      void load();
-      void loadTokens();
-      void loadGoals();
-      void loadConstraints();
-    }, 3000);
+    const stopPolling = setVisibleInterval(
+      () => Promise.all([load(), loadTokens(), loadGoals(), loadConstraints()]),
+      3000,
+    );
     return () => {
       cancelled = true;
-      clearInterval(timer);
+      stopPolling();
     };
   }, [taskId, loadScope, loadTokens, loadGoals, loadConstraints]);
 

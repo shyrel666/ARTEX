@@ -57,6 +57,9 @@ type Server struct {
 	skillDir string // root directory for skill subdirectories
 	jwtKey   []byte // HS256 signing key loaded from / generated into dataDir/jwt.key
 
+	scrubSecrets  bool // drop ARTEX_PG_DSN / ANTHROPIC_API_KEY / OPENAI_API_KEY after startup config loads
+	profileLookup func(int64) (*db.LLMProfile, error) // optional test hook; nil uses s.m.pg.ProfileByID
+
 	// concMu serializes concurrency-cap decisions (admission + reconcile) so a
 	// scheduler tick and an HTTP settings change / task creation can't both count
 	// free slots off the same snapshot and over-promote past the limit.
@@ -151,11 +154,11 @@ type triggeredRun struct {
 	mergeable bool   // true for finding/goal event triggers (merge by taskID)
 }
 
-func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDir string) *Server {
-	return newServer(ctx, m, skillDir, dataDir, keyDir, true)
+func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDir string, opts ...Option) *Server {
+	return newServer(ctx, m, skillDir, dataDir, keyDir, true, opts...)
 }
 
-func newServer(ctx context.Context, m *Manager, skillDir, dataDir, keyDir string, startBackground bool) *Server {
+func newServer(ctx context.Context, m *Manager, skillDir, dataDir, keyDir string, startBackground bool, opts ...Option) *Server {
 	m.serversMu.Lock()
 	locked := true
 	defer func() {
@@ -177,6 +180,11 @@ func newServer(ctx context.Context, m *Manager, skillDir, dataDir, keyDir string
 		profChatAgents: map[int64]*agent.ChatAgent{},
 		provByProfile:  map[int64]*provEntry{},
 		taskAgents:     map[string]*taskAgentBundle{}, archiveWake: make(chan struct{}, 1)}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(s)
+		}
+	}
 	// Complete the server context before starting background workers.
 	if m.pg != nil {
 		s.agentHooks = s.buildAgentHooks()
@@ -221,13 +229,9 @@ func newServer(ctx context.Context, m *Manager, skillDir, dataDir, keyDir string
 		if startBackground {
 			s.startBackground(func() { s.evidenceStore().RunGC(s.ctx) })
 			s.startBackground(func() { s.runDraftGC(s.ctx) })
-			s.startBackground(func() { newScheduler(s).Run(s.ctx) })
 			// 漏洞 IM 推送投递引擎。与 Scheduler 并列但独立：推送的实时性要求(3s)
 			// 与触发器的业务节奏不同，且两者失败互不牵连——推送卡住不该影响 agent 触发。
 			s.startBackground(func() { newNotifier(s).Run(s.ctx) })
-			// Fill the tool cache for any enabled MCP that has none yet (notably the
-			// seeded browser MCP on first run). Async so it never blocks startup.
-			s.startBackground(s.discoverEmptyMCPsOnStartup)
 			s.detachLog = logSink.SetDB(s.ctx, m.pg)
 		}
 	}
@@ -246,6 +250,18 @@ func newServer(ctx context.Context, m *Manager, skillDir, dataDir, keyDir string
 		}
 	} else {
 		log.Printf("[engine] no LLM provider configured — engine idle until set via /api/llm or env")
+	}
+	// All startup env readers (NewManager for ARTEX_PG_DSN, agent.FromEnv above for
+	// LLM keys) have finished. Scrub before starting any worker that may spawn child
+	// processes (MCP discovery, scheduler triggers, restored tasks, managed jadx).
+	if s.scrubSecrets {
+		ScrubSecretEnv()
+	}
+	if m.pg != nil && startBackground {
+		s.startBackground(func() { newScheduler(s).Run(s.ctx) })
+		// Fill the tool cache for any enabled MCP that has none yet (notably the
+		// seeded browser MCP on first run). Async so it never blocks startup.
+		s.startBackground(s.discoverEmptyMCPsOnStartup)
 	}
 	if startBackground && s.ctx.Err() == nil {
 		s.restoreTaskRuntimes()
@@ -389,6 +405,9 @@ func (s *Server) agentRunSeconds(key string) int {
 
 // loadLLMConfig reads the active LLM profile from PG (llm_profiles).
 func (s *Server) loadLLMConfig() (agent.Config, bool) {
+	if s.m == nil || s.m.pg == nil {
+		return agent.Config{}, false
+	}
 	p, err := s.m.pg.ActiveProfile()
 	if err != nil || p == nil {
 		return agent.Config{}, false
@@ -497,9 +516,11 @@ func (s *Server) applyLLM(cfg agent.Config) error {
 	var prov llm.Provider
 	// A persisted active profile must use the same cached provider as task chains
 	// and Agent bindings, otherwise each path owns a separate rate limiter.
-	if active, _ := s.m.pg.ActiveProfile(); active != nil {
-		if activeCfg, ok := s.loadProfileConfig(active.ID); ok && activeCfg == cfg {
-			prov, _, _ = s.providerForProfile(active.ID)
+	if s.m.pg != nil {
+		if active, _ := s.m.pg.ActiveProfile(); active != nil {
+			if activeCfg, ok := s.loadProfileConfig(active.ID); ok && activeCfg == cfg {
+				prov, _, _ = s.providerForProfile(active.ID)
+			}
 		}
 	}
 	if prov == nil {
@@ -521,8 +542,10 @@ func (s *Server) applyLLM(cfg agent.Config) error {
 	// LLM 轮询(默认关):把激活配置包进故障转移链,当前配置不可用时自动切下一个。
 	// 只影响「走全局激活配置」的这条路径——agent 绑定 / 任务 pin 的走 providerForProfile,
 	// 默认仍然独占该配置(见 poolForBinding)。关闭或无备选时返回原 provider,行为不变。
-	if act, err := s.m.pg.ActiveProfile(); err == nil && act != nil {
-		prov = s.poolForActive(act.ID, prov, cfg)
+	if s.m.pg != nil {
+		if act, err := s.m.pg.ActiveProfile(); err == nil && act != nil {
+			prov = s.poolForActive(act.ID, prov, cfg)
+		}
 	}
 	// No global planner/worker pair: every task runs on its own task-routed pair
 	// (agentsForTask), resolved through the engine's authoritative resolver. Global
@@ -1468,25 +1491,46 @@ func (s *Server) testLLM(w http.ResponseWriter, r *http.Request) {
 	// 直接 400，必须在测试路径上也带上，否则"对话通、测试 400"。
 	cfg.SessionHeaderKey = req.SessionHeaderKey
 	// API Key 解析优先级：表单输入 > 指定 profile 存的 key > 全局配置的 key。
-	// 已存 profile 的 key 不回传浏览器，所以测试已存配置时表单为空，需从 DB 取。
-	// 会话头名同理：表单未带时用已存 profile 的值兜底。
-	if req.ProfileID != nil && (cfg.APIKey == "" || cfg.SessionHeaderKey == "") {
-		if p, err := s.m.pg.ProfileByID(*req.ProfileID); err == nil && p != nil {
-			if cfg.APIKey == "" {
-				cfg.APIKey = p.APIKey
+	// 已存 profile/全局 key 仅允许发往其原配置的 provider + base_url + proxy，
+	// 防止修改端点或代理后将已存凭据外泄到任意外部地址。
+	var stored *db.LLMProfile
+	if req.ProfileID != nil {
+		if p, err := s.lookupProfile(*req.ProfileID); err == nil && p != nil {
+			stored = p
+		}
+	}
+	withheld := false
+	if stored != nil {
+		routeMatch := sameLLMRoute(req.Provider, req.BaseURL, cfg.Proxy, stored.Format, stored.BaseURL, stored.Proxy)
+		if cfg.APIKey == "" && strings.TrimSpace(stored.APIKey) != "" {
+			if routeMatch {
+				cfg.APIKey = strings.TrimSpace(stored.APIKey)
+			} else {
+				withheld = true
 			}
-			if cfg.SessionHeaderKey == "" {
-				cfg.SessionHeaderKey = p.SessionHeaderKey
+		}
+		if cfg.SessionHeaderKey == "" && routeMatch {
+			cfg.SessionHeaderKey = stored.SessionHeaderKey
+		}
+	}
+	if cfg.APIKey == "" && !withheld {
+		s.cfgMu.Lock()
+		global := s.llmCfg
+		s.cfgMu.Unlock()
+		if strings.TrimSpace(global.APIKey) != "" {
+			if sameLLMRoute(req.Provider, req.BaseURL, cfg.Proxy, global.Provider(), global.BaseURL, global.Proxy) {
+				cfg.APIKey = strings.TrimSpace(global.APIKey)
+			} else {
+				withheld = true
 			}
 		}
 	}
 	if cfg.APIKey == "" {
-		s.cfgMu.Lock()
-		cfg.APIKey = s.llmCfg.APIKey
-		s.cfgMu.Unlock()
-	}
-	if cfg.APIKey == "" {
-		writeJSON(w, 200, map[string]any{"ok": false, "error": "未提供 API Key"})
+		msg := "未提供 API Key"
+		if withheld {
+			msg = storedLLMKeyWithheldMsg
+		}
+		writeJSON(w, 200, map[string]any{"ok": false, "error": msg})
 		return
 	}
 	// 重试参数【不】带进连接测试:测试有 30s 硬超时,把配置的重试次数/长间隔叠上去
@@ -3252,9 +3296,14 @@ func (s *Server) getTraffic(w http.ResponseWriter, r *http.Request) {
 		Order:   q.Get("order"),
 	}, page, size)
 	count, _ := tr.Count() // global total, for the stat card
+	enabled := s.m.TrafficEnabled()
+	proxy := redactProxyURL(s.m.GlobalProxy())
+	if enabled {
+		proxy = tr.ProxyAddr()
+	}
 	writeJSON(w, 200, map[string]any{
-		"enabled":   s.m.TrafficEnabled(), // reflect the capture toggle
-		"proxy":     s.m.ProxyAddr(),
+		"enabled":   enabled, // reflect the capture toggle
+		"proxy":     proxy,
 		"count":     count,   // total recorded (unfiltered)
 		"total":     matched, // rows matching the current filter (for pagination)
 		"page":      page,

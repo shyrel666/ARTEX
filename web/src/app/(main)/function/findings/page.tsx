@@ -52,6 +52,8 @@ import type {
 } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
+import { setVisibleInterval } from "@/lib/polling";
+
 import { AssetTree, assetPathOf } from "./_components/asset-tree";
 import {
   FINDING_STATUSES,
@@ -547,8 +549,7 @@ export default function FindingsPage() {
     };
     refresh();
     if (view === "asset") return;
-    const timer = setInterval(refresh, 5000);
-    return () => clearInterval(timer);
+    return setVisibleInterval(refresh, 5000);
   }, [activeRetestFingerprint, loadFlat, loadGroup, preferencesHydrated, refreshGroups, view]);
 
   React.useEffect(() => {
@@ -566,7 +567,7 @@ export default function FindingsPage() {
   // current page, so they stay exact.
   React.useEffect(() => {
     let alive = true;
-    const load = () => {
+    const load = () =>
       api
         .findingStats()
         .then((s) => {
@@ -578,12 +579,11 @@ export default function FindingsPage() {
         .catch(() => {
           // Keep the previous aggregate snapshot until the next poll.
         });
-    };
-    load();
-    const t = setInterval(load, 5000);
+    void load();
+    const stopPolling = setVisibleInterval(load, 5000);
     return () => {
       alive = false;
-      clearInterval(t);
+      stopPolling();
     };
   }, []);
 

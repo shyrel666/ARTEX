@@ -5,6 +5,7 @@ import * as React from "react";
 import { Card, CardContent } from "@/components/ui/card";
 import { ExplorationGraph } from "@/components/exploration-graph";
 import { api } from "@/lib/api";
+import { setVisibleInterval } from "@/lib/polling";
 import type { Edge, TaskNode } from "@/lib/types";
 
 export function GraphTab({ taskId }: { taskId: string }) {
@@ -17,7 +18,7 @@ export function GraphTab({ taskId }: { taskId: string }) {
   React.useEffect(() => {
     let cancelled = false;
     sigRef.current = ""; // 换任务:强制下一次刷新
-    const load = () => {
+    const load = () =>
       api
         .explorationGraph(taskId)
         .then((g) => {
@@ -36,12 +37,11 @@ export function GraphTab({ taskId }: { taskId: string }) {
         .catch(() => {
           /* keep last good data */
         });
-    };
-    load();
-    const timer = setInterval(load, 20000);
+    void load();
+    const stopPolling = setVisibleInterval(load, 20000);
     return () => {
       cancelled = true;
-      clearInterval(timer);
+      stopPolling();
     };
   }, [taskId]);
 

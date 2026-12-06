@@ -26,6 +26,7 @@ import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectVa
 import { Skeleton } from "@/components/ui/skeleton";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { api } from "@/lib/api";
+import { setVisibleInterval } from "@/lib/polling";
 import type {
   InterceptApprovalFilter,
   InterceptApprovalRow,
@@ -715,10 +716,10 @@ export function ApprovalRecords({ taskId }: { taskId?: string }) {
 
   React.useEffect(() => {
     void load();
-    const timer = setInterval(() => void load(), 5000);
+    const stopPolling = setVisibleInterval(load, 5000);
     return () => {
       request.current++;
-      clearInterval(timer);
+      stopPolling();
     };
   }, [load]);
 

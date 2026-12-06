@@ -1995,15 +1995,27 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err.Error())
 		return
 	}
-	// Resolve API key: form input > profile stored key.
+	// Resolve API key: form input > profile stored key (strictly bound to saved
+	// provider, base_url, and proxy route).
 	apiKey := strings.TrimSpace(req.APIKey)
+	withheld := false
 	if apiKey == "" && req.ProfileID != nil {
-		if p, err := s.m.pg.ProfileByID(*req.ProfileID); err == nil && p != nil {
-			apiKey = p.APIKey
+		if p, err := s.lookupProfile(*req.ProfileID); err == nil && p != nil {
+			if strings.TrimSpace(p.APIKey) != "" {
+				if sameLLMRoute(req.Provider, req.BaseURL, req.Proxy, p.Format, p.BaseURL, p.Proxy) {
+					apiKey = strings.TrimSpace(p.APIKey)
+				} else {
+					withheld = true
+				}
+			}
 		}
 	}
 	if apiKey == "" {
-		writeJSON(w, 200, map[string]any{"ok": false, "error": "未提供 API Key"})
+		msg := "未提供 API Key"
+		if withheld {
+			msg = storedLLMKeyWithheldMsg
+		}
+		writeJSON(w, 200, map[string]any{"ok": false, "error": msg})
 		return
 	}
 

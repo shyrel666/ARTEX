@@ -23,19 +23,131 @@ const (
 	maxWorkspaceUpload = 512 << 20 // 512 MiB per upload request
 )
 
-// workspacePath normalizes UI paths relative to the workspace directory.
+var workspaceDeniedPrefixes = []string{
+	"traffic/_ca",
+	"traffic/_index",
+	"traffic/_blobs",
+	"traffic/_delete_staging",
+	"archives",
+}
+
+// workspaceCanonicalRel normalizes a workspace-relative path for policy checks:
+// converts backslashes and slashes uniformly, lowercases every segment, and
+// strips trailing dots/spaces (which Windows NTFS treats as equivalent names).
+func workspaceCanonicalRel(rel string) string {
+	s := strings.ReplaceAll(strings.TrimSpace(rel), "\\", "/")
+	s = strings.TrimLeft(s, "/")
+	if s == "" || s == "." {
+		return "."
+	}
+	segs := strings.Split(s, "/")
+	out := make([]string, 0, len(segs))
+	for _, seg := range segs {
+		if seg == "" || seg == "." {
+			continue
+		}
+		if seg == ".." {
+			return ".."
+		}
+		out = append(out, strings.ToLower(strings.TrimRight(seg, ". ")))
+	}
+	if len(out) == 0 {
+		return "."
+	}
+	return strings.Join(out, "/")
+}
+
+// workspacePathDenied reports whether rel lands inside a platform-internal
+// subtree that the workspace file manager must never expose or mutate.
+func workspacePathDenied(rel string) bool {
+	canon := workspaceCanonicalRel(rel)
+	if canon == ".." {
+		return true
+	}
+	for _, prefix := range workspaceDeniedPrefixes {
+		if canon == prefix || strings.HasPrefix(canon, prefix+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+// workspaceDeleteDenied reports whether deleting rel would remove a denied
+// subtree directly or indirectly (e.g. deleting "traffic" removes "traffic/_ca").
+func workspaceDeleteDenied(rel string) bool {
+	if workspacePathDenied(rel) {
+		return true
+	}
+	canon := workspaceCanonicalRel(rel)
+	if canon == "." {
+		return true
+	}
+	for _, prefix := range workspaceDeniedPrefixes {
+		if strings.HasPrefix(prefix, canon+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+// workspaceHasSymlinkComponent returns true if any existing path segment of rel
+// inside root (excluding the final segment when includeLeaf is false) is a
+// symlink. Prevents in-workspace symlinks from aliasing into denied subtrees.
+func workspaceHasSymlinkComponent(root *os.Root, rel string, includeLeaf bool) bool {
+	if rel == "." || rel == "" {
+		return false
+	}
+	segs := strings.Split(filepath.ToSlash(rel), "/")
+	limit := len(segs)
+	if !includeLeaf {
+		limit--
+	}
+	cur := ""
+	for i := 0; i < limit; i++ {
+		if segs[i] == "" || segs[i] == "." {
+			continue
+		}
+		if cur == "" {
+			cur = segs[i]
+		} else {
+			cur = filepath.Join(cur, segs[i])
+		}
+		fi, err := root.Lstat(cur)
+		if err != nil {
+			if os.IsNotExist(err) {
+				return false
+			}
+			return true
+		}
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func isRegularWorkspaceMode(m fs.FileMode) bool {
+	return m.IsRegular()
+}
+
+// workspacePath normalizes UI paths relative to the workspace directory and
+// rejects volume prefixes, traversal escapes, and denied internal subtrees.
 func workspacePath(raw string) (string, bool) {
-	name := filepath.FromSlash(strings.TrimSpace(raw))
+	normalized := strings.ReplaceAll(strings.TrimSpace(raw), "\\", "/")
+	name := filepath.FromSlash(normalized)
 	if filepath.VolumeName(name) != "" {
 		return "", false
 	}
 	sep := string(os.PathSeparator)
 	name = strings.TrimLeft(name, sep)
 	name = strings.TrimPrefix(filepath.Clean(sep+name), sep)
-	if name == "" {
+	if name == "" || name == "." {
 		return ".", true
 	}
-	return name, filepath.IsLocal(name)
+	if !filepath.IsLocal(name) || workspacePathDenied(name) {
+		return "", false
+	}
+	return name, true
 }
 
 func workspaceDisplayPath(name string) string {
@@ -73,7 +185,11 @@ func (s *Server) wsList(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer root.Close()
-	fi, err := root.Stat(name)
+	if workspaceHasSymlinkComponent(root, name, true) {
+		writeErr(w, 400, "非法路径")
+		return
+	}
+	fi, err := root.Lstat(name)
 	if err != nil {
 		writeErr(w, 404, "路径不存在")
 		return
@@ -89,13 +205,17 @@ func (s *Server) wsList(w http.ResponseWriter, r *http.Request) {
 	}
 	out := make([]wsEntry, 0, len(ents))
 	for _, e := range ents {
+		childRel := filepath.Join(name, e.Name())
+		if workspacePathDenied(childRel) {
+			continue
+		}
 		info, err := e.Info()
 		if err != nil {
 			continue
 		}
 		out = append(out, wsEntry{
 			Name:  e.Name(),
-			Path:  workspaceDisplayPath(filepath.Join(name, e.Name())),
+			Path:  workspaceDisplayPath(childRel),
 			Dir:   e.IsDir(),
 			Size:  info.Size(),
 			MTime: info.ModTime().UnixMilli(),
@@ -124,6 +244,27 @@ func (s *Server) wsRead(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer root.Close()
+	if workspaceHasSymlinkComponent(root, name, false) {
+		writeErr(w, 400, "非法路径")
+		return
+	}
+	lfi, err := root.Lstat(name)
+	if err != nil {
+		writeErr(w, 404, "文件不存在")
+		return
+	}
+	if lfi.Mode()&os.ModeSymlink != 0 {
+		writeErr(w, 404, "文件不存在")
+		return
+	}
+	if lfi.IsDir() {
+		writeErr(w, 400, "是目录，不能作为文件读取")
+		return
+	}
+	if !isRegularWorkspaceMode(lfi.Mode()) {
+		writeErr(w, 400, "仅支持读取普通文件")
+		return
+	}
 	file, err := root.Open(name)
 	if err != nil {
 		writeErr(w, 404, "文件不存在")
@@ -137,6 +278,10 @@ func (s *Server) wsRead(w http.ResponseWriter, r *http.Request) {
 	}
 	if fi.IsDir() {
 		writeErr(w, 400, "是目录，不能作为文件读取")
+		return
+	}
+	if !isRegularWorkspaceMode(fi.Mode()) || !os.SameFile(lfi, fi) {
+		writeErr(w, 400, "仅支持读取普通文件")
 		return
 	}
 	path := workspaceDisplayPath(name)
@@ -180,9 +325,19 @@ func (s *Server) wsWrite(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer root.Close()
-	if fi, err := root.Stat(name); err == nil && fi.IsDir() {
-		writeErr(w, 400, "目标是目录")
+	if workspaceHasSymlinkComponent(root, name, true) {
+		writeErr(w, 400, "非法路径")
 		return
+	}
+	if fi, err := root.Lstat(name); err == nil {
+		if fi.IsDir() {
+			writeErr(w, 400, "目标是目录")
+			return
+		}
+		if !isRegularWorkspaceMode(fi.Mode()) {
+			writeErr(w, 400, "目标不是普通文件")
+			return
+		}
 	}
 	if err := root.MkdirAll(filepath.Dir(name), 0o755); err != nil {
 		writeErr(w, 500, err.Error())
@@ -214,6 +369,10 @@ func (s *Server) wsMkdir(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer root.Close()
+	if workspaceHasSymlinkComponent(root, name, true) {
+		writeErr(w, 400, "非法路径")
+		return
+	}
 	if err := root.MkdirAll(name, 0o755); err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -233,11 +392,19 @@ func (s *Server) wsDelete(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "不能删除工作区根目录")
 		return
 	}
+	if workspaceDeleteDenied(name) {
+		writeErr(w, 400, "非法路径")
+		return
+	}
 	root := s.openWorkspace(w)
 	if root == nil {
 		return
 	}
 	defer root.Close()
+	if workspaceHasSymlinkComponent(root, name, false) {
+		writeErr(w, 400, "非法路径")
+		return
+	}
 	if _, err := root.Lstat(name); err != nil {
 		writeErr(w, 404, "路径不存在")
 		return
@@ -261,6 +428,19 @@ func (s *Server) wsDownload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer root.Close()
+	if workspaceHasSymlinkComponent(root, name, false) {
+		writeErr(w, 400, "非法路径")
+		return
+	}
+	lfi, err := root.Lstat(name)
+	if err != nil || lfi.IsDir() || lfi.Mode()&os.ModeSymlink != 0 {
+		writeErr(w, 404, "文件不存在")
+		return
+	}
+	if !isRegularWorkspaceMode(lfi.Mode()) {
+		writeErr(w, 400, "仅支持下载普通文件")
+		return
+	}
 	file, err := root.Open(name)
 	if err != nil {
 		writeErr(w, 404, "文件不存在")
@@ -270,6 +450,10 @@ func (s *Server) wsDownload(w http.ResponseWriter, r *http.Request) {
 	fi, err := file.Stat()
 	if err != nil || fi.IsDir() {
 		writeErr(w, 404, "文件不存在")
+		return
+	}
+	if !isRegularWorkspaceMode(fi.Mode()) || !os.SameFile(lfi, fi) {
+		writeErr(w, 400, "仅支持下载普通文件")
 		return
 	}
 	name = filepath.Base(name)
@@ -290,7 +474,11 @@ func (s *Server) wsUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer root.Close()
-	if fi, err := root.Stat(dir); err != nil || !fi.IsDir() {
+	if workspaceHasSymlinkComponent(root, dir, true) {
+		writeErr(w, 400, "非法路径")
+		return
+	}
+	if fi, err := root.Lstat(dir); err != nil || !fi.IsDir() {
 		writeErr(w, 400, "目标目录不存在")
 		return
 	}
@@ -306,11 +494,20 @@ func (s *Server) wsUpload(w http.ResponseWriter, r *http.Request) {
 	}
 	saved := 0
 	for _, hdr := range files {
-		name := filepath.Base(hdr.Filename) // strip any path component
+		name := filepath.Base(strings.ReplaceAll(hdr.Filename, "\\", "/")) // strip any path component
 		if name == "." || !filepath.IsLocal(name) {
 			continue
 		}
-		if err := saveUpload(hdr, filepath.Join(dir, name), root.Create); err != nil {
+		dest := filepath.Join(dir, name)
+		if workspacePathDenied(dest) {
+			writeErr(w, 400, "非法路径")
+			return
+		}
+		if fi, err := root.Lstat(dest); err == nil && !isRegularWorkspaceMode(fi.Mode()) {
+			writeErr(w, 400, "目标不是普通文件")
+			return
+		}
+		if err := saveUpload(hdr, dest, root.Create); err != nil {
 			writeErr(w, 500, err.Error())
 			return
 		}
