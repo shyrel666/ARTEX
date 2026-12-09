@@ -1,5 +1,7 @@
 github.com/Autumn-27/norma v0.4.5-0.20261124101917-d79faab3c2ae h1:zA7rjEeZTG1ZnAny7YCZR2UO+3hxatjQLJbnKQKGWwo=
 github.com/Autumn-27/norma v0.4.5-0.20261124101917-d79faab3c2ae/go.mod h1:BudWrf7iHl96FgHqFr/HwN3mKYmGjJDt+xL2ZHXfFZw=
+github.com/Autumn-27/norma v0.4.5-0.20261209013951-96a7088466d2 h1:mjbUnmsBxp0WpElTI/TyLQHbmgbRirVb9e8HPWeBqWQ=
+github.com/Autumn-27/norma v0.4.5-0.20261209013951-96a7088466d2/go.mod h1:BudWrf7iHl96FgHqFr/HwN3mKYmGjJDt+xL2ZHXfFZw=
 github.com/andybalholm/brotli v1.2.1 h1:R+f5xP285VArJDRgowrfb9DqL18yVK0gKAW/F+eTWro=
 github.com/andybalholm/brotli v1.2.1/go.mod h1:rzTDkvFWvIrjDXZHkuS16NPggd91W3kUSvPlQ1pLaKY=
 github.com/asaskevich/govalidator v0.0.0-20230301143203-a9d515a09cc2 h1:DklsrG3dyBCFEj5IhUbnKptjxatkF07cF2ak3yi77so=

@@ -3,7 +3,7 @@ module github.com/Autumn-27/artex
 go 1.27.4
 
 require (
-	github.com/Autumn-27/norma v0.4.5-0.20261124101917-d79faab3c2ae
+	github.com/Autumn-27/norma v0.4.5-0.20261209013951-96a7088466d2
 	github.com/golang-jwt/jwt/v5 v5.3.1
 	github.com/google/uuid v1.6.0
 	github.com/jackc/pgx/v5 v5.10.0
