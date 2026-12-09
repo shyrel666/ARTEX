@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"database/sql/driver"
+	"encoding/json"
 	"io"
 	"os"
 	"path/filepath"
@@ -185,6 +186,92 @@ func TestBuildToolResolve_StrictScopeDoesNotReinjectScopeTools(t *testing.T) {
 		gotNonStrict := resolve(nonStrictCtx, role, nil)
 		if !hasTool(gotNonStrict, "add_task_scope") || !hasTool(gotNonStrict, "add_company_scope") {
 			t.Fatalf("%s non-strict run missing scope tools", role)
+		}
+	}
+}
+
+func makeStubOrderTool(name string) actool.CoreTool {
+	return actool.Build(actool.Spec{
+		Name:        name,
+		Description: "stub " + name,
+		Schema:      map[string]any{"type": "object"},
+		Run: func(context.Context, json.RawMessage, *actool.ToolContext) (actool.Result, error) {
+			return actool.Text("ok"), nil
+		},
+	})
+}
+
+func TestAugmentToolsDeterministicOrderAcross20Runs(t *testing.T) {
+	pg := openSQLiteCatalogDB(t)
+	if _, err := pg.Exec(`INSERT INTO agents(id, key, name, role, builtin, enabled) VALUES (1, 'worker', 'Worker', 'worker', 1, 1)`); err != nil {
+		t.Fatal(err)
+	}
+	seedTools(pg)
+
+	preserveTestAgentHooks(t)
+	wireTools(pg, nil)
+	wireAgentAugment(pg, t.TempDir(), func() ([]actool.CoreTool, map[string][]string) {
+		// Build a fresh Go map on every call so Go's randomized map iteration
+		// order would immediately scramble output if deferredBinds were unsorted.
+		deferredBinds := map[string][]string{
+			"z_defer": {"worker"},
+			"a_defer": {"worker"},
+			"m_defer": {"worker"},
+			"c_defer": {"worker"},
+			"k_defer": {"worker"},
+			"b_defer": {"worker"},
+			"x_defer": {"worker"},
+			"e_defer": {"worker"},
+			"q_defer": {"worker"},
+			"h_defer": {"worker"},
+			"p_other": {"planner"},
+		}
+		ht := []actool.CoreTool{
+			makeStubOrderTool("z_defer"),
+			makeStubOrderTool("a_defer"),
+			makeStubOrderTool("m_defer"),
+			makeStubOrderTool("c_defer"),
+			makeStubOrderTool("k_defer"),
+			makeStubOrderTool("b_defer"),
+			makeStubOrderTool("x_defer"),
+			makeStubOrderTool("e_defer"),
+			makeStubOrderTool("q_defer"),
+			makeStubOrderTool("h_defer"),
+			makeStubOrderTool("p_other"),
+		}
+		return ht, deferredBinds
+	})
+
+	ts := agent.NewToolSet(nil, "w0")
+	wantDeferred := "a_defer,b_defer,c_defer,e_defer,h_defer,k_defer,m_defer,q_defer,x_defer,z_defer"
+
+	var refToolSeq, refDefSeq, refGlobalSeq string
+	for i := 0; i < 20; i++ {
+		base := append(ts.WorkerTools(), actool.DefaultTools()...)
+		tools, def, cleanup := agent.AugmentTools(context.Background(), "worker", base)
+		cleanup()
+
+		toolNames := make([]string, len(tools))
+		for j, tl := range tools {
+			toolNames[j] = tl.Name()
+		}
+		gotTools := strings.Join(toolNames, ",")
+		gotDef := strings.Join(def.Deferred, ",")
+		gotGlobal := strings.Join(def.GlobalNames, ",")
+
+		if gotDef != wantDeferred {
+			t.Fatalf("run %d deferred order = %q, want strictly sorted %q", i, gotDef, wantDeferred)
+		}
+		if gotGlobal != wantDeferred {
+			t.Fatalf("run %d global deferred order = %q, want strictly sorted %q", i, gotGlobal, wantDeferred)
+		}
+		if i == 0 {
+			refToolSeq, refDefSeq, refGlobalSeq = gotTools, gotDef, gotGlobal
+			continue
+		}
+		if gotTools != refToolSeq || gotDef != refDefSeq || gotGlobal != refGlobalSeq {
+			t.Fatalf("run %d non-deterministic tool ordering!\n tools : %s vs %s\n defer : %s vs %s\n global: %s vs %s",
+				i, gotTools, refToolSeq, gotDef, refDefSeq, gotGlobal, refGlobalSeq)
 		}
 	}
 }

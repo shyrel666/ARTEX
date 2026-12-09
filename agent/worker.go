@@ -318,11 +318,12 @@ func artifactSpec(dir string) string {
 	return "\n\n**中间产物输出规约**：脚本、payload、抓到的响应体、临时数据等一切中间产物，**一律写到本任务工作目录 " + dir + "**（相对路径即写在这里，也可用该绝对路径）——**不要写 /tmp、不要用其它绝对路径**。"
 }
 
-// workerArtifactSpec is the worker's 段 [C]: its per-intent run dir is pre-created
-// by the engine (ensureRunDir), so it just writes relative paths there — no manual
-// mkdir, no cross-worker name collisions.
-func workerArtifactSpec(runDir string) string {
-	return "\n\n**中间产物输出规约**：脚本、payload、抓到的响应体、临时数据等一切中间产物，**一律写到本次意图的专属工作目录 " + runDir + "**（已自动建好，直接用相对路径写在这里即可，无需再手动建目录）——**不要写 /tmp、不要用其它绝对路径**。"
+// workerArtifactSpec is the worker's static 段 [C]: it deliberately omits the
+// per-intent runDir absolute path so the static system prompt remains 100%
+// byte-identical across all intents of a task; runDir is surfaced in the dynamic
+// intent segment instead.
+func workerArtifactSpec(_ string) string {
+	return "\n\n**中间产物输出规约**：脚本、payload、抓到的响应体、临时数据等一切中间产物，**一律使用相对路径写到当前默认工作目录（引擎已为你自动创建并切入专属意图目录）**——**不要写 /tmp、不要写其它绝对路径**。"
 }
 
 // ensureRunDir builds and creates an agent's working directory under base:
@@ -379,24 +380,41 @@ func renderIntentTask(intent *db.Node) string {
 	return fmt.Sprintf("\n\n【你领到的意图（本次唯一任务：只做这一条、只产生事实、做完即停）】：\n%s\n意图 id: %d（写回 record_fact / report_finding 时传它）", string(intent.Payload), intent.ID)
 }
 
-// renderWorkerGraphOverview folds the global situational snapshot into the worker's
-// launch USER message for AWARENESS ONLY. The framing is deliberately strong: the overview
-// must NOT widen the worker's job — it still does only its assigned intent. Its sole
-// purpose is letting the worker read context (existing facts/assets/hints)
-// so it avoids redundant work and doesn't re-derive what others already found.
-func renderWorkerGraphOverview(data map[string]any) string {
-	// coverage 是给规划者判断「哪类测得少 / 要不要扩范围」的信号，与 worker「只做领到的
-	// 那条意图、别追未覆盖的点」的职责边界相悖 → 从 worker 视图里剔除。data 是本次 worker
-	// 专属的新 map，删键不影响 planner。
-	delete(data, "coverage")
+// renderWorkerLocalBrief formats workerLocalBriefData() into the Worker's initial
+// USER message (upstream lineage expanded inline + same-host facts/findings/siblings
+// + global task/goals/hints), avoiding whole-graph open_intents/cold_digests bloat.
+func renderWorkerLocalBrief(data map[string]any) string {
+	if len(data) == 0 {
+		return ""
+	}
 	b, err := json.Marshal(data)
 	if err != nil {
-		return "" // fall back silently: the worker just won't have the global context
+		return ""
 	}
-	return "\n\n【全局探索态势（只读，帮你把自己这条意图放进大局看）】：\n" +
-		"下面是整个任务当前的探索概况。用途有两个：一是知道别人已发现什么，别重复；二是让你探自己这条意图时，能联想到它和全局的关系。\n" +
-		"**发散是好事**：探本意图时尽管深想、多联想。唯一的界线是——别真的动手去执行别的意图（那是别的 worker 的事，由规划者调度）。但凡你联想到有价值的线索（跨资产的联动、疑似另一条利用链的入口、全局层面的可疑点），**务必写进 fact 交规划者**——这是你重要的产出，不是可有可无。宁可多报一条让规划者判断，也别自己咽下去。\n" +
+	return "\n\n【本意图局部态势与上游线索（只读：上游父节点已展开完整证据，同主机已知事实勿重复探测；发现有价值的跨资产新线索请写进 record_fact 交规划者）】：\n" +
 		string(b)
+}
+
+// applyWorkerSystemPromptAndNoa wires the Worker's static/dynamic system prompt
+// layers around enableNoa so System[:DynamicBoundary] stays 100% byte-identical
+// across all intents of a task regardless of whether noa is enabled.
+func applyWorkerSystemPromptAndNoa(
+	opts *agentcore.Options,
+	staticRole string,
+	def DeferredInfo,
+	dynamicTail string,
+	noaEnabledFn func() bool,
+	workDir string,
+	noaSession string,
+) {
+	staticSys, _ := deferredSystem(staticRole, def)
+	opts.SystemPrompt = staticSys
+	enableNoa(opts, noaEnabledFn, workDir, noaSession, noaWarn(noaSession))
+	staticBoundary := len(opts.SystemPrompt) + len(opts.AppendSystemPrompt)
+	if trimmed := strings.TrimSpace(dynamicTail); trimmed != "" {
+		opts.AppendSystemPrompt = append(opts.AppendSystemPrompt, trimmed)
+	}
+	opts.DynamicBoundary = staticBoundary
 }
 
 // Execute runs one intent. hooks (the per-task Guard) gates every tool call; may
@@ -465,18 +483,20 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	// The run-wide intent is not the current tool action. Do not forward it or
 	// inherit a parent run's background into the action reviewer.
 	ctx = intercept.WithReviewContext(ctx, runDir, intercept.ReviewBackground{})
-	overview := renderWorkerGraphOverview(tsx.graphOverviewData())
-	sysBody := workerSystemCtxWithOptions(ctx, w.proxyAddr, w.isTrafficRecording(), w.strictScope, w.workDir, runDir)
+	overview := renderWorkerLocalBrief(tsx.workerLocalBriefData(intent))
+	staticRole := workerSystemCtxWithOptions(ctx, w.proxyAddr, w.isTrafficRecording(), w.strictScope, w.workDir, "")
+
+	var dynBody strings.Builder
 	if w.wantConstraints() {
-		sysBody += constraintBlock(ts) // 操作约束(若有)注入系统提示,worker 执行时严格遵守
+		dynBody.WriteString(constraintBlock(ts)) // 操作约束(若有)注入动态尾部,worker 执行时严格遵守
 	}
-	// 意图块 → 意图锚定资产块 → 启动指令，依次追加到 system 尾部（与 constraintBlock 同一套追加法）。
-	sysBody += renderIntentTask(intent)
+	// 意图块 → 意图锚定资产紧凑投影 → 专属目录说明 → 启动指令，统一归入 DynamicBoundary 之后的动态块。
+	dynBody.WriteString(renderIntentTask(intent))
 	if as != nil {
 		if ids := intentAssetIDs(intent); len(ids) > 0 {
 			if assets, err := as.GetByIDs(ids); err == nil && len(assets) > 0 {
-				if b, err := json.Marshal(assets); err == nil {
-					sysBody += "\n\n本意图 asset_ids 对应的目标资产：\n" + string(b)
+				if compactJSON := marshalCompactAssetsForWorker(assets); compactJSON != "" {
+					dynBody.WriteString("\n\n本意图 asset_ids 对应的目标资产：\n" + compactJSON)
 				}
 				// 意图明确针对的这些资产 → 自动纳入任务测试范围（与 insertAssets 同一套
 				// 保守粒度）。upsertTaskScope 的 ON CONFLICT DO NOTHING + uq_task_scope
@@ -490,23 +510,24 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 			}
 		}
 	}
-	sysBody += "\n\n开始执行上面这条意图：只做它、只产生事实、assets、finding、做完即停。"
-	system, boundary := deferredSystem(sysBody, def)
+	dynBody.WriteString("\n\n本次意图专属工作目录（当前默认 CWD）：" + runDir)
+	dynBody.WriteString("\n\n开始执行上面这条意图：只做它、只产生事实、assets、finding、做完即停。")
+
 	// 任务级 deadline(经 ctx 注入)夹逼本 run 的墙钟预算 + 决定收尾词(见 taskclock.go)。
+	// DisabledTools 传 nil 以保持收尾轮顶层 tools Schema 100% 不变（防前缀缓存击穿）；
+	// Bash/WebFetch/web_search/shell_* 改由 inflightHookTracker 单向锁存 PreToolUse 拦截。
 	tc := taskClockFrom(ctx)
 	maxDur, clamped := clampMaxDuration(tc.DeadlineUnix, w.runTimeout)
-	settle := wrapupSettlementCtx(ctx, "worker", []string{"Bash"})
+	settle := wrapupSettlementCtx(ctx, "worker", nil)
 	if tc.DeadlineUnix > 0 {
-		settle = wrapupSettlementForTaskCtx(ctx, "worker", []string{"Bash"}, clamped)
+		settle = wrapupSettlementForTaskCtx(ctx, "worker", nil, clamped)
 	}
 	opts := agentcore.Options{
-		Provider:        w.prov,
-		SystemPrompt:    system,
-		DynamicBoundary: boundary,
-		Tools:           tools,
-		DeferredTools:   def.Deferred,
-		UnlockSet:       def.Unlock,
-		PermissionMode:  permission.ModeBypass,
+		Provider:       w.prov,
+		Tools:          tools,
+		DeferredTools:  def.Deferred,
+		UnlockSet:      def.Unlock,
+		PermissionMode: permission.ModeBypass,
 		// WebFetch 走记录代理，其 HTTP 与 curl 一样被留痕；严格模式下禁用以阻断 proxyconnect 直连回退。
 		EnableWebFetch: !w.strictScope,
 		WebFetchProxy:  w.proxyAddr,
@@ -527,15 +548,13 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		// 墙钟预算,轮边界判,不打断半路;0 = 不限。有任务级 deadline 时夹逼到 min(自身预算,
 		// 距 deadline 剩余),让本 run 在任务到点时自然进收尾(见 taskclock.go)。
 		MaxDuration: maxDur,
-		// 命中预算(轮次 OR 时长)→ SDK 跑一轮收尾(隐藏 Bash),把已识别的写回,避免烂尾。
-		// clamped(被任务 deadline 夹逼)时用 PromptByReason:因超时=任务到点→任务超时词,
-		// 因步数=夹逼窗口内步数先耗尽→回落 per-run 词。非 clamped 维持纯 per-run。
+		// 命中预算(轮次 OR 时长)→ SDK 跑一轮收尾,把已识别的写回,避免烂尾。
 		Settlement: settle,
 		// large tool output spills to cmd-output/ with a head + pointer (SDK tool.Capture);
 		// full output preserved on disk. 截断上限用 SDK 默认(30000 字符)。
 		ToolOutputDir: cmdOutDir(runDir),
 		Compaction:    compactionConfig(w.compactionWindow()), // long tool-heavy runs stay within the window
-		Todos:         actool.NewTodoStore(),                  // 会话级临时待办（TodoWrite），纯规划用，退出即丢
+		Todos:         nil,                                    // Worker 单意图短平快执行，移除 TodoStore 与 TodoWrite 工具税
 		NonStreaming:  w.nonStreaming(),                       // 该 profile 选非流式时走 Provider.Complete
 		MaxTokens:     w.maxTokens(),                          // 0 = 不发上限,由服务端默认值决定
 	}
@@ -556,20 +575,19 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 			emit(r)
 		}
 	}
-	// 意图 / 启动指令 / 意图锚定资产已随 system prompt 下发（见上方 sysBody 组装）。
-	// 这条启动 user 消息只承载【全局态势 overview】——可降级的了解大局信息，压掉无碍。
-	// overview 罕见地 marshal 失败为空时，回退一句启动词，避免首轮出现空 user 消息。
+	// 意图 / 启动指令 / 意图锚定资产已随 system 动态尾部下发。
+	// 这条启动 user 消息承载本意图局部态势与上游父线索展开（WorkerLocalBrief）。
 	input := overview
 	if strings.TrimSpace(input) == "" {
 		input = "开始执行 system 里领到的意图：只做它、只产生事实、assets、finding、做完即停。"
 	}
 
-	// 实验功能:开启后由 noa 接管上下文压缩(归档集中在 <workDir>/noa/<SessionID> 下,持久)。
+	// 先挂载静态 SystemPrompt 并执行 enableNoa，再后置锁定 DynamicBoundary、追加动态意图段。
 	noaSession := WorkerSessionID(ts.ID(), intent.ID)
-	enableNoa(&opts, w.noaEnabledFn, w.workDir, noaSession, noaWarn(noaSession))
+	applyWorkerSystemPromptAndNoa(&opts, staticRole, def, dynBody.String(), w.noaEnabledFn, w.workDir, noaSession)
 	ctx = attachSideCapture(ctx, &opts)
 	ctx = intercept.WithToolSchemas(ctx, opts.Tools)
-	s, tracker := newTrackedSession(opts)
+	s, tracker := newTrackedSessionWithSettlementBlock(opts, workerSettlementBlockedTools)
 	defer s.Close() // release the session's background-task manager (temp dir + processes)
 	defer tracker.CloseAndWait()
 

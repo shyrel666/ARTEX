@@ -21,11 +21,10 @@ type WorkerVars struct{ ProxyAddr, WorkerName, DataDir, Now string }
 type MainVars struct{ Goal, AssetSummary, FindingsSummary, DataDir, Now string }
 type GoalsVars struct{ EngagementDescription, DataDir, Now string }
 
-// nowStr is the server-local wall-clock string exposed as the universal {{.Now}}
-// prompt variable. renderSystem runs on every agent turn/round, so this is fresh
-// each run — a prompt can subtract it from a fixed start stamp to reason about
-// elapsed time (e.g. a timed benchmark's "last N hours" window).
-func nowStr() string { return time.Now().Format("2006-01-02 15:04:05 MST") }
+// nowStr is the server-local day-granularity date string exposed as the universal
+// {{.Now}} prompt variable. Day granularity avoids second-level variations that
+// would bust prompt prefix caches across turns/workers referencing {{.Now}}.
+func nowStr() string { return time.Now().Format("2006-01-02 MST") }
 
 // renderSystem returns the rendered system-prompt BODY (段 [A]) for agentKey.
 // Precedence: the DB-stored template (if any) over the built-in default template

@@ -65,3 +65,22 @@ func TestChatUnknownVarFallsBack(t *testing.T) {
 		t.Fatalf("expected fallback to DefaultAssistantPrompt, got: %q", out)
 	}
 }
+
+func TestNowStrIsDayGranularAndWorkerStaticSystemIdenticalAcrossIntents(t *testing.T) {
+	now := nowStr()
+	if strings.Contains(now, ":") {
+		t.Fatalf("nowStr()=%q still contains time-of-day colons; want day-level YYYY-MM-DD MST", now)
+	}
+	if !strings.HasPrefix(now, time.Now().Format("2006-01-02 ")) {
+		t.Fatalf("nowStr()=%q missing YYYY-MM-DD prefix", now)
+	}
+
+	sys1 := workerSystemCtxWithOptions(t.Context(), "http://127.0.0.1:8080", true, true, "/data/artex", "/data/artex/tasks/7/i101")
+	sys2 := workerSystemCtxWithOptions(t.Context(), "http://127.0.0.1:8080", true, true, "/data/artex", "/data/artex/tasks/7/i999")
+	if sys1 != sys2 {
+		t.Fatalf("worker static system prompt differs across intents:\nsys1=%s\nsys2=%s", sys1, sys2)
+	}
+	if strings.Contains(sys1, "i101") || strings.Contains(sys2, "i999") {
+		t.Fatalf("worker static system prompt still leaks per-intent runDir: %q", sys1)
+	}
+}

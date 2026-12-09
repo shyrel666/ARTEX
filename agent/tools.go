@@ -4,6 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/url"
+	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -537,7 +540,6 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 					m["denominator"] = cov.Denominator
 					m["tested"] = cov.Tested
 					m["by_type"] = cov.ByType
-					m["note"] = "coverage资产测试覆盖度（包括接口等各种相关资产），粗略估计、仅供参考：包含当前任务与直接关联任务的 scope、事实锚点；关联 scope 只读。容器型资产/大量枚举会让它偏低，勿据此认为已测完；可用 add_task_scope 增补本任务范围、list_untested_assets 看未测资产【通常不调用list_untested_assets，按照任务推进即可】；"
 					if cov.Denominator == 0 {
 						m["pct"] = nil
 						m["status"] = "范围未锚定"
@@ -556,6 +558,804 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 			}
 		}
 	}
+	return out
+}
+
+func oneLineText(v any) string {
+	if v == nil {
+		return ""
+	}
+	s := strings.TrimSpace(fmt.Sprint(v))
+	if s == "" {
+		return ""
+	}
+	s = strings.ReplaceAll(s, "\r\n", " ")
+	s = strings.ReplaceAll(s, "\n", " ")
+	s = strings.ReplaceAll(s, "\r", " ")
+	return s
+}
+
+func formatIDListRef(v any, hashPrefix bool) string {
+	var parts []string
+	appendItem := func(x any) {
+		if x == nil {
+			return
+		}
+		s := strings.TrimSpace(fmt.Sprint(x))
+		if s == "" || s == "<nil>" {
+			return
+		}
+		if hashPrefix && !strings.HasPrefix(s, "#") {
+			s = "#" + s
+		}
+		parts = append(parts, s)
+	}
+	switch arr := v.(type) {
+	case []int64:
+		for _, id := range arr {
+			if id > 0 {
+				appendItem(id)
+			}
+		}
+	case []int:
+		for _, id := range arr {
+			if id > 0 {
+				appendItem(id)
+			}
+		}
+	case []any:
+		for _, item := range arr {
+			appendItem(item)
+		}
+	}
+	return strings.Join(parts, ",")
+}
+
+func formatCompactIntentLine(m map[string]any) string {
+	idStr := fmt.Sprint(m["id"])
+	var tags []string
+	if st := oneLineText(m["state"]); st != "" {
+		tags = append(tags, st)
+	}
+	pStr := formatIDListRef(m["parents"], true)
+	yStr := formatIDListRef(m["yields"], true)
+	switch {
+	case pStr != "" && yStr != "":
+		tags = append(tags, "p:"+pStr+"→y:"+yStr)
+	case pStr != "":
+		tags = append(tags, "p:"+pStr)
+	case yStr != "":
+		tags = append(tags, "y:"+yStr)
+	}
+	if assets := formatIDListRef(m["asset_ids"], false); assets != "" {
+		tags = append(tags, "assets:"+assets)
+	}
+	if inh, _ := m["inherited"].(bool); inh {
+		tags = append(tags, fmt.Sprintf("src_task:%v", m["source_task_id"]))
+	}
+	summary := oneLineText(m["summary"])
+	if len(tags) == 0 {
+		return fmt.Sprintf("#%s %s", idStr, summary)
+	}
+	return fmt.Sprintf("#%s [%s] %s", idStr, strings.Join(tags, "|"), summary)
+}
+
+func formatCompactFactOrFindingLine(m map[string]any) string {
+	idStr := fmt.Sprint(m["id"])
+	var tags []string
+	if st := oneLineText(m["state"]); st != "" {
+		tags = append(tags, st)
+	}
+	if sev := oneLineText(m["severity"]); sev != "" {
+		tags = append(tags, sev)
+	}
+	if vc := oneLineText(m["vulnclass"]); vc != "" {
+		tags = append(tags, vc)
+	}
+	if conf := oneLineText(m["confidence"]); conf != "" {
+		tags = append(tags, conf)
+	}
+	if from, ok := m["from_intent"]; ok && from != nil {
+		fromStr := strings.TrimSpace(fmt.Sprint(from))
+		if fromStr != "" && fromStr != "0" {
+			tags = append(tags, "from:#"+fromStr)
+		}
+	}
+	if inh, _ := m["inherited"].(bool); inh {
+		tags = append(tags, fmt.Sprintf("src_task:%v", m["source_task_id"]))
+	}
+	summary := oneLineText(m["summary"])
+	if len(tags) == 0 {
+		return fmt.Sprintf("#%s %s", idStr, summary)
+	}
+	return fmt.Sprintf("#%s [%s] %s", idStr, strings.Join(tags, "|"), summary)
+}
+
+func mapSliceFromAny(v any) ([]map[string]any, bool) {
+	switch arr := v.(type) {
+	case []map[string]any:
+		return arr, true
+	case []any:
+		out := make([]map[string]any, 0, len(arr))
+		for _, el := range arr {
+			item, ok := el.(map[string]any)
+			if !ok {
+				return nil, false
+			}
+			out = append(out, item)
+		}
+		return out, true
+	default:
+		return nil, false
+	}
+}
+
+// formatGraphOverviewForPrompt renders graphOverviewData()'s five high-cardinality
+// node lists (open_intents, running_intents, recent_done_intents, recent_facts,
+// finding_list) into self-describing single-line entries while leaving the input
+// Go map untouched for callers and tool JSON output.
+func formatGraphOverviewForPrompt(data map[string]any) string {
+	if len(data) == 0 {
+		return "{}"
+	}
+	view := make(map[string]any, len(data))
+	for k, v := range data {
+		switch k {
+		case "open_intents", "running_intents", "recent_done_intents":
+			if items, ok := mapSliceFromAny(v); ok {
+				lines := make([]string, 0, len(items))
+				for _, it := range items {
+					lines = append(lines, formatCompactIntentLine(it))
+				}
+				view[k] = lines
+				continue
+			}
+		case "recent_facts", "finding_list":
+			if items, ok := mapSliceFromAny(v); ok {
+				lines := make([]string, 0, len(items))
+				for _, it := range items {
+					lines = append(lines, formatCompactFactOrFindingLine(it))
+				}
+				view[k] = lines
+				continue
+			}
+		}
+		view[k] = v
+	}
+	b, err := json.Marshal(view)
+	if err != nil {
+		return ""
+	}
+	return string(b)
+}
+
+const (
+	workerCompactAssetMaxParams    = 15
+	workerCompactAssetMaxOpenPorts = 20
+	workerParentNodeMaxRunes       = 1500
+	workerRelatedHostMaxRunes      = 4000
+)
+
+// marshalCompactAssetsForWorker projects target assets to non-empty core operational
+// fields only, capping huge params (>15) and open_ports (>20) arrays with an
+// explicit pointer to list_assets(ids=[...]).
+func marshalCompactAssetsForWorker(assets []*db.Asset) string {
+	if len(assets) == 0 {
+		return ""
+	}
+	projected := make([]map[string]any, 0, len(assets))
+	ids := make([]int64, 0, len(assets))
+	truncatedAny := false
+	for _, a := range assets {
+		if a == nil {
+			continue
+		}
+		ids = append(ids, a.ID)
+		m := map[string]any{
+			"id":   a.ID,
+			"type": a.Type,
+		}
+		if a.Domain != "" {
+			m["domain"] = a.Domain
+		}
+		if a.IP != "" {
+			m["ip"] = a.IP
+		}
+		if a.URL != "" {
+			m["url"] = a.URL
+		}
+		if a.Method != "" {
+			m["method"] = a.Method
+		}
+		if a.ServiceName != "" {
+			m["service_name"] = a.ServiceName
+		}
+		if a.Port != nil {
+			m["port"] = *a.Port
+		}
+		if a.StatusCode != nil {
+			m["status_code"] = *a.StatusCode
+		}
+		if a.PageTitle != "" {
+			m["page_title"] = a.PageTitle
+		}
+		if a.AppName != "" {
+			m["app_name"] = a.AppName
+		}
+		if a.BundleID != "" {
+			m["bundle_id"] = a.BundleID
+		}
+		if len(a.Technologies) > 0 {
+			m["technologies"] = a.Technologies
+		}
+		if len(a.Auth) > 0 {
+			m["auth"] = a.Auth
+		}
+		if len(a.Params) > 0 {
+			if len(a.Params) > workerCompactAssetMaxParams {
+				m["params"] = a.Params[:workerCompactAssetMaxParams]
+				m["params_total"] = len(a.Params)
+				truncatedAny = true
+			} else {
+				m["params"] = a.Params
+			}
+		}
+		if len(a.OpenPorts) > 0 {
+			if len(a.OpenPorts) > workerCompactAssetMaxOpenPorts {
+				m["open_ports"] = a.OpenPorts[:workerCompactAssetMaxOpenPorts]
+				m["open_ports_total"] = len(a.OpenPorts)
+				truncatedAny = true
+			} else {
+				m["open_ports"] = a.OpenPorts
+			}
+		}
+		projected = append(projected, m)
+	}
+	b, err := json.Marshal(projected)
+	if err != nil {
+		return ""
+	}
+	out := string(b)
+	if truncatedAny {
+		idBytes, _ := json.Marshal(ids)
+		out += fmt.Sprintf("\n（部分超长 params/open_ports 已截断，完整参数调 list_assets(ids=%s)）", string(idBytes))
+	}
+	return out
+}
+
+var urlHostFallbackRe = regexp.MustCompile(`(?i)https?://([a-z0-9.-]+|\[\:[0-9a-f:]+\])`)
+
+func addNormalizedHost(hosts map[string]bool, raw string) {
+	raw = strings.ToLower(strings.TrimSpace(raw))
+	if raw == "" {
+		return
+	}
+	if strings.Contains(raw, "://") {
+		if u, err := url.Parse(raw); err == nil && u.Hostname() != "" {
+			hosts[strings.ToLower(u.Hostname())] = true
+			return
+		}
+	}
+	if h, _, ok := strings.Cut(raw, ":"); ok && h != "" && !strings.Contains(h, "]") && strings.Count(raw, ":") == 1 {
+		hosts[h] = true
+		return
+	}
+	hosts[raw] = true
+}
+
+func extractNodeAssetIDs(payload map[string]any) []int64 {
+	if len(payload) == 0 {
+		return nil
+	}
+	var out []int64
+	parseAny := func(v any) {
+		switch x := v.(type) {
+		case float64:
+			if int64(x) > 0 {
+				out = append(out, int64(x))
+			}
+		case int64:
+			if x > 0 {
+				out = append(out, x)
+			}
+		case int:
+			if x > 0 {
+				out = append(out, int64(x))
+			}
+		case json.Number:
+			if n, err := x.Int64(); err == nil && n > 0 {
+				out = append(out, n)
+			}
+		case string:
+			if n, err := strconv.ParseInt(strings.TrimSpace(x), 10, 64); err == nil && n > 0 {
+				out = append(out, n)
+			}
+		}
+	}
+	for _, key := range []string{"asset_ids", "target_ids"} {
+		if arr, ok := payload[key].([]any); ok {
+			for _, elem := range arr {
+				parseAny(elem)
+			}
+		}
+	}
+	if single, ok := payload["target_id"]; ok {
+		parseAny(single)
+	}
+	return out
+}
+
+func extractNodeParentIDs(payload map[string]any) []int64 {
+	if len(payload) == 0 {
+		return nil
+	}
+	arr, ok := payload["parent_ids"].([]any)
+	if !ok {
+		return nil
+	}
+	var out []int64
+	for _, elem := range arr {
+		switch x := elem.(type) {
+		case float64:
+			if int64(x) > 0 {
+				out = append(out, int64(x))
+			}
+		case string:
+			if n, err := strconv.ParseInt(strings.TrimSpace(x), 10, 64); err == nil && n > 0 {
+				out = append(out, n)
+			}
+		}
+	}
+	return out
+}
+
+func textMatchesAnyHost(text string, hosts map[string]bool) bool {
+	if len(hosts) == 0 || text == "" {
+		return false
+	}
+	lower := strings.ToLower(text)
+	for h := range hosts {
+		if h != "" && strings.Contains(lower, h) {
+			return true
+		}
+	}
+	return false
+}
+
+// workerLocalBriefData builds a focused 4-layer situational brief for one Worker
+// intent instead of dumping the global 30 open_intents, 15 cold_digests, and 48K
+// related_tasks:
+//  1. Upstream lineage direct expansion (parent facts/findings inline with detail+evidence, <=1500 runes/node);
+//  2. Same-asset / same-host local unfolded facts, findings, and sibling intents;
+//  3. Global task anchors (task root, goals, hints, macro counts);
+//  4. Related source tasks pruned strictly to matching target hosts (<=4000 runes total).
+func (t *ToolSet) workerLocalBriefData(intent *db.Node) map[string]any {
+	out := map[string]any{}
+	if t == nil || t.ts == nil {
+		return out
+	}
+
+	// Layer 3: Global task anchors (task, goals, hints, macro counts).
+	if description, goal, err := t.ts.Root(); err == nil {
+		out["task"] = map[string]any{"description": description, "goal": goal}
+	}
+	goals, _ := t.ts.ListByKind(db.KindGoal, 100)
+	gsum := make([]map[string]any, 0, len(goals))
+	for _, g := range goals {
+		var p map[string]any
+		_ = json.Unmarshal(g.Payload, &p)
+		gsum = append(gsum, map[string]any{"id": g.ID, "state": g.State, "text": p["text"]})
+	}
+	out["goals"] = gsum
+
+	hints, _ := t.ts.ListByKind(db.KindHint, 50)
+	hsum := make([]map[string]any, 0, len(hints))
+	for _, h := range hints {
+		var p map[string]any
+		_ = json.Unmarshal(h.Payload, &p)
+		hint := map[string]any{"id": h.ID, "state": h.State, "text": p["text"]}
+		if t.trafficBindingEnabled() && p["traffic_refs"] != nil {
+			hint["traffic_refs"] = p["traffic_refs"]
+		}
+		hsum = append(hsum, hint)
+	}
+	out["hints"] = hsum
+
+	edges, _ := t.ts.Edges(5000)
+	parentsOf := map[int64][]int64{}
+	yieldsOf := map[int64][]int64{}
+	factFrom := map[int64]int64{}
+	for _, e := range edges {
+		switch e.Rel {
+		case db.RelDerivedFrom, db.RelSpawns:
+			parentsOf[e.To] = append(parentsOf[e.To], e.From)
+		case db.RelYields:
+			yieldsOf[e.From] = append(yieldsOf[e.From], e.To)
+			factFrom[e.To] = e.From
+		}
+	}
+
+	digestView := loadCompatibleDigestView(t.ts, false)
+	hidden := digestView.hidden
+
+	allIntents, _ := t.ts.ListByKind(db.KindIntent, 300)
+	runningCount := 0
+	for _, n := range allIntents {
+		if n.State == "running" {
+			runningCount++
+		}
+	}
+	vulnNodes, _ := t.ts.ListByKind(db.KindFinding, 1000)
+	factNodes, _ := t.ts.ListByKind(db.KindFact, 1000)
+	counts := map[string]any{
+		"facts_total":    len(factNodes),
+		"findings_total": len(vulnNodes),
+		"running_count":  runningCount,
+	}
+	if fo, err := t.ts.CountOpenIntents(); err == nil {
+		counts["frontier_open"] = fo
+	}
+	if dt, err := t.ts.CountFinishedIntents(); err == nil {
+		counts["done_intents_total"] = dt
+	}
+	out["counts"] = counts
+
+	// Layer 1: Upstream lineage direct expansion (full summary + detail + evidence, <=1500 runes per node).
+	originFactID, _ := t.ts.OriginFactID()
+	var intentPayload map[string]any
+	if intent != nil {
+		_ = json.Unmarshal(intent.Payload, &intentPayload)
+	}
+	var candidateParents []int64
+	seenParent := map[int64]bool{}
+	pushParent := func(pid int64) {
+		if pid <= 0 || pid == originFactID || seenParent[pid] {
+			return
+		}
+		if intent != nil && pid == intent.ID {
+			return
+		}
+		seenParent[pid] = true
+		candidateParents = append(candidateParents, pid)
+	}
+	if intent != nil {
+		for _, pid := range parentsOf[intent.ID] {
+			pushParent(pid)
+		}
+	}
+	for _, pid := range extractNodeParentIDs(intentPayload) {
+		pushParent(pid)
+	}
+
+	var expandedParents []map[string]any
+	expandOneNode := func(n *db.Node) {
+		if n == nil || len(expandedParents) >= 10 {
+			return
+		}
+		if n.Kind != db.KindFact && n.Kind != db.KindFinding && n.Kind != db.KindIntent {
+			return
+		}
+		var p map[string]any
+		_ = json.Unmarshal(n.Payload, &p)
+		nb := overviewTextBudget{remaining: workerParentNodeMaxRunes}
+		entry := map[string]any{
+			"id":    n.ID,
+			"kind":  n.Kind,
+			"state": n.State,
+		}
+		if n.Inherited {
+			entry["inherited"] = true
+			entry["source_task_id"] = n.SourceTaskID
+		}
+		if conf, ok := p["confidence"].(string); ok && conf != "" {
+			entry["confidence"] = conf
+		}
+		if vc, ok := p["vulnclass"].(string); ok && vc != "" {
+			entry["vulnclass"] = vc
+		}
+		if sev, ok := p["severity"].(string); ok && sev != "" {
+			entry["severity"] = sev
+		}
+		if sum := nb.take(p["summary"], 500); sum != "" {
+			entry["summary"] = sum
+		}
+		if det := nb.take(p["detail"], 1200); det != "" {
+			entry["detail"] = det
+		}
+		if ev := nb.take(p["evidence"], 1200); ev != "" {
+			entry["evidence"] = ev
+		}
+		expandedParents = append(expandedParents, entry)
+	}
+
+	for _, pid := range candidateParents {
+		pNode, err := t.ts.GetNodeWithSources(pid)
+		if err != nil || pNode == nil {
+			continue
+		}
+		expandOneNode(pNode)
+		// If the upstream parent is an earlier intent, also surface the facts/findings it yielded.
+		if pNode.Kind == db.KindIntent {
+			for _, yid := range yieldsOf[pNode.ID] {
+				if seenParent[yid] {
+					continue
+				}
+				seenParent[yid] = true
+				if yNode, yerr := t.ts.GetNodeWithSources(yid); yerr == nil && yNode != nil {
+					expandOneNode(yNode)
+				}
+			}
+		}
+	}
+	if len(expandedParents) > 0 {
+		out["parent_nodes"] = expandedParents
+	}
+
+	// Layer 2: Same-asset / same-host local context.
+	targetAssets := map[int64]bool{}
+	targetHosts := map[string]bool{}
+	for _, aid := range intentAssetIDs(intent) {
+		if aid > 0 {
+			targetAssets[aid] = true
+		}
+	}
+	for _, aid := range extractNodeAssetIDs(intentPayload) {
+		targetAssets[aid] = true
+	}
+	if t.as != nil && len(targetAssets) > 0 {
+		seedIDs := make([]int64, 0, len(targetAssets))
+		for aid := range targetAssets {
+			seedIDs = append(seedIDs, aid)
+		}
+		sort.Slice(seedIDs, func(i, j int) bool { return seedIDs[i] < seedIDs[j] })
+		if assets, err := t.as.GetByIDs(seedIDs); err == nil {
+			for _, a := range assets {
+				if a == nil {
+					continue
+				}
+				addNormalizedHost(targetHosts, a.Domain)
+				addNormalizedHost(targetHosts, a.IP)
+				addNormalizedHost(targetHosts, a.URL)
+			}
+		}
+		if t.taskID > 0 && len(targetHosts) > 0 {
+			if taskAssets, err := t.as.QueryByTask(t.taskID, "", 500, 0); err == nil {
+				for _, a := range taskAssets {
+					if a == nil {
+						continue
+					}
+					if (a.Domain != "" && targetHosts[strings.ToLower(a.Domain)]) ||
+						(a.IP != "" && targetHosts[strings.ToLower(a.IP)]) ||
+						textMatchesAnyHost(a.URL, targetHosts) {
+						targetAssets[a.ID] = true
+					}
+				}
+			}
+		}
+	}
+	if len(targetHosts) == 0 && intentPayload != nil {
+		if sum, _ := intentPayload["summary"].(string); sum != "" {
+			for _, m := range urlHostFallbackRe.FindAllStringSubmatch(sum, 4) {
+				if len(m) == 2 {
+					addNormalizedHost(targetHosts, m[1])
+				}
+			}
+		}
+	}
+
+	anchoredNodes := map[int64]bool{}
+	if len(targetAssets) > 0 {
+		assetList := make([]int64, 0, len(targetAssets))
+		for aid := range targetAssets {
+			assetList = append(assetList, aid)
+		}
+		sort.Slice(assetList, func(i, j int) bool { return assetList[i] < assetList[j] })
+		if len(assetList) > 40 {
+			assetList = assetList[:40]
+		}
+		for _, aid := range assetList {
+			if refs, err := t.ts.AssetRefs(aid); err == nil {
+				for _, r := range refs {
+					anchoredNodes[r.ID] = true
+				}
+			}
+		}
+	}
+
+	hasLocalScope := len(targetAssets) > 0 || len(targetHosts) > 0
+	matchesLocal := func(n *db.Node) (map[string]any, bool) {
+		var p map[string]any
+		_ = json.Unmarshal(n.Payload, &p)
+		if !hasLocalScope {
+			return p, true
+		}
+		if anchoredNodes[n.ID] {
+			return p, true
+		}
+		for _, aid := range extractNodeAssetIDs(p) {
+			if targetAssets[aid] {
+				return p, true
+			}
+		}
+		if sum, _ := p["summary"].(string); textMatchesAnyHost(sum, targetHosts) {
+			return p, true
+		}
+		if det, _ := p["detail"].(string); textMatchesAnyHost(det, targetHosts) {
+			return p, true
+		}
+		return p, false
+	}
+
+	localFactCap := 20
+	if !hasLocalScope {
+		localFactCap = 6
+	}
+	var localFacts []string
+	for _, n := range factNodes {
+		if len(localFacts) >= localFactCap {
+			break
+		}
+		if n.ID == originFactID || hidden(n.ID) {
+			continue
+		}
+		p, ok := matchesLocal(n)
+		if !ok {
+			continue
+		}
+		m := compactNode(n)
+		if from := factFrom[n.ID]; from > 0 {
+			m["from_intent"] = from
+		}
+		if conf, ok := p["confidence"].(string); ok && conf != "" {
+			m["confidence"] = conf
+		}
+		localFacts = append(localFacts, formatCompactFactOrFindingLine(m))
+	}
+	out["local_facts"] = localFacts
+
+	localFindingCap := 15
+	if !hasLocalScope {
+		localFindingCap = 5
+	}
+	var localFindings []string
+	for _, n := range vulnNodes {
+		if len(localFindings) >= localFindingCap {
+			break
+		}
+		if _, ok := matchesLocal(n); !ok {
+			continue
+		}
+		m := compactFinding(n)
+		if from := factFrom[n.ID]; from > 0 {
+			m["from_intent"] = from
+		}
+		localFindings = append(localFindings, formatCompactFactOrFindingLine(m))
+	}
+	out["local_findings"] = localFindings
+
+	siblingCap := 10
+	if !hasLocalScope {
+		siblingCap = 5
+	}
+	var siblingNodes []*db.Node
+	for _, n := range allIntents {
+		if len(siblingNodes) >= siblingCap {
+			break
+		}
+		if intent != nil && n.ID == intent.ID {
+			continue
+		}
+		switch n.State {
+		case "running":
+		case "done", "blocked", "exhausted":
+			if hidden(n.ID) {
+				continue
+			}
+		default:
+			continue // drop all open_intents from Worker view
+		}
+		if !hasLocalScope && n.State != "running" {
+			continue
+		}
+		if _, ok := matchesLocal(n); !ok {
+			continue
+		}
+		siblingNodes = append(siblingNodes, n)
+	}
+	siblingCompact := compactIntents(siblingNodes, parentsOf, yieldsOf)
+	siblingLines := make([]string, 0, len(siblingCompact))
+	for _, item := range siblingCompact {
+		siblingLines = append(siblingLines, formatCompactIntentLine(item))
+	}
+	out["sibling_intents"] = siblingLines
+
+	// Layer 4: Related tasks strictly filtered to targetHosts and capped at 4,000 runes.
+	if len(targetHosts) > 0 {
+		if sources, err := t.ts.DirectSourceStores(); err == nil && len(sources) > 0 {
+			if len(sources) > db.MaxTaskSourceCount {
+				sources = sources[:db.MaxTaskSourceCount]
+			}
+			relBudget := overviewTextBudget{remaining: workerRelatedHostMaxRunes}
+			var relLines []string
+			for _, src := range sources {
+				if relBudget.remaining <= 0 {
+					break
+				}
+				srcTS := src.Store
+				srcDigest := loadCompatibleDigestView(srcTS, true)
+				srcHidden := srcDigest.hidden
+
+				// Collect source-task anchored nodes matching targetHosts if AssetStore is wired.
+				srcAnchored := map[int64]bool{}
+				if t.as != nil {
+					if srcAssets, err := t.as.QueryByTask(src.Task.TaskID, "", 500, 0); err == nil {
+						for _, a := range srcAssets {
+							if a == nil {
+								continue
+							}
+							if (a.Domain != "" && targetHosts[strings.ToLower(a.Domain)]) ||
+								(a.IP != "" && targetHosts[strings.ToLower(a.IP)]) ||
+								textMatchesAnyHost(a.URL, targetHosts) {
+								if refs, rerr := srcTS.AssetRefs(a.ID); rerr == nil {
+									for _, r := range refs {
+										srcAnchored[r.ID] = true
+									}
+								}
+							}
+						}
+					}
+				}
+
+				srcFindings, _ := srcTS.ListByKind(db.KindFinding, 100)
+				for _, fn := range srcFindings {
+					if relBudget.remaining <= 0 {
+						break
+					}
+					var p map[string]any
+					_ = json.Unmarshal(fn.Payload, &p)
+					sum, _ := p["summary"].(string)
+					det, _ := p["detail"].(string)
+					if !srcAnchored[fn.ID] && !textMatchesAnyHost(sum, targetHosts) && !textMatchesAnyHost(det, targetHosts) {
+						continue
+					}
+					m := inheritedMap(compactFinding(fn), src.Task.TaskID)
+					line := "[finding] " + formatCompactFactOrFindingLine(m)
+					if taken := relBudget.take(line, 500); taken != "" {
+						relLines = append(relLines, taken)
+					}
+				}
+
+				srcFacts, _ := srcTS.ListByKind(db.KindFact, 200)
+				for _, fct := range srcFacts {
+					if relBudget.remaining <= 0 {
+						break
+					}
+					if srcHidden(fct.ID) {
+						continue
+					}
+					var p map[string]any
+					_ = json.Unmarshal(fct.Payload, &p)
+					sum, _ := p["summary"].(string)
+					det, _ := p["detail"].(string)
+					if !srcAnchored[fct.ID] && !textMatchesAnyHost(sum, targetHosts) && !textMatchesAnyHost(det, targetHosts) {
+						continue
+					}
+					m := inheritedMap(compactNode(fct), src.Task.TaskID)
+					if conf, ok := p["confidence"].(string); ok && conf != "" {
+						m["confidence"] = conf
+					}
+					line := "[fact] " + formatCompactFactOrFindingLine(m)
+					if taken := relBudget.take(line, 500); taken != "" {
+						relLines = append(relLines, taken)
+					}
+				}
+			}
+			if len(relLines) > 0 {
+				out["related_host_context"] = relLines
+			}
+		}
+	}
+
 	return out
 }
 

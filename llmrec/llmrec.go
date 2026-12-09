@@ -29,6 +29,7 @@ const (
 	CallReasonColdDigest       = "cold_digest"
 	CallReasonInterceptJudge   = "intercept_judge"
 	CallReasonModelErrorRetry  = "model_error_retry"
+	CallReasonSettlement       = "settlement"
 )
 
 // WithTaskID attaches the owning task registry id to an LLM call. Session ids

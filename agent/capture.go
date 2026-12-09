@@ -2,13 +2,16 @@ package agent
 
 import (
 	"context"
+	"iter"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/intercept"
+	"github.com/Autumn-27/artex/llmrec"
 	"github.com/Autumn-27/artex/sidequestion"
 	"github.com/Autumn-27/norma/agentcore"
 	"github.com/Autumn-27/norma/harness"
@@ -16,21 +19,61 @@ import (
 	actool "github.com/Autumn-27/norma/tool"
 )
 
+// workerSettlementBlockedTools lists execution/network probing tools blocked at
+// PreToolUse once a Worker enters Settlement, keeping CompletionRequest.Tools
+// 100% unchanged so prompt caches across tools -> system -> messages stay warm.
+var workerSettlementBlockedTools = []string{
+	"Bash",
+	"WebFetch",
+	"web_search",
+	"shell_open",
+	"shell_send",
+}
+
 // inflightHookTracker bridges Norma's detached tool goroutines into the session's
-// caller lifetime. On cancellation Norma synthesizes an interrupted tool_result and
-// returns from Session.Prompt while execOne (PreToolUse -> Call -> PostToolUse) may
-// still be running in its own goroutine. Tracking admission in PreToolUse through
-// PostToolUse ensures CloseAndWait blocks until every started approval hook and
-// tool call finishes its final database write, while rejecting any late-scheduled
-// goroutine before it touches Guard, Interceptor, or tool implementations.
+// caller lifetime and enforces monotonic Settlement tool gating without mutating
+// wire ToolSchemas.
 type inflightHookTracker struct {
-	inner  harness.HookRunner
-	mu     sync.Mutex
-	closed bool
-	wg     sync.WaitGroup
+	inner                   harness.HookRunner
+	settling                atomic.Bool
+	blockedDuringSettlement map[string]bool
+	settlePrompts           map[string]bool
+
+	mu                   sync.Mutex
+	closed               bool
+	baselineRecorded     bool
+	initialSettleMatches int
+	wg                   sync.WaitGroup
+}
+
+func collectSettlementPrompts(s *harness.Settlement) map[string]bool {
+	if s == nil {
+		return nil
+	}
+	out := map[string]bool{}
+	if s.Prompt != "" {
+		out[s.Prompt] = true
+	}
+	for _, p := range s.PromptByReason {
+		if p != "" {
+			out[p] = true
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func settlementBlockedMessage(toolName string) string {
+	return "当前已进入收尾阶段（Settlement），禁止调用探测或执行类工具 " + toolName + "。请立即使用 record_fact / insert_assets / report_finding 将已获得的结论写回，随后输出一句话总结并结束。"
 }
 
 func newTrackedSession(opts agentcore.Options) (*agentcore.Session, *inflightHookTracker) {
+	return newTrackedSessionWithSettlementBlock(opts, nil)
+}
+
+func newTrackedSessionWithSettlementBlock(opts agentcore.Options, settlementBlocked []string) (*agentcore.Session, *inflightHookTracker) {
 	if len(opts.Tools) > 0 {
 		wrapped := make([]actool.CoreTool, len(opts.Tools))
 		for i, t := range opts.Tools {
@@ -42,9 +85,95 @@ func newTrackedSession(opts agentcore.Options) (*agentcore.Session, *inflightHoo
 		}
 		opts.Tools = wrapped
 	}
-	tracker := &inflightHookTracker{inner: opts.Hooks}
+	var blockedMap map[string]bool
+	if len(settlementBlocked) > 0 {
+		blockedMap = make(map[string]bool, len(settlementBlocked))
+		for _, name := range settlementBlocked {
+			if name != "" {
+				blockedMap[name] = true
+			}
+		}
+	}
+	tracker := &inflightHookTracker{
+		inner:                   opts.Hooks,
+		blockedDuringSettlement: blockedMap,
+		settlePrompts:           collectSettlementPrompts(opts.Settlement),
+	}
+	if len(tracker.settlePrompts) > 0 {
+		streamFn := opts.Deps.CallModel
+		if streamFn == nil && opts.Provider != nil {
+			streamFn = opts.Provider.Stream
+		}
+		completeFn := opts.Deps.CallModelSync
+		if completeFn == nil && opts.Provider != nil {
+			completeFn = opts.Provider.Complete
+		}
+		if streamFn != nil {
+			opts.Deps.CallModel = func(ctx context.Context, req llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
+				ctx = tracker.observeModelRequest(ctx, req)
+				return streamFn(ctx, req)
+			}
+		}
+		if completeFn != nil {
+			opts.Deps.CallModelSync = func(ctx context.Context, req llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
+				ctx = tracker.observeModelRequest(ctx, req)
+				return completeFn(ctx, req)
+			}
+		}
+	}
 	opts.Hooks = tracker
 	return agentcore.NewSession(opts), tracker
+}
+
+func (h *inflightHookTracker) countSettlePromptMessages(msgs []llm.Message) int {
+	if len(h.settlePrompts) == 0 {
+		return 0
+	}
+	n := 0
+	for _, m := range msgs {
+		if m.Role != llm.RoleUser || len(m.Content) != 1 || m.Content[0].Type != llm.BlockText {
+			continue
+		}
+		if h.settlePrompts[m.Content[0].Text] {
+			n++
+		}
+	}
+	return n
+}
+
+func (h *inflightHookTracker) resetPromptBaseline() {
+	if h == nil {
+		return
+	}
+	h.mu.Lock()
+	h.baselineRecorded = false
+	h.initialSettleMatches = 0
+	h.mu.Unlock()
+}
+
+// observeModelRequest detects when norma's beginSettlement injects the wrap-up
+// user message and permanently latches h.settling = true (never resetting to
+// false on subsequent tool-result wrap-up turns), while tagging llm_usage with
+// call_reason="settlement".
+func (h *inflightHookTracker) observeModelRequest(ctx context.Context, req llm.CompletionRequest) context.Context {
+	if h == nil || len(h.settlePrompts) == 0 {
+		return ctx
+	}
+	if !h.settling.Load() {
+		curMatches := h.countSettlePromptMessages(req.Messages)
+		h.mu.Lock()
+		if !h.baselineRecorded {
+			h.baselineRecorded = true
+			h.initialSettleMatches = curMatches
+		} else if curMatches > h.initialSettleMatches {
+			h.settling.Store(true)
+		}
+		h.mu.Unlock()
+	}
+	if h.settling.Load() {
+		ctx = llmrec.WithCallReason(ctx, llmrec.CallReasonSettlement)
+	}
+	return ctx
 }
 
 func (h *inflightHookTracker) PreToolUse(ctx context.Context, name string, input []byte) (block bool, message string, updated []byte) {
@@ -62,6 +191,9 @@ func (h *inflightHookTracker) PreToolUse(ctx context.Context, name string, input
 			h.wg.Done()
 		}
 	}()
+	if h.settling.Load() && h.blockedDuringSettlement[name] {
+		return true, settlementBlockedMessage(name), nil
+	}
 	if h.inner != nil {
 		block, message, updated = h.inner.PreToolUse(ctx, name, input)
 		if block {
@@ -126,6 +258,7 @@ func captureRunSession(ctx context.Context, s *agentcore.Session, input string, 
 }
 
 func captureRunTrackedSession(ctx context.Context, s *agentcore.Session, tracker *inflightHookTracker, input string, emit func(db.Activity)) (string, harness.TerminalReason, error) {
+	tracker.resetPromptBaseline()
 	ctx, auditTrace := intercept.WithTrace(ctx, input, approvalHistory(s.Messages()))
 	defer auditTrace.Finish()
 	promptCtx, cancelPrompt := context.WithCancelCause(ctx)

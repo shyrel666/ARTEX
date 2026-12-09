@@ -830,7 +830,7 @@ func (s *Server) reseedMainAgentPrompt() {
 }
 
 func (s *Server) reseedPlannerPrompt() {
-	s.reseedBuiltinPromptCAS("planner", "planner_prompt_compact_realistic_v2", "精简重构+深度优先+否定复核上界")
+	s.reseedBuiltinPromptCAS("planner", "planner_prompt_compact_realistic_v3", "精简重构+coverage静态说明+否定复核上界")
 }
 
 func (s *Server) reseedWorkerPrompt() {

@@ -6,6 +6,7 @@ import (
 	"io"
 	"log"
 	"path/filepath"
+	"sort"
 	"strings"
 
 	"github.com/Autumn-27/artex/agent"
@@ -176,15 +177,23 @@ func buildToolAugmentWithManager(pg *db.DB, skillDir string, hostTools func() ([
 		if hostTools != nil {
 			ht, deferredBinds := hostTools()
 			extra = append(extra, ht...)
-			for name, boundAgents := range deferredBinds {
-				if !contains(boundAgents, a.Key) {
-					continue // only defer names this agent is actually bound to
+			if len(deferredBinds) > 0 {
+				deferredKeys := make([]string, 0, len(deferredBinds))
+				for name := range deferredBinds {
+					deferredKeys = append(deferredKeys, name)
 				}
-				allNames = append(allNames, name)       // schema withheld from the prompt
-				globalNames = append(globalNames, name) // advertised in the deferred block
-				globalSet[name] = true
-				if unlock != nil {
-					unlock.Add(name) // global deferred → callable from the start
+				sort.Strings(deferredKeys)
+				for _, name := range deferredKeys {
+					boundAgents := deferredBinds[name]
+					if !contains(boundAgents, a.Key) {
+						continue // only defer names this agent is actually bound to
+					}
+					allNames = append(allNames, name)       // schema withheld from the prompt
+					globalNames = append(globalNames, name) // advertised in the deferred block
+					globalSet[name] = true
+					if unlock != nil {
+						unlock.Add(name) // global deferred → callable from the start
+					}
 				}
 			}
 		}

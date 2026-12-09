@@ -83,13 +83,17 @@ func TestLegacyDefaultHashesFrozenBeforeEdits(t *testing.T) {
 		}
 	}
 
+	stage1ModifiedPrompts := map[string]bool{
+		"planner": true,
+	}
+
 	prompts := agent.BuiltinPromptSeeds()
 	for key, tmpl := range prompts {
 		pHashes := legacyDefaultPromptHashes[key]
 		assertHexSHA256List(t, "legacyDefaultPromptHashes", key, pHashes)
 		curHash := db.CanonicalTextSHA256(tmpl)
-		if !slices.Contains(pHashes, curHash) {
-			t.Errorf("builtin prompt %q hash %s missing from legacyDefaultPromptHashes", key, curHash)
+		if !stage1ModifiedPrompts[key] && !slices.Contains(pHashes, curHash) {
+			t.Errorf("unmodified builtin prompt %q hash %s missing from legacyDefaultPromptHashes", key, curHash)
 		}
 	}
 	assertHexSHA256List(t, "legacyDefaultPromptHashes", "reporter", legacyDefaultPromptHashes["reporter"])
