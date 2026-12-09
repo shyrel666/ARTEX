@@ -799,6 +799,70 @@ func (d *DB) ResetPromptToDefault(agentID int64, tmpl string) (int, error) {
 	return d.SavePrompt(agentID, tmpl, "恢复为内置默认", "system")
 }
 
+// MigratePromptDefaultCAS upgrades an agent's prompt to newTmpl using a historical
+// default SHA-256 whitelist:
+//   - If the active prompt already equals newTmpl (by canonical SHA-256), it is a no-op.
+//   - If the active prompt is empty or matches allowedOldHashes, newTmpl is appended
+//     as a new version AND current_prompt_id is switched to it (switched=true).
+//   - If the active prompt is user-customized (hash not in allowedOldHashes), newTmpl
+//     is appended ONLY as an inactive historical reference version (unless already
+//     present in agent_prompts) and current_prompt_id is NOT changed (switched=false).
+func (d *DB) MigratePromptDefaultCAS(agentID int64, newTmpl string, allowedOldHashes []string) (ver int, switched bool, err error) {
+	if newTmpl == "" {
+		return 0, false, nil
+	}
+	cur, err := d.CurrentPrompt(agentID)
+	if err != nil {
+		return 0, false, err
+	}
+	newHash := CanonicalTextSHA256(newTmpl)
+	curHash := CanonicalTextSHA256(cur)
+	if cur != "" && curHash == newHash {
+		return 0, false, nil
+	}
+	isDefault := cur == ""
+	if !isDefault {
+		for _, h := range allowedOldHashes {
+			if curHash == h {
+				isDefault = true
+				break
+			}
+		}
+	}
+	if isDefault {
+		v, err := d.SavePrompt(agentID, newTmpl, "内置默认升级", "system")
+		return v, err == nil, err
+	}
+
+	// User customized the active prompt: record newTmpl into history once without
+	// moving agents.current_prompt_id.
+	existing, err := d.ListPromptVersions(agentID)
+	if err != nil {
+		return 0, false, err
+	}
+	for _, pv := range existing {
+		if CanonicalTextSHA256(pv.Template) == newHash {
+			return pv.Version, false, nil
+		}
+	}
+	tx, err := d.Begin()
+	if err != nil {
+		return 0, false, err
+	}
+	defer tx.Rollback()
+	if err := tx.QueryRow(`SELECT COALESCE(max(version),0)+1 FROM agent_prompts WHERE agent_id=$1`, agentID).Scan(&ver); err != nil {
+		return 0, false, err
+	}
+	if _, err := tx.Exec(`INSERT INTO agent_prompts(agent_id,version,template_text,note,updated_by) VALUES ($1,$2,$3,$4,$5)`,
+		agentID, ver, newTmpl, "内置默认备查（保留当前自定义版本）", "system"); err != nil {
+		return 0, false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, false, err
+	}
+	return ver, false, nil
+}
+
 // SavePrompt appends a new version and points current_prompt_id at it.
 func (d *DB) SavePrompt(agentID int64, template, note, by string) (int, error) {
 	tx, err := d.Begin()

@@ -118,79 +118,58 @@ type assetInputItem struct {
 func (t *ToolSet) insertAssets() actool.CoreTool {
 	return writeTool(
 		"insert_assets",
-		"批量登记新发现的资产，一次可混合多种类型（type 见枚举）。\n"+
-			"各类型必填字段：root_domain→domain；ip→ip（须为 IPv4/IPv6，非主机名）；subdomain→domain；app→app_name；service(HTTP)→url；service(非HTTP)→service_name+port（ip/domain 至少填一个）；endpoint→url+method。其余字段含义见各自说明。\n"+
-			"auth/technologies/params 为追加合并(append)，不覆盖原值。\n"+
-			"返回：{results:[{index,id,type}], errors:[{index,error}]}",
+		"批量登记新发现资产（可混合多类型）。auth/technologies/params 追加合并。返回 {results:[{index,id,type}], errors:[{index,error}]}。",
 		obj(map[string]any{
 			// task_id 不暴露给模型：worker 归属哪个 task 由程序经 SetTaskID 权威赋值(见 handler)。
 			"assets": map[string]any{
-				"type":        "array",
-				"description": "资产数组，每个元素对应一条资产记录",
+				"type": "array",
 				"items": obj(map[string]any{
 					"type": map[string]any{
-						"type":        "string",
-						"enum":        []string{"root_domain", "ip", "subdomain", "app", "service", "endpoint"},
-						"description": "资产类型",
+						"type": "string",
+						"enum": []string{"root_domain", "ip", "subdomain", "app", "service", "endpoint"},
 					},
 					// root_domain / subdomain
-					"domain":      str("根域名或子域名（root_domain/subdomain 必填）"),
-					"icp":         str("ICP 备案号（可选）"),
-					"record_type": str("DNS 解析类型：A/AAAA/CNAME/MX 等（subdomain 可选）"),
-					"record_value": map[string]any{
-						"type":        "array",
-						"items":       map[string]any{"type": "string"},
-						"description": "DNS 解析值列表（subdomain 可选，如 [\"1.2.3.4\",\"2.3.4.5\"]）",
-					},
+					"domain":       str("域名（root_domain/subdomain 必填）"),
+					"icp":          map[string]any{"type": "string"},
+					"record_type":  str("A/AAAA/CNAME 等"),
+					"record_value": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
 					// ip
-					"ip": str("IP 地址，必须是 IPv4/IPv6 地址，不能填主机名（主机名请用 type=subdomain 的 domain 字段）；ip 类型必填；service/endpoint 类型可填，用于关联 IP"),
-					"bound_domains": map[string]any{
-						"type":        "array",
-						"items":       map[string]any{"type": "string"},
-						"description": "该 IP 绑定的域名列表（ip 类型可选）",
-					},
+					"ip":            str("IPv4/IPv6，禁填主机名（ip 必填）"),
+					"bound_domains": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
 					"open_ports": map[string]any{
-						"type":        "array",
-						"description": "开放端口列表（ip 类型可选）",
+						"type": "array",
 						"items": obj(map[string]any{
-							"port":    intp("端口号"),
-							"service": str("服务名称，如 http/ssh/mysql 等（可选）"),
+							"port":    map[string]any{"type": "integer"},
+							"service": map[string]any{"type": "string"},
 						}, "port"),
 					},
 					// app
-					"app_name":    str("应用名称（app 类型必填）"),
-					"bundle_id":   str("Bundle ID（app 类型可选）"),
-					"category":    str("应用分类（可选）"),
-					"description": str("应用描述（可选）"),
-					"app_icp":     str("应用 ICP 备案（可选）"),
-					"company_id":  intp("归属企业 id（app 类型可选；app 无法靠 scope 自动归因，需显式指定。id 由 add_company_scope 返回）"),
+					"app_name":    str("应用名（app 必填）"),
+					"bundle_id":   map[string]any{"type": "string"},
+					"category":    map[string]any{"type": "string"},
+					"description": map[string]any{"type": "string"},
+					"app_icp":     map[string]any{"type": "string"},
+					"company_id":  intp("企业 id（app 显式归属）"),
 					// service (http)
-					"url":         str("完整 URL，含协议和端口（HTTP 服务必填；service_type 自动设为 http）"),
-					"status_code": intp("HTTP 响应状态码，如 200/301/403/404（可选）"),
-					"content_length": map[string]any{
-						"type":        "integer",
-						"description": "HTTP 响应体字节数（可选）",
-					},
-					"page_title":   str("页面 <title> 内容（可选）"),
-					"favicon_mmh3": str("favicon MMH3 哈希（可选）"),
-					"technologies": map[string]any{
-						"type":        "array",
-						"items":       map[string]any{"type": "string"},
-						"description": "指纹/技术栈列表，如 [\"Nginx\",\"Vue\",\"Bootstrap\"]（可选）",
-					},
+					"url":            str("完整 URL（HTTP service/endpoint 必填）"),
+					"status_code":    map[string]any{"type": "integer"},
+					"content_length": map[string]any{"type": "integer"},
+					"page_title":     map[string]any{"type": "string"},
+					"favicon_mmh3":   map[string]any{"type": "string"},
+					"technologies":   map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
 					"auth": map[string]any{
 						"type":        "array",
-						"description": "发现的认证信息列表，每条含 type/username/password 等字段（可选，追加不覆盖）",
+						"description": "凭据列表(type/username/password)",
 						"items":       map[string]any{"type": "object"},
 					},
 					// service (other，非 HTTP)
-					"service_name": str("服务名称，如 ssh/mysql/redis（service 非 HTTP 时必填）"),
-					"port":         intp("端口号（service 非 HTTP 时必填）"),
+					"service_name": str("服务名（非HTTP service 必填）"),
+					"port":         intp("端口（非HTTP service 必填）"),
 					// endpoint
-					"method": str("HTTP 方法：GET/POST/PUT/PATCH/DELETE 等（endpoint 必填）"),
+					"method": str("HTTP 方法（endpoint 必填）"),
 					"params": map[string]any{
 						"type":        "array",
-						"description": "请求参数列表，每条含 location(query/body/header/path)/name/value/type（可选，追加不覆盖）",
+						"description": "参数(location/name/value/type)",
 						"items":       map[string]any{"type": "object"},
 					},
 				}, "type"),

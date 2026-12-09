@@ -1,14 +1,20 @@
 package traffic
 
 import (
+	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
+	actool "github.com/Autumn-27/norma/tool"
 	mproxy "github.com/lqqyt2423/go-mitmproxy/proxy"
 )
 
@@ -406,5 +412,196 @@ VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
 	}
 	if _, err := os.Stat(blobC); !os.IsNotExist(err) {
 		t.Fatalf("blobC still exists after last reference removed: %v", err)
+	}
+}
+
+func findTrafficTool(t *testing.T, tr *Traffic, name string) actool.CoreTool {
+	t.Helper()
+	for _, tl := range tr.Tools() {
+		if tl.Name() == name {
+			return tl
+		}
+	}
+	t.Fatalf("traffic tool %q not found", name)
+	return nil
+}
+
+func callTrafficTool(t *testing.T, tl actool.CoreTool, args map[string]any) string {
+	t.Helper()
+	raw, err := json.Marshal(args)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := tl.Call(context.Background(), raw, nil)
+	if err != nil {
+		t.Fatalf("%s error: %v", tl.Name(), err)
+	}
+	if res.IsError {
+		t.Fatalf("%s tool error: %s", tl.Name(), res.Flatten())
+	}
+	return res.Flatten()
+}
+
+func TestTrafficGetPaginationAndGrep(t *testing.T) {
+	tr, _ := openTraffic(t)
+	tget := findTrafficTool(t, tr, "traffic_get")
+
+	// 1. 2KB exchange (small inline response)
+	smallBody := []byte(strings.Repeat("{\"item\":\"ok\",\"msg\":\"中文测试\"}\n", 60)) // ~2KB
+	tr.record(newFlow("small.example.com", "GET", "/api/small", nil, smallBody))
+
+	// 2. 50KB exchange (SQLite inline 4KB-256KB window, no @blob), with UTF-8 Chinese
+	// lines and a secret_token placed around byte offset 32,000.
+	var midBuilder strings.Builder
+	for lineIdx := 1; midBuilder.Len() < 32000; lineIdx++ {
+		fmt.Fprintf(&midBuilder, "line-%04d: 常规响应数据段-含多字节UTF8中文边界校验-padding-0123456789\n", lineIdx)
+	}
+	midBuilder.WriteString("ctx-before-1: config_section=auth\n")
+	midBuilder.WriteString("ctx-before-2: provider=internal_sso\n")
+	midBuilder.WriteString("leak-target: secret_token=ARTEX_50KB_INLINE_SECRET_9981\n")
+	midBuilder.WriteString("ctx-after-1: token_ttl=3600\n")
+	midBuilder.WriteString("ctx-after-2: env=production\n")
+	for lineIdx := 9000; midBuilder.Len() < 50*1024; lineIdx++ {
+		fmt.Fprintf(&midBuilder, "tail-%04d: 尾部填充数据段-继续保持UTF8完整字符-abcdef0123456789\n", lineIdx)
+	}
+	midBody := []byte(midBuilder.String())
+	if len(midBody) < 50*1024 || len(midBody) >= maxInlineBody {
+		t.Fatalf("unexpected 50KB fixture size: %d", len(midBody))
+	}
+	tr.record(newFlow("inline.example.com", "POST", "/api/config", []byte(`{"op":"dump"}`), midBody))
+
+	// 3. 300KB exchange (@blob spill > 256KB), with secret_token placed at ~285KB
+	var bigBuilder strings.Builder
+	for lineIdx := 1; bigBuilder.Len() < 285*1024; lineIdx++ {
+		fmt.Fprintf(&bigBuilder, "blob-line-%05d: 大体积备份流数据行-0123456789abcdef0123456789abcdef\n", lineIdx)
+	}
+	bigBuilder.WriteString("blob-ctx-up: table=sys_credentials\n")
+	bigBuilder.WriteString("blob-hit: secret_token=ARTEX_300KB_BLOB_SECRET_7742\n")
+	bigBuilder.WriteString("blob-ctx-down: commit_tx=ok\n")
+	for lineIdx := 1; bigBuilder.Len() < 300*1024; lineIdx++ {
+		fmt.Fprintf(&bigBuilder, "blob-tail-%04d: 结尾填充块-fedcba9876543210\n", lineIdx)
+	}
+	bigBody := []byte(bigBuilder.String())
+	if len(bigBody) <= maxInlineBody+blobPreview {
+		t.Fatalf("unexpected 300KB fixture size: %d", len(bigBody))
+	}
+	tr.record(newFlow("blob.example.com", "GET", "/dump.sql", nil, bigBody, withRespType("text/plain")))
+
+	// Resolve recorded exchange IDs by host.
+	idByHost := func(host string) string {
+		var id string
+		if err := tr.DB().QueryRow(`SELECT id FROM exchanges WHERE host=?`, host).Scan(&id); err != nil {
+			t.Fatalf("lookup id for %s: %v", host, err)
+		}
+		return id
+	}
+	smallID := idByHost("small.example.com")
+	midID := idByHost("inline.example.com")
+	bigID := idByHost("blob.example.com")
+
+	// Assert 2KB returns completely with no truncation notice.
+	smallOut := callTrafficTool(t, tget, map[string]any{"id": smallID})
+	if strings.Contains(smallOut, "已截断") || strings.Contains(smallOut, "流量文件树") {
+		t.Fatalf("2KB exchange should not truncate or mention 流量文件树:\n%s", smallOut)
+	}
+	if !strings.Contains(smallOut, "中文测试") {
+		t.Fatalf("2KB exchange missing body content")
+	}
+
+	// Assert (2): section="headers" returns headers only and ZERO response body content.
+	headersOut := callTrafficTool(t, tget, map[string]any{"id": midID, "section": "headers"})
+	if !strings.Contains(headersOut, "POST /api/config HTTP/1.1") || !strings.Contains(headersOut, "HTTP 200") {
+		t.Fatalf("section=headers missing request/response headers:\n%s", headersOut)
+	}
+	if strings.Contains(headersOut, "常规响应数据段") || strings.Contains(headersOut, "secret_token") || strings.Contains(headersOut, `{"op":"dump"}`) {
+		t.Fatalf("section=headers leaked request or response body:\n%s", headersOut)
+	}
+
+	// Assert (1): 50KB inline response can be completely stitched back byte-for-byte
+	// via offset pagination, valid UTF-8 on every page, and ZERO "流量文件树" text.
+	_, wantFullResp, err := tr.Get(midID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nextOffRe := regexp.MustCompile(`offset=(\d+)\)`)
+	const truncMarker = "\n... [已截断:"
+	var stitched strings.Builder
+	offset := 0
+	pages := 0
+	for {
+		pages++
+		if pages > 40 {
+			t.Fatal("pagination took too many iterations")
+		}
+		pageOut := callTrafficTool(t, tget, map[string]any{
+			"id":        midID,
+			"section":   "resp",
+			"offset":    offset,
+			"max_chars": 4096,
+		})
+		if strings.Contains(pageOut, "流量文件树") {
+			t.Fatalf("obsolete 流量文件树 notice appeared on page %d", pages)
+		}
+		if !utf8.ValidString(pageOut) {
+			t.Fatalf("page %d broke UTF-8 rune boundary at offset=%d", pages, offset)
+		}
+		idx := strings.Index(pageOut, truncMarker)
+		if idx < 0 {
+			stitched.WriteString(pageOut)
+			break
+		}
+		stitched.WriteString(pageOut[:idx])
+		m := nextOffRe.FindStringSubmatch(pageOut[idx:])
+		if len(m) != 2 {
+			t.Fatalf("missing next offset in truncation notice: %s", pageOut[idx:])
+		}
+		nextOff, err := strconv.Atoi(m[1])
+		if err != nil || nextOff <= offset {
+			t.Fatalf("invalid next offset %q from offset %d", m[1], offset)
+		}
+		offset = nextOff
+	}
+	if pages < 10 {
+		t.Fatalf("expected multi-page traversal for 50KB at 4096 max_chars, got %d pages", pages)
+	}
+	if stitched.String() != wantFullResp {
+		t.Fatalf("stitched 50KB response mismatch: got len=%d, want len=%d", stitched.Len(), len(wantFullResp))
+	}
+
+	// Assert (3): grep="secret_token" directly hits the clue at ~32,000 bytes in 50KB inline response
+	// with ±2 context lines, line numbers, and byte offsets.
+	grepMid := callTrafficTool(t, tget, map[string]any{"id": midID, "grep": "secret_token"})
+	for _, want := range []string{
+		"ARTEX_50KB_INLINE_SECRET_9981",
+		"ctx-before-1: config_section=auth",
+		"ctx-before-2: provider=internal_sso",
+		"ctx-after-1: token_ttl=3600",
+		"ctx-after-2: env=production",
+		"@offset=",
+	} {
+		if !strings.Contains(grepMid, want) {
+			t.Fatalf("50KB grep output missing %q:\n%s", want, grepMid)
+		}
+	}
+
+	// Assert 300KB @blob exchange: default view gives traffic_blob guidance (never "流量文件树"),
+	// and grep streams the @blob file to find the clue at ~285KB!
+	bigDefault := callTrafficTool(t, tget, map[string]any{"id": bigID})
+	if strings.Contains(bigDefault, "流量文件树") {
+		t.Fatalf("300KB output still mentions 流量文件树:\n%s", bigDefault)
+	}
+	if !strings.Contains(bigDefault, "traffic_blob") {
+		t.Fatalf("300KB @blob output missing traffic_blob guidance:\n%s", bigDefault)
+	}
+	grepBig := callTrafficTool(t, tget, map[string]any{"id": bigID, "grep": "secret_token"})
+	for _, want := range []string{
+		"ARTEX_300KB_BLOB_SECRET_7742",
+		"blob-ctx-up: table=sys_credentials",
+		"blob-ctx-down: commit_tx=ok",
+		"@offset=",
+	} {
+		if !strings.Contains(grepBig, want) {
+			t.Fatalf("300KB @blob streaming grep missing %q:\n%s", want, grepBig)
+		}
 	}
 }

@@ -1,9 +1,13 @@
 package db
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
+	"slices"
 	"strings"
 )
 
@@ -105,15 +109,162 @@ func (d *DB) RefreshToolDefaults(key, desc string, schema json.RawMessage) error
 	if len(schema) == 0 {
 		schema = json.RawMessage("{}")
 	}
-	_, err := d.Exec(`UPDATE tools SET description=$2, schema=$3, updated_at=now() WHERE key=$1 AND system`, key, desc, schema)
+	_, err := d.Exec(`UPDATE tools SET description=$2, schema=$3, updated_at=CURRENT_TIMESTAMP WHERE key=$1 AND system`, key, desc, schema)
+	return err
+}
+
+// CanonicalTextSHA256 computes the hex SHA-256 of s after normalizing CRLF to LF,
+// providing cross-platform deterministic hashes for built-in descriptions/prompts.
+func CanonicalTextSHA256(s string) string {
+	s = strings.ReplaceAll(s, "\r\n", "\n")
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:])
+}
+
+// CanonicalJSONSHA256 computes the hex SHA-256 of canonicalized JSON (keys sorted
+// deterministically by encoding/json after unmarshaling into an untyped value).
+func CanonicalJSONSHA256(raw json.RawMessage) (string, bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		trimmed = []byte("{}")
+	}
+	var v any
+	if err := json.Unmarshal(trimmed, &v); err != nil {
+		return "", false
+	}
+	norm, err := json.Marshal(v)
+	if err != nil {
+		return "", false
+	}
+	sum := sha256.Sum256(norm)
+	return hex.EncodeToString(sum[:]), true
+}
+
+// MergeMissingSchemaProperties copies only missing parameter definitions from
+// newRaw into curRaw's object "properties" (and nested array items / object
+// properties), leaving all existing parameter descriptions, types, required lists,
+// and user-configured "default" values untouched.
+func MergeMissingSchemaProperties(curRaw, newRaw json.RawMessage) (json.RawMessage, bool) {
+	if len(bytes.TrimSpace(newRaw)) == 0 {
+		return curRaw, false
+	}
+	var newObj map[string]any
+	if err := json.Unmarshal(newRaw, &newObj); err != nil || newObj == nil {
+		return curRaw, false
+	}
+	var curObj map[string]any
+	if len(bytes.TrimSpace(curRaw)) == 0 {
+		curObj = map[string]any{"type": "object"}
+	} else if err := json.Unmarshal(curRaw, &curObj); err != nil || curObj == nil {
+		return curRaw, false
+	}
+	if !mergeMissingObjectProps(curObj, newObj) {
+		return curRaw, false
+	}
+	out, err := json.Marshal(curObj)
+	if err != nil {
+		return curRaw, false
+	}
+	return out, true
+}
+
+func mergeMissingObjectProps(curObj, newObj map[string]any) bool {
+	changed := false
+	if newProps, ok := newObj["properties"].(map[string]any); ok && len(newProps) > 0 {
+		curProps, ok := curObj["properties"].(map[string]any)
+		if !ok || curProps == nil {
+			curProps = map[string]any{}
+			curObj["properties"] = curProps
+			changed = true
+		}
+		for k, newVal := range newProps {
+			curVal, exists := curProps[k]
+			if !exists {
+				curProps[k] = newVal
+				changed = true
+				continue
+			}
+			curMap, ok1 := curVal.(map[string]any)
+			newMap, ok2 := newVal.(map[string]any)
+			if ok1 && ok2 && mergeMissingObjectProps(curMap, newMap) {
+				changed = true
+			}
+		}
+	}
+	if newItems, ok := newObj["items"].(map[string]any); ok {
+		if curItems, ok := curObj["items"].(map[string]any); ok {
+			if mergeMissingObjectProps(curItems, newItems) {
+				changed = true
+			}
+		}
+	}
+	return changed
+}
+
+// RefreshToolDefaultsCAS updates a system tool's description and schema ONLY when
+// its current persisted values match known historical built-in defaults (CAS via
+// SHA-256 whitelist). If the user has customized description (or schema when
+// allowedOldSchemaHashes is provided), user prose and existing parameter settings
+// are preserved verbatim while any newly introduced schema.properties fields are
+// incrementally merged in. Preserves agents binding and enabled flag.
+func (d *DB) RefreshToolDefaultsCAS(key, newDesc string, newSchema json.RawMessage, allowedOldDescHashes []string, allowedOldSchemaHashes ...string) error {
+	if len(bytes.TrimSpace(newSchema)) == 0 {
+		newSchema = json.RawMessage("{}")
+	}
+	row, err := d.GetTool(key)
+	if err != nil || row == nil || !row.System {
+		return err
+	}
+
+	curDescHash := CanonicalTextSHA256(row.Description)
+	newDescHash := CanonicalTextSHA256(newDesc)
+	descIsDefault := curDescHash == newDescHash || slices.Contains(allowedOldDescHashes, curDescHash)
+
+	finalDesc := row.Description
+	if descIsDefault {
+		finalDesc = newDesc
+	}
+
+	curSchemaHash, curSchemaOK := CanonicalJSONSHA256(row.Schema)
+	newSchemaHash, _ := CanonicalJSONSHA256(newSchema)
+	schemaIsDefault := descIsDefault && curSchemaOK
+	if schemaIsDefault && len(allowedOldSchemaHashes) > 0 {
+		schemaIsDefault = curSchemaHash == newSchemaHash || slices.Contains(allowedOldSchemaHashes, curSchemaHash)
+	}
+
+	finalSchema := row.Schema
+	schemaChanged := false
+	if schemaIsDefault {
+		if curSchemaHash != newSchemaHash {
+			finalSchema = newSchema
+			schemaChanged = true
+		}
+	} else {
+		if merged, ok := MergeMissingSchemaProperties(row.Schema, newSchema); ok {
+			finalSchema = merged
+			schemaChanged = true
+		}
+	}
+
+	if finalDesc == row.Description && !schemaChanged {
+		return nil
+	}
+	_, err = d.Exec(`UPDATE tools SET description=$2, schema=$3, updated_at=CURRENT_TIMESTAMP WHERE key=$1 AND system AND description=$4`,
+		key, finalDesc, finalSchema, row.Description)
 	return err
 }
 
 func scanTool(rows interface{ Scan(...any) error }) (*Tool, error) {
 	var t Tool
-	var agents []byte
-	if err := rows.Scan(&t.Key, &t.System, &t.Description, &t.Schema, &agents, &t.Enabled, &t.Kind, &t.Exec, &t.Deferred); err != nil {
+	var schema, agents, exec []byte
+	if err := rows.Scan(&t.Key, &t.System, &t.Description, &schema, &agents, &t.Enabled, &t.Kind, &exec, &t.Deferred); err != nil {
 		return nil, err
+	}
+	if len(schema) > 0 {
+		t.Schema = json.RawMessage(schema)
+	}
+	if len(exec) > 0 {
+		t.Exec = json.RawMessage(exec)
 	}
 	if len(agents) > 0 {
 		_ = json.Unmarshal(agents, &t.Agents)

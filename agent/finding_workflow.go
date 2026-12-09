@@ -8,7 +8,15 @@ import (
 	actool "github.com/Autumn-27/norma/tool"
 )
 
-const findingIDGuidance = "\n\n**漏洞编号约定**：finding_id 是独立漏洞记录 ID；finding_node_id 是探索节点 ID。list_findings / list_task_findings / node_detail / get_task_node_detail 的 id 保留为探索节点 ID，应从同一返回的 finding_id 读取独立编号。get_finding_traffic / bind_finding_traffic 用独立 finding_id。旧 update_finding_report 的 finding_id 参数仍传 finding_node_id。不要把 report_finding 第一行的数字用于证据工具，也不要遇到编号错误后猜测其他数字。"
+const (
+	// FindingIDParamAnchor is the ~15-token inline schema anchor placed on
+	// finding_id parameters that take the independent finding record ID rather
+	// than the exploration graph node ID, preventing contract loss even when
+	// users run custom system prompts.
+	FindingIDParamAnchor = "独立漏洞记录ID（取 list_findings 返回的 finding_id，勿传探索节点 id）"
+
+	findingIDGuidance = "\n\n**漏洞编号约定**：finding_id 是独立漏洞记录 ID；finding_node_id 是探索节点 ID。list_findings / list_task_findings / node_detail / get_task_node_detail 的 id 保留为探索节点 ID，应从同一返回的 finding_id 读取独立编号。get_finding_traffic / bind_finding_traffic 用独立 finding_id。旧 update_finding_report 的 finding_id 参数仍传 finding_node_id。不要把 report_finding 第一行的数字用于证据工具，也不要遇到编号错误后猜测其他数字。"
+)
 
 // The server supplies the persisted setting. A missing setting/host is off.
 // Consulted at assembly and again on writes so an already-running session
@@ -60,11 +68,9 @@ func findingWorkflowToolsWith(enabledFn func() bool, agentKey string, tools []ac
 		note := ""
 		switch tool.Name() {
 		case "report_finding":
-			note = "\n默认由报告 Agent 在编写报告前核对并绑定流量。上报者在 evidence 中保留验证命令、关键输出、已有的真实流量 ID 及其用途，供报告 Agent 对照执行记录核实；无需为绑定额外查包。兼容显式即时绑定：traffic_refs 或 evidence_hint_id 可提交已核实的引用，后者读取本任务指定 hint 的结构化引用；任一无效则本次上报全部失败。TCP/无包不需要这些可选参数。返回 finding_id 与 finding_node_id 分别表示独立记录和探索节点。"
+			note = "\n若当轮已拿到确切流量 ID，可直接随 report_finding(traffic_refs=...) 一步提交绑定（或传 evidence_hint_id 读取本任务指定 hint 的引用；任一无效则上报全部失败）；未带 traffic_refs 时在 evidence 保留验证命令、关键输出与已有真实流量 ID 供报告 Agent 核实，无需额外查包。TCP/无包省略可选参数。返回 finding_id（独立记录）与 finding_node_id（探索节点）。"
 		case "add_hint", "add_task_hint":
 			note = "\n交接已确认漏洞时，在对应提示的 traffic_refs 中保留已核实流量的 ID、用途、说明和顺序（单条放顶层，批量放对应 hints 元素），并在 text 中说明它证明的具体漏洞。调用方不能只交接文字而丢弃已有流量引用。未核实的候选不能作为证据传递。"
-		case "get_finding_traffic", "bind_finding_traffic", "list_findings", "list_task_findings", "node_detail", "get_task_node_detail", "update_finding_report":
-			note = findingIDGuidance
 		}
 		if note != "" {
 			out[i] = DecorateTool(tool, tool.Description()+note, tool.InputSchema())
@@ -72,7 +78,7 @@ func findingWorkflowToolsWith(enabledFn func() bool, agentKey string, tools []ac
 	}
 	guidance := ""
 	if has["report_finding"] || has["add_task_hint"] || has["add_hint"] {
-		guidance = "\n\n**流量证据交接（可选）**：自动绑定默认由报告 Agent 在漏洞入库后、编写报告前完成。上报者应在 evidence 保留验证命令、关键输出、已有真实流量 ID 及其用途，任务中带 intent_id，便于报告 Agent 追溯；不必为了绑定额外查包。Auto / Planner 代为上报时不要丢弃执行者已有的引用。add_hint / add_task_hint 可用 traffic_refs 交接；显式即时绑定仍兼容 report_finding 的 traffic_refs / evidence_hint_id。TCP 或无包时正常登记，不能猜测 ID，也不能仅为补包重复探测。"
+		guidance = "\n\n**流量证据一步绑定与交接（可选）**：执行者若在当轮已拿到确切流量 ID，优先直接随 report_finding(traffic_refs=...) 一步提交绑定（或通过 add_hint / add_task_hint 的 traffic_refs 交接、report_finding 传 evidence_hint_id）；未即时绑定时在 evidence 保留验证命令、关键输出与已有真实流量 ID（任务中带 intent_id）供报告 Agent 核实，不必额外查包。Auto / Planner 代报勿丢弃执行者已有引用。TCP 或无包时正常登记，禁猜 ID 或为补包重复探测。"
 		if has["add_task_hint"] && !has["add_hint"] {
 			guidance += "\n平台对话没有任务上下文时，不直接调用 report_finding；通过 add_task_hint 向已有对应任务交接，由任务 Agent 登记，并用 list_task_findings 核对结果。"
 		}
@@ -81,9 +87,11 @@ func findingWorkflowToolsWith(enabledFn func() bool, agentKey string, tools []ac
 		}
 	}
 	if has["update_finding_report"] && has["bind_finding_traffic"] && has["get_finding_traffic"] {
-		guidance += "\n\n**报告前自动关联流量（已开启）**：你负责为本次触发的漏洞核对并绑定流量，再撰写报告。先从 report_finding 返回 JSON 或 get_task_node_detail / list_task_findings 取得明确的 finding_id 与 finding_node_id。读取漏洞详情、对应意图的执行记录及已有证据清单，优先使用上报者交接的真实 ID。若本次验证为 HTTP 且流量工具可用，用 traffic_search 筛选候选，再用 traffic_get 逐条核实请求/响应确实支持该漏洞；域名和时间只用于筛选，不证明归属。将确认的证据按复现顺序用 bind_finding_traffic(finding_id, traffic_refs) 关联，选择 baseline / proof / verification / supporting 并说明用途。只能操作本次漏洞，不重复创建漏洞或重新探测目标。绑定成功后重新调用 get_finding_traffic 获取最新 version，读取所需正文，再将实际读取的 version 作为 evidence_version 传给 update_finding_report（其 finding_id 参数仍用 finding_node_id）。已有绑定不必重复追加。TCP、未采集、工具不可用或没有确切匹配时，跳过自动绑定，依据文字/命令证据正常写报告并说明原因，不得为凑齐流量而猜测。绑定失败不宣称成功；保留已有证据并在报告说明未绑定原因。"
+		guidance += "\n\n**报告前自动关联流量（已开启）**：先从触发返回 JSON 或 get_task_node_detail / list_task_findings 取得明确的 finding_id 与 finding_node_id，**第一步先调 get_finding_traffic(finding_id)**：若已存在核实过的 proof 等流量绑定，直接按该清单读取所需正文、成文并将实际读取的 version 作为 evidence_version 回传 update_finding_report（其 finding_id 参数仍用 finding_node_id），**不再重复调 get_task_graph 或全量搜包**。仅当清单尚无所需证据且本次为 HTTP 漏洞、流量工具可用时，再优先依据上报者交接 ID 或用 traffic_search 筛选、traffic_get 逐条核实请求/响应确属该漏洞后，调 bind_finding_traffic(finding_id, traffic_refs) 按复现顺序关联（baseline / proof / verification / supporting）；绑定成功后重新调用 get_finding_traffic 获取最新 version 再保存报告。TCP、未采集、工具不可用或无确切匹配时跳过绑定，按文字/命令证据正常成文并说明原因，禁猜 ID 或重新探测目标。"
 	}
-	if guidance != "" || has["get_finding_traffic"] || has["update_finding_report"] {
+	if guidance != "" || has["get_finding_traffic"] || has["bind_finding_traffic"] ||
+		has["list_findings"] || has["list_task_findings"] ||
+		has["node_detail"] || has["get_task_node_detail"] || has["update_finding_report"] {
 		guidance += findingIDGuidance
 	}
 	return out, guidance

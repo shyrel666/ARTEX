@@ -5,6 +5,7 @@
 package traffic
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/sha256"
@@ -2284,22 +2285,34 @@ func (t *Traffic) Tools() []actool.CoreTool {
 
 	get := actool.Build(actool.Spec{
 		Name:        "traffic_get",
-		Description: "按 id 取一条已抓流量的请求/响应原文（过大会截断）。配合 traffic_search 用，避免重复 curl。",
+		Description: "按 id 读取一条已抓流量的请求/响应原文。支持 section(all/headers/req/resp)、offset 字节翻页、max_chars 与 grep 行级检索（含 @blob 超大正文流式扫描），配合 traffic_search 使用，切勿重复 curl。",
 		Schema: map[string]any{
-			"type":       "object",
-			"properties": map[string]any{"id": map[string]any{"type": "string", "description": "traffic_search 返回的 id"}},
-			"required":   []any{"id"},
+			"type": "object",
+			"properties": map[string]any{
+				"id":        map[string]any{"type": "string", "description": "traffic_search 返回的 id"},
+				"section":   map[string]any{"type": "string", "enum": []string{"all", "headers", "req", "resp"}, "description": "读取区段：all(默认，请求+响应) | headers(仅请求头+响应头，零正文开销) | req(仅请求) | resp(仅响应)"},
+				"offset":    map[string]any{"type": "integer", "description": "起始字节偏移，默认 0（用于翻页读取 4KB–256KB 内联响应或拼接视图）"},
+				"max_chars": map[string]any{"type": "integer", "description": "单次返回最大字符/字节上限，默认 6500，允许范围 [512, 16384]"},
+				"grep":      map[string]any{"type": "string", "description": "可选子串或正则表达式；在完整请求+响应（含 @blob 溢出正文）中按行匹配，返回命中行及上下各 2 行上下文、行号与字节偏移"},
+			},
+			"required": []any{"id"},
 		},
 		ReadOnly:    ro,
 		Permissions: allow,
 		Run: func(_ context.Context, in json.RawMessage, _ *actool.ToolContext) (actool.Result, error) {
-			var a struct{ ID string }
-			_ = json.Unmarshal(in, &a)
-			req, resp, err := t.Get(a.ID)
-			if err != nil {
-				return actool.Errorf(err.Error()), nil
+			var a struct {
+				ID       string `json:"id"`
+				Section  string `json:"section"`
+				Offset   int    `json:"offset"`
+				MaxChars int    `json:"max_chars"`
+				Grep     string `json:"grep"`
 			}
-			return actool.Text("=== REQUEST ===\n" + clip(req, 2500) + "\n\n=== RESPONSE ===\n" + clip(resp, 4000)), nil
+			_ = json.Unmarshal(in, &a)
+			out, isErr := t.runTrafficGet(a.ID, a.Section, a.Offset, a.MaxChars, a.Grep)
+			if isErr {
+				return actool.Errorf(out), nil
+			}
+			return actool.Text(out), nil
 		},
 	})
 
@@ -2354,5 +2367,456 @@ func clip(s string, max int) string {
 	if len(s) <= max {
 		return s
 	}
-	return s[:max] + fmt.Sprintf("\n... [截断，共 %d 字节；完整在流量文件树] ...", len(s))
+	chunk, _, end := sliceUTF8Range(s, 0, max)
+	return chunk + fmt.Sprintf("\n... [已截断: 0..%d / 共 %d 字节] ...", end, len(s))
+}
+
+const (
+	trafficGetDefaultMaxChars = 6500
+	trafficGetMinMaxChars     = 512
+	trafficGetMaxMaxChars     = 16384
+	trafficGrepMaxScanBytes   = 32 * 1024 * 1024
+	trafficGrepContextLines   = 2
+	trafficGrepLongLineBytes  = 400
+)
+
+type exchangeParts struct {
+	reqHead  string
+	reqBody  []byte
+	reqBlob  string
+	reqLen   int
+	respHead string
+	respBody []byte
+	respBlob string
+	respLen  int
+}
+
+func splitHTTPMessageText(raw string) (head string, body []byte) {
+	if idx := strings.Index(raw, "\r\n\r\n"); idx >= 0 {
+		return raw[:idx+2], []byte(raw[idx+4:])
+	}
+	if idx := strings.Index(raw, "\n\n"); idx >= 0 {
+		return raw[:idx+1], []byte(raw[idx+2:])
+	}
+	return raw, nil
+}
+
+func (t *Traffic) loadExchangeParts(id string) (*exchangeParts, error) {
+	var p exchangeParts
+	var reqBlob, respBlob sql.NullString
+	err := t.db.QueryRow(`SELECT b.req_head,b.req_body,b.req_blob,b.resp_head,b.resp_body,b.resp_blob,e.req_len,e.resp_len
+FROM exchange_bodies b JOIN exchanges e ON e.id=b.id WHERE b.id=?`, id).
+		Scan(&p.reqHead, &p.reqBody, &reqBlob, &p.respHead, &p.respBody, &respBlob, &p.reqLen, &p.respLen)
+	if err == nil {
+		if reqBlob.Valid {
+			p.reqBlob = reqBlob.String
+		}
+		if respBlob.Valid {
+			p.respBlob = respBlob.String
+		}
+		return &p, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return nil, err
+	}
+	reqRaw, respRaw, gerr := t.Get(id)
+	if gerr != nil {
+		return nil, gerr
+	}
+	p.reqHead, p.reqBody = splitHTTPMessageText(reqRaw)
+	p.respHead, p.respBody = splitHTTPMessageText(respRaw)
+	p.reqLen = len(p.reqBody)
+	p.respLen = len(p.respBody)
+	return &p, nil
+}
+
+func clampTrafficGetMaxChars(n int) int {
+	if n <= 0 {
+		return trafficGetDefaultMaxChars
+	}
+	if n < trafficGetMinMaxChars {
+		return trafficGetMinMaxChars
+	}
+	if n > trafficGetMaxMaxChars {
+		return trafficGetMaxMaxChars
+	}
+	return n
+}
+
+// sliceUTF8Range cuts up to maxBytes starting at offset while keeping both start
+// and end on valid UTF-8 rune boundaries whenever the underlying bytes are UTF-8.
+func sliceUTF8Range(s string, offset, maxBytes int) (chunk string, start, end int) {
+	if offset < 0 {
+		offset = 0
+	}
+	if offset >= len(s) || maxBytes <= 0 {
+		return "", len(s), len(s)
+	}
+	start = offset
+	if start > 0 && !utf8.RuneStart(s[start]) {
+		cand := start
+		for steps := 0; steps < 3 && cand > 0 && !utf8.RuneStart(s[cand]); steps++ {
+			cand--
+		}
+		if utf8.RuneStart(s[cand]) {
+			r, size := utf8.DecodeRuneInString(s[cand:])
+			if r != utf8.RuneError && cand+size > start {
+				start = cand
+			}
+		}
+	}
+	end = start + maxBytes
+	if end >= len(s) {
+		return s[start:], start, len(s)
+	}
+	cand := end
+	for steps := 0; steps < 3 && cand > start && !utf8.RuneStart(s[cand]); steps++ {
+		cand--
+	}
+	if cand > start && utf8.RuneStart(s[cand]) {
+		end = cand
+	}
+	return s[start:end], start, end
+}
+
+func formatTrafficTruncationNotice(id, nextSection string, start, end, total int, blobHash string, rawBodyTotal int) string {
+	msg := fmt.Sprintf("\n... [已截断: 当前显示 offset=%d..%d / 总长 %d 字节；继续翻页请调 traffic_get(id=%q, section=%q, offset=%d) 或传 grep 过滤，切勿重复 curl] ...",
+		start, end, total, id, nextSection, end)
+	if blobHash != "" {
+		msg += fmt.Sprintf("\n... [超大正文已落 @blob sha256:%s（正文总长 %d 字节）；读取完整正文请调 traffic_blob(hash=%q, offset=0) 或传 grep 流式检索] ...",
+			blobHash, rawBodyTotal, blobHash)
+	}
+	return msg
+}
+
+func formatTrafficBlobTailHint(id, blobHash string, rawBodyTotal int) string {
+	if blobHash == "" {
+		return ""
+	}
+	return fmt.Sprintf("\n... [提示: 正文已落 @blob sha256:%s（总长 %d 字节）；分段读取请调 traffic_blob(hash=%q, offset=0) 或调 traffic_get(id=%q, grep=\"关键词\") 全量检索，切勿重复 curl] ...",
+		blobHash, rawBodyTotal, blobHash, id)
+}
+
+func (t *Traffic) runTrafficGet(id, rawSection string, offset, rawMaxChars int, grepExpr string) (string, bool) {
+	section := strings.ToLower(strings.TrimSpace(rawSection))
+	if section == "" {
+		section = "all"
+	}
+	switch section {
+	case "all", "headers", "req", "resp":
+	default:
+		return fmt.Sprintf("无效的 section=%q（可选：all / headers / req / resp）", rawSection), true
+	}
+	if offset < 0 {
+		offset = 0
+	}
+	maxChars := clampTrafficGetMaxChars(rawMaxChars)
+
+	parts, err := t.loadExchangeParts(id)
+	if err != nil {
+		return err.Error(), true
+	}
+
+	if grepPattern := strings.TrimSpace(grepExpr); grepPattern != "" {
+		out, err := t.grepExchangeParts(id, section, parts, grepPattern, maxChars)
+		if err != nil {
+			return err.Error(), true
+		}
+		return out, false
+	}
+
+	switch section {
+	case "headers":
+		view := "=== REQUEST HEADERS ===\n" + strings.TrimRight(parts.reqHead, "\r\n") +
+			"\n\n=== RESPONSE HEADERS ===\n" + strings.TrimRight(parts.respHead, "\r\n")
+		if offset >= len(view) {
+			return fmt.Sprintf("偏移 %d 已超出 headers 长度（总长 %d 字节）。", offset, len(view)), false
+		}
+		chunk, start, end := sliceUTF8Range(view, offset, maxChars)
+		if end < len(view) {
+			chunk += formatTrafficTruncationNotice(id, "headers", start, end, len(view), "", 0)
+		}
+		return chunk, false
+
+	case "req":
+		raw := assembleRaw(parts.reqHead, parts.reqBody, sql.NullString{String: parts.reqBlob, Valid: parts.reqBlob != ""}, parts.reqLen)
+		if offset >= len(raw) {
+			msg := fmt.Sprintf("偏移 %d 已超出 req 内容长度（总长 %d 字节）。", offset, len(raw))
+			return msg + formatTrafficBlobTailHint(id, parts.reqBlob, parts.reqLen), false
+		}
+		chunk, start, end := sliceUTF8Range(raw, offset, maxChars)
+		if end < len(raw) {
+			chunk += formatTrafficTruncationNotice(id, "req", start, end, len(raw), parts.reqBlob, parts.reqLen)
+		} else {
+			chunk += formatTrafficBlobTailHint(id, parts.reqBlob, parts.reqLen)
+		}
+		return chunk, false
+
+	case "resp":
+		raw := assembleRaw(parts.respHead, parts.respBody, sql.NullString{String: parts.respBlob, Valid: parts.respBlob != ""}, parts.respLen)
+		if offset >= len(raw) {
+			msg := fmt.Sprintf("偏移 %d 已超出 resp 内容长度（总长 %d 字节）。", offset, len(raw))
+			return msg + formatTrafficBlobTailHint(id, parts.respBlob, parts.respLen), false
+		}
+		chunk, start, end := sliceUTF8Range(raw, offset, maxChars)
+		if end < len(raw) {
+			chunk += formatTrafficTruncationNotice(id, "resp", start, end, len(raw), parts.respBlob, parts.respLen)
+		} else {
+			chunk += formatTrafficBlobTailHint(id, parts.respBlob, parts.respLen)
+		}
+		return chunk, false
+
+	default: // "all"
+		reqRaw := assembleRaw(parts.reqHead, parts.reqBody, sql.NullString{String: parts.reqBlob, Valid: parts.reqBlob != ""}, parts.reqLen)
+		respRaw := assembleRaw(parts.respHead, parts.respBody, sql.NullString{String: parts.respBlob, Valid: parts.respBlob != ""}, parts.respLen)
+		if offset > 0 {
+			combined := "=== REQUEST ===\n" + reqRaw + "\n\n=== RESPONSE ===\n" + respRaw
+			if offset >= len(combined) {
+				return fmt.Sprintf("偏移 %d 已超出内容长度（总长 %d 字节）。", offset, len(combined)), false
+			}
+			chunk, start, end := sliceUTF8Range(combined, offset, maxChars)
+			if end < len(combined) {
+				chunk += formatTrafficTruncationNotice(id, "all", start, end, len(combined), parts.respBlob, parts.respLen)
+			}
+			return chunk, false
+		}
+
+		reqCap := maxChars * 38 / 100
+		if reqCap < 256 {
+			reqCap = maxChars / 2
+		}
+		if len(reqRaw) < reqCap {
+			reqCap = len(reqRaw)
+		}
+		respCap := maxChars - reqCap
+		if respCap < 256 {
+			respCap = 256
+		}
+		if len(respRaw) < respCap && len(reqRaw) > reqCap {
+			extra := respCap - len(respRaw)
+			reqCap += extra
+		}
+
+		reqChunk, reqStart, reqEnd := sliceUTF8Range(reqRaw, 0, reqCap)
+		if reqEnd < len(reqRaw) {
+			reqChunk += formatTrafficTruncationNotice(id, "req", reqStart, reqEnd, len(reqRaw), parts.reqBlob, parts.reqLen)
+		} else {
+			reqChunk += formatTrafficBlobTailHint(id, parts.reqBlob, parts.reqLen)
+		}
+
+		respChunk, respStart, respEnd := sliceUTF8Range(respRaw, 0, respCap)
+		if respEnd < len(respRaw) {
+			respChunk += formatTrafficTruncationNotice(id, "resp", respStart, respEnd, len(respRaw), parts.respBlob, parts.respLen)
+		} else {
+			respChunk += formatTrafficBlobTailHint(id, parts.respBlob, parts.respLen)
+		}
+		return "=== REQUEST ===\n" + reqChunk + "\n\n=== RESPONSE ===\n" + respChunk, false
+	}
+}
+
+type grepLineRecord struct {
+	lineNo int
+	offset int64
+	text   string
+}
+
+func buildLineMatcher(pattern string) func(string) (int, bool) {
+	if re, err := regexp.Compile(pattern); err == nil {
+		return func(s string) (int, bool) {
+			loc := re.FindStringIndex(s)
+			if loc == nil {
+				return 0, false
+			}
+			return loc[0], true
+		}
+	}
+	return func(s string) (int, bool) {
+		idx := strings.Index(s, pattern)
+		if idx < 0 {
+			return 0, false
+		}
+		return idx, true
+	}
+}
+
+func formatGrepLine(prefix string, lineNo int, offset int64, line string, matchIdx int, isMatch bool) string {
+	display := line
+	reportedOffset := offset
+	if len(display) > trafficGrepLongLineBytes {
+		winStart := 0
+		if isMatch && matchIdx > trafficGrepLongLineBytes/2 {
+			winStart = matchIdx - trafficGrepLongLineBytes/2
+		}
+		snippet, actualStart, actualEnd := sliceUTF8Range(display, winStart, trafficGrepLongLineBytes)
+		if isMatch {
+			reportedOffset = offset + int64(matchIdx)
+		} else {
+			reportedOffset = offset + int64(actualStart)
+		}
+		prefixDots, suffixDots := "", ""
+		if actualStart > 0 {
+			prefixDots = "…"
+		}
+		if actualEnd < len(display) {
+			suffixDots = "…"
+		}
+		display = prefixDots + snippet + suffixDots
+	}
+	marker := " "
+	if isMatch {
+		marker = ">"
+	}
+	return fmt.Sprintf("%s%s L%d @offset=%d: %s\n", prefix, marker, lineNo, reportedOffset, display)
+}
+
+func scanReaderForGrep(label string, r io.Reader, matchFn func(string) (int, bool), out *strings.Builder, budget int) (matches int, truncated bool, err error) {
+	br := bufio.NewReaderSize(io.LimitReader(r, trafficGrepMaxScanBytes), 32*1024)
+	var (
+		prevRing       []grepLineRecord
+		afterRemaining int
+		lastEmittedNo  int
+		lineNo         int
+		byteOffset     int64
+		wroteHeader    bool
+	)
+	appendOut := func(s string) bool {
+		if out.Len()+len(s) > budget {
+			remain := budget - out.Len()
+			if remain > 64 {
+				chunk, _, _ := sliceUTF8Range(s, 0, remain)
+				out.WriteString(chunk)
+			}
+			truncated = true
+			return false
+		}
+		out.WriteString(s)
+		return true
+	}
+
+	for {
+		rawLine, rerr := br.ReadString('\n')
+		if len(rawLine) == 0 && errors.Is(rerr, io.EOF) {
+			break
+		}
+		if rerr != nil && !errors.Is(rerr, io.EOF) {
+			return matches, truncated, rerr
+		}
+		lineNo++
+		lineStart := byteOffset
+		byteOffset += int64(len(rawLine))
+		cleanLine := strings.TrimRight(rawLine, "\r\n")
+
+		matchIdx, ok := matchFn(cleanLine)
+		if ok {
+			matches++
+			if !wroteHeader {
+				header := ""
+				if out.Len() > 0 {
+					header = "\n"
+				}
+				header += "=== " + label + " ===\n"
+				if !appendOut(header) {
+					return matches, true, nil
+				}
+				wroteHeader = true
+			}
+			if lastEmittedNo > 0 && len(prevRing) > 0 && prevRing[0].lineNo > lastEmittedNo+1 {
+				if !appendOut("--\n") {
+					return matches, true, nil
+				}
+			}
+			for _, prev := range prevRing {
+				if prev.lineNo <= lastEmittedNo {
+					continue
+				}
+				if !appendOut(formatGrepLine("", prev.lineNo, prev.offset, prev.text, 0, false)) {
+					return matches, true, nil
+				}
+				lastEmittedNo = prev.lineNo
+			}
+			prevRing = prevRing[:0]
+			if !appendOut(formatGrepLine("", lineNo, lineStart, cleanLine, matchIdx, true)) {
+				return matches, true, nil
+			}
+			lastEmittedNo = lineNo
+			afterRemaining = trafficGrepContextLines
+		} else if afterRemaining > 0 {
+			afterRemaining--
+			if !appendOut(formatGrepLine("", lineNo, lineStart, cleanLine, 0, false)) {
+				return matches, true, nil
+			}
+			lastEmittedNo = lineNo
+		} else {
+			if trafficGrepContextLines > 0 {
+				if len(prevRing) == trafficGrepContextLines {
+					copy(prevRing, prevRing[1:])
+					prevRing[trafficGrepContextLines-1] = grepLineRecord{lineNo: lineNo, offset: lineStart, text: cleanLine}
+				} else {
+					prevRing = append(prevRing, grepLineRecord{lineNo: lineNo, offset: lineStart, text: cleanLine})
+				}
+			}
+		}
+
+		if errors.Is(rerr, io.EOF) {
+			break
+		}
+	}
+	return matches, truncated, nil
+}
+
+func (t *Traffic) openSideReader(head string, body []byte, blobHash string, headersOnly bool) (io.Reader, func(), error) {
+	if headersOnly {
+		return strings.NewReader(head), func() {}, nil
+	}
+	if blobHash != "" {
+		f, _, err := t.Blob(blobHash)
+		if err != nil {
+			return nil, nil, err
+		}
+		return io.MultiReader(strings.NewReader(head+"\n"), f), func() { _ = f.Close() }, nil
+	}
+	return io.MultiReader(strings.NewReader(head+"\n"), bytes.NewReader(body)), func() {}, nil
+}
+
+func (t *Traffic) grepExchangeParts(id, section string, parts *exchangeParts, pattern string, maxChars int) (string, error) {
+	matchFn := buildLineMatcher(pattern)
+	var out strings.Builder
+	totalMatches := 0
+	wasTruncated := false
+	headersOnly := section == "headers"
+
+	scanSide := func(label, head string, body []byte, blobHash string) error {
+		if wasTruncated {
+			return nil
+		}
+		r, closeFn, err := t.openSideReader(head, body, blobHash, headersOnly)
+		if err != nil {
+			return err
+		}
+		defer closeFn()
+		m, trunc, err := scanReaderForGrep(label, r, matchFn, &out, maxChars)
+		totalMatches += m
+		if trunc {
+			wasTruncated = true
+		}
+		return err
+	}
+
+	if section == "all" || section == "headers" || section == "req" {
+		if err := scanSide("REQUEST", parts.reqHead, parts.reqBody, parts.reqBlob); err != nil {
+			return "", err
+		}
+	}
+	if section == "all" || section == "headers" || section == "resp" {
+		if err := scanSide("RESPONSE", parts.respHead, parts.respBody, parts.respBlob); err != nil {
+			return "", err
+		}
+	}
+	if totalMatches == 0 {
+		return fmt.Sprintf("traffic_get(id=%q, grep=%q): 未命中任何行。", id, pattern), nil
+	}
+	if wasTruncated {
+		out.WriteString(fmt.Sprintf("\n... [grep 输出已达 max_chars=%d 上限；请收窄 grep 正则或按上报的 @offset 调用 traffic_get(id=%q, section=\"resp\", offset=...)] ...", maxChars, id))
+	}
+	return strings.TrimRight(out.String(), "\n"), nil
 }

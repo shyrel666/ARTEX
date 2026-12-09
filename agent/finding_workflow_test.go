@@ -66,3 +66,62 @@ func TestFindingWorkflowSharedAssemblyAndSwitch(t *testing.T) {
 		t.Fatal("reintroduced disabled tool or its guidance")
 	}
 }
+
+func TestFindingWorkflowDeduplicatesIDGuidanceAndOneStepBinding(t *testing.T) {
+	oldPolicy, oldResolve, oldAugment := FindingTrafficBindingEnabled, ToolResolve, ToolAugment
+	t.Cleanup(func() { FindingTrafficBindingEnabled, ToolResolve, ToolAugment = oldPolicy, oldResolve, oldAugment })
+	FindingTrafficBindingEnabled = func() bool { return true }
+	ToolResolve = nil
+	ToolAugment = nil
+
+	stub := func(name string) actool.CoreTool {
+		return actool.Build(actool.Spec{
+			Name:        name,
+			Description: "base desc for " + name,
+			Schema:      map[string]any{"type": "object", "properties": map[string]any{}},
+			Run: func(context.Context, json.RawMessage, *actool.ToolContext) (actool.Result, error) {
+				return actool.Text("ok"), nil
+			},
+		})
+	}
+
+	ts := NewToolSet(nil, "reporter")
+	idTools := []string{
+		"get_finding_traffic", "bind_finding_traffic",
+		"list_findings", "list_task_findings",
+		"node_detail", "get_task_node_detail",
+		"update_finding_report",
+	}
+	base := []actool.CoreTool{ts.addFinding()}
+	for _, name := range idTools {
+		base = append(base, stub(name))
+	}
+
+	out, def, cleanup := AugmentTools(t.Context(), "reporter", base)
+	defer cleanup()
+
+	// 1) None of the 7 ID tools may duplicate findingIDGuidance in tool.Description().
+	byName := map[string]actool.CoreTool{}
+	for _, tool := range out {
+		byName[tool.Name()] = tool
+	}
+	for _, name := range idTools {
+		if strings.Contains(byName[name].Description(), "漏洞编号约定") {
+			t.Fatalf("tool %s still duplicates findingIDGuidance in Description(): %q", name, byName[name].Description())
+		}
+	}
+
+	// 2) System prompt FindingGuidance injects findingIDGuidance exactly ONCE.
+	if n := strings.Count(def.FindingGuidance, "漏洞编号约定"); n != 1 {
+		t.Fatalf("FindingGuidance should contain findingIDGuidance once, got %d:\n%s", n, def.FindingGuidance)
+	}
+
+	// 3) One-step binding guidance present for both submitter and reporter.
+	if !strings.Contains(byName["report_finding"].Description(), "一步提交绑定") {
+		t.Fatalf("report_finding missing one-step binding note: %q", byName["report_finding"].Description())
+	}
+	if !strings.Contains(def.FindingGuidance, "第一步先调 get_finding_traffic") ||
+		!strings.Contains(def.FindingGuidance, "get_task_graph") {
+		t.Fatalf("reporter FindingGuidance missing one-step get_finding_traffic fast-path:\n%s", def.FindingGuidance)
+	}
+}

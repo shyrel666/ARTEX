@@ -355,6 +355,18 @@ func plannerSystem(goal, dataDir, workDir string) string {
 	return plannerSystemCtx(context.Background(), goal, dataDir, workDir)
 }
 
+func plannerDefaultCoreTools() []actool.CoreTool {
+	all := actool.DefaultTools()
+	out := make([]actool.CoreTool, 0, 3)
+	for _, t := range all {
+		switch t.Name() {
+		case "Bash", "Read", "LS":
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
 func plannerSystemCtx(ctx context.Context, goal, dataDir, workDir string) string {
 	body := renderSystemCtx(ctx, "planner", plannerDefaultTmpl, PlannerVars{Goal: goal, DataDir: dataDir, Now: nowStr()})
 	return body + artifactSpec(workDir)
@@ -394,9 +406,9 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	if origin, _ := ts.OriginFactID(); origin > 0 {
 		tsx.SetOwnerNode(origin) // planner-side anchors default to the task root (origin fact)
 	}
-	// 领域工具 + 基础默认工具集（Read/Write/Edit/MultiEdit/LS/Glob/Grep/Bash）
+	// 领域工具 + 规划者最小只读/探视默认工具集（仅保留 Bash/Read/LS，剔除编辑/搜索/休眠工具）
 	// 资产覆盖度功能关闭时剔除 add_task_scope/list_untested_assets（不入 prompt）。
-	base := append(tsx.DropCoverageTools(tsx.PlannerTools()), actool.DefaultTools()...)
+	base := append(tsx.DropCoverageTools(tsx.PlannerTools()), plannerDefaultCoreTools()...)
 	if p.strictScope {
 		base = dropToolsByName(base, "add_task_scope", "add_company_scope")
 	}
@@ -467,9 +479,10 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 		// 命中【本轮】步数预算→ SDK 跑收尾:把本轮已想清楚的结论落地(该派的 add_intent、
 		// 能证的 prove_goal、串行链记 TodoWrite),而非停止规划——planner 之后仍会被反复唤醒。
 		// clamped(被任务 deadline 夹逼)时改用 PromptByReason(见 wrapupSettlementForTask)。
-		Settlement:   settle,
-		NonStreaming: p.nonStreaming(), // 该 profile 选非流式时走 Provider.Complete
-		MaxTokens:    p.maxTokens(),    // 0 = 不发上限,由服务端默认值决定
+		Settlement:             settle,
+		DisableBackgroundTasks: true, // 规划者不跑后台常驻子任务，移除 TaskOutput/TaskStop/TaskList/Monitor
+		NonStreaming:           p.nonStreaming(), // 该 profile 选非流式时走 Provider.Complete
+		MaxTokens:              p.maxTokens(),    // 0 = 不发上限,由服务端默认值决定
 	}
 	if p.strictScope {
 		opts.DisallowedTools = StrictScopeDisallowedTools()
@@ -506,4 +519,26 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 			}
 		})
 	return tsx.GoalMet, tsx.Reason, err
+}
+
+// runForSchemaTest runs one minimal Planner session turn with Planner's exact
+// session options (DisableBackgroundTasks: true, Todos, Tools, DeferredTools) so
+// unit tests can inspect the wire ToolSchemas actually sent to the Provider.
+func (p *Planner) runForSchemaTest(ctx context.Context, tools []actool.CoreTool, def DeferredInfo) (string, harness.TerminalReason, error) {
+	system, boundary := deferredSystem("planner schema test", def)
+	opts := agentcore.Options{
+		Provider:               p.prov,
+		SystemPrompt:           system,
+		DynamicBoundary:        boundary,
+		Tools:                  tools,
+		DeferredTools:          def.Deferred,
+		UnlockSet:              def.Unlock,
+		PermissionMode:         permission.ModeBypass,
+		WorkingDir:             p.workDir,
+		MaxTurns:               p.maxTurns,
+		Todos:                  actool.NewTodoStore(),
+		DisableBackgroundTasks: true,
+		NonStreaming:           p.nonStreaming(),
+	}
+	return captureRun(ctx, opts, "inspect tools", nil)
 }
