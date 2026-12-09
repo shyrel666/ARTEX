@@ -19,6 +19,17 @@ import (
 
 type taskIDContextKey struct{}
 type workerContextKey struct{}
+type callReasonContextKey struct{}
+
+// Canonical Stage 0 call_reason labels written to llm_usage.call_reason.
+const (
+	CallReasonNormal           = "normal"
+	CallReasonPlannerHeartbeat = "planner_heartbeat"
+	CallReasonTriggerRun       = "trigger_run"
+	CallReasonColdDigest       = "cold_digest"
+	CallReasonInterceptJudge   = "intercept_judge"
+	CallReasonModelErrorRetry  = "model_error_retry"
+)
 
 // WithTaskID attaches the owning task registry id to an LLM call. Session ids
 // are based on exploration ids, which are not interchangeable with task ids.
@@ -41,9 +52,9 @@ func TaskIDFrom(ctx context.Context) string {
 
 // WithWorker overrides the agent-lane ("worker") label for an LLM call. The lane
 // is normally parsed from the transcript session id (exp<N>-<role>); calls made
-// outside the engine's worker/planner sessions — e.g. the intercept fallback judge
-// — carry no such session, so they attach their lane explicitly here. This lets the
-// usage ledger single out that spend (worker='judge') for the config page.
+// outside the engine's worker/planner sessions — e.g. the intercept fallback judge,
+// triggered reporter runs, or detached background compactors — attach their lane
+// explicitly here.
 func WithWorker(ctx context.Context, worker string) context.Context {
 	worker = strings.TrimSpace(worker)
 	if worker == "" {
@@ -52,13 +63,44 @@ func WithWorker(ctx context.Context, worker string) context.Context {
 	return context.WithValue(ctx, workerContextKey{}, worker)
 }
 
-// workerFrom returns the explicit lane override, or "" when none is set.
-func workerFrom(ctx context.Context) string {
+// WorkerFrom returns the explicit lane override attached to ctx, or "" when none is set.
+func WorkerFrom(ctx context.Context) string {
 	if ctx == nil {
 		return ""
 	}
 	worker, _ := ctx.Value(workerContextKey{}).(string)
 	return strings.TrimSpace(worker)
+}
+
+func workerFrom(ctx context.Context) string {
+	return WorkerFrom(ctx)
+}
+
+// WithCallReason attaches a semantic call_reason label (e.g. "normal",
+// "planner_heartbeat", "trigger_run", "cold_digest", "intercept_judge",
+// "model_error_retry") to ctx for llm_usage attribution.
+func WithCallReason(ctx context.Context, reason string) context.Context {
+	reason = strings.TrimSpace(reason)
+	if reason == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, callReasonContextKey{}, reason)
+}
+
+// CallReasonFrom returns the explicit call_reason attached to ctx, or "" when unset.
+func CallReasonFrom(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	reason, _ := ctx.Value(callReasonContextKey{}).(string)
+	return strings.TrimSpace(reason)
+}
+
+func effectiveCallReason(ctx context.Context) string {
+	if r := CallReasonFrom(ctx); r != "" {
+		return r
+	}
+	return CallReasonNormal
 }
 
 // Recorder wraps an llm.Provider and records every completion call.
@@ -107,6 +149,9 @@ func parseSession(s string) (taskID, worker string) {
 	} else {
 		worker = rest
 	}
+	if worker == "main" {
+		worker = "mainagent"
+	}
 	return taskID, worker
 }
 
@@ -137,6 +182,8 @@ func (r *Recorder) Stream(ctx context.Context, req llm.CompletionRequest) iter.S
 	}
 	expID := db.ParseExpID(parsedID)
 	taskID := recordTaskID(ctx, parsedID)
+	callReason := effectiveCallReason(ctx)
+	sysEst, toolsEst, msgEst := EstimateRequestTokens(req)
 
 	// Serialize the request only when storing bodies (this is the expensive part).
 	// Alongside it, attach a Capture so the HTTP transport can hand back the
@@ -172,7 +219,7 @@ func (r *Recorder) Stream(ctx context.Context, req llm.CompletionRequest) iter.S
 				status = "error"
 			}
 			// Lightweight metering row — always written.
-			r.recordUsage(taskID, expID, worker, usage, int(time.Since(start).Milliseconds()), status)
+			r.recordUsage(taskID, expID, worker, callReason, usage, sysEst, toolsEst, msgEst, int(time.Since(start).Milliseconds()), status)
 			// Heavy trace row — only when body recording is on.
 			if recordBodies {
 				r.record(req, session, taskID, worker, reqBody, capt, start, textBuf.String(), thinkingBuf.String(), usage, stopReason, err)
@@ -229,6 +276,8 @@ func (r *Recorder) Complete(ctx context.Context, req llm.CompletionRequest) (llm
 	}
 	expID := db.ParseExpID(parsedID)
 	taskID := recordTaskID(ctx, parsedID)
+	callReason := effectiveCallReason(ctx)
+	sysEst, toolsEst, msgEst := EstimateRequestTokens(req)
 
 	reqBody := ""
 	var capt *Capture
@@ -242,7 +291,7 @@ func (r *Recorder) Complete(ctx context.Context, req llm.CompletionRequest) (llm
 	if err != nil {
 		status = "error"
 	}
-	r.recordUsage(taskID, expID, worker, usage, int(time.Since(start).Milliseconds()), status)
+	r.recordUsage(taskID, expID, worker, callReason, usage, sysEst, toolsEst, msgEst, int(time.Since(start).Milliseconds()), status)
 	if recordBodies {
 		r.record(req, session, taskID, worker, reqBody, capt, start, msg.Text(), thinkingText(msg), usage, stopReason, err)
 	}
@@ -261,7 +310,7 @@ func thinkingText(msg llm.Message) string {
 
 // recordUsage appends one lightweight metering row to llm_usage (no bodies). Skips
 // zero-token calls with no model, which carry nothing worth metering.
-func (r *Recorder) recordUsage(taskID string, expID int64, worker string, usage llm.Usage, latencyMs int, status string) {
+func (r *Recorder) recordUsage(taskID string, expID int64, worker, callReason string, usage llm.Usage, sysEst, toolsEst, msgEst, latencyMs int, status string) {
 	if r.pg == nil {
 		return
 	}
@@ -274,22 +323,97 @@ func (r *Recorder) recordUsage(taskID string, expID int64, worker string, usage 
 	if taskID == "0" {
 		taskID = ""
 	}
+	if callReason == "" {
+		callReason = CallReasonNormal
+	}
 	err := r.pg.InsertLLMUsage(&db.LLMUsage{
-		TaskID:        taskID,
-		ExplorationID: expID,
-		Worker:        worker,
-		Model:         r.model,
-		ProfileName:   r.prof,
-		LatencyMs:     latencyMs,
-		InputTokens:   usage.InputTokens,
-		OutputTokens:  usage.OutputTokens,
-		CacheRead:     usage.CacheReadTokens,
-		CacheWrite:    usage.CacheWriteTokens,
-		Status:        status,
+		TaskID:         taskID,
+		ExplorationID:  expID,
+		Worker:         worker,
+		CallReason:     callReason,
+		Model:          r.model,
+		ProfileName:    r.prof,
+		LatencyMs:      latencyMs,
+		InputTokens:    usage.InputTokens,
+		OutputTokens:   usage.OutputTokens,
+		CacheRead:      usage.CacheReadTokens,
+		CacheWrite:     usage.CacheWriteTokens,
+		SysEstTokens:   sysEst,
+		ToolsEstTokens: toolsEst,
+		MsgEstTokens:   msgEst,
+		Status:         status,
 	})
 	if err != nil {
 		log.Printf("[llmusage] insert: %v", err)
 	}
+}
+
+type byteCountWriter int
+
+func (w *byteCountWriter) Write(p []byte) (int, error) {
+	*w += byteCountWriter(len(p))
+	return len(p), nil
+}
+
+func bytesToEstTokens(n int) int {
+	if n <= 0 {
+		return 0
+	}
+	return (n + 3) / 4
+}
+
+// EstimateRequestTokens computes zero-tokenizer byte/4 token estimates for a
+// request's system prompt, tool schemas JSON, and message history so llm_usage
+// can report relative input-component shares on every call.
+func EstimateRequestTokens(req llm.CompletionRequest) (sysEst, toolsEst, msgEst int) {
+	sysBytes := 0
+	for i, s := range req.System {
+		if i > 0 && len(s) > 0 {
+			sysBytes += 2 // "\n\n" joiner
+		}
+		sysBytes += len(s)
+	}
+	toolsBytes := 0
+	if len(req.Tools) > 0 {
+		var cw byteCountWriter
+		if err := json.NewEncoder(&cw).Encode(req.Tools); err == nil && cw > 0 {
+			toolsBytes = int(cw) - 1 // strip trailing newline from Encoder.Encode
+		}
+	}
+	msgBytes := estimateMessagesBytes(req.Messages)
+	return bytesToEstTokens(sysBytes), bytesToEstTokens(toolsBytes), bytesToEstTokens(msgBytes)
+}
+
+func estimateMessagesBytes(msgs []llm.Message) int {
+	if len(msgs) == 0 {
+		return 0
+	}
+	n := 2
+	for i, m := range msgs {
+		if i > 0 {
+			n++
+		}
+		n += 23 + len(m.Role)
+		for j, b := range m.Content {
+			if j > 0 {
+				n++
+			}
+			n += estimateBlockBytes(b)
+		}
+	}
+	return n
+}
+
+func estimateBlockBytes(b llm.ContentBlock) int {
+	n := 14 + len(b.Type) + len(b.Text) + len(b.Thinking) + len(b.Signature) +
+		len(b.ID) + len(b.Name) + len(b.Input) + len(b.ThoughtSignature) + len(b.ToolUseID)
+	for i, child := range b.Content {
+		if i > 0 {
+			n++
+		}
+		n += estimateBlockBytes(child)
+	}
+	return n
 }
 
 // record persists one LLM call to PostgreSQL before the provider stream returns.

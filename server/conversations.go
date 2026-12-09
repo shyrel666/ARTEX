@@ -17,6 +17,7 @@ import (
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/intercept"
+	"github.com/Autumn-27/artex/llmrec"
 	"github.com/Autumn-27/artex/sidequestion"
 )
 
@@ -580,6 +581,9 @@ func (s *Server) runConversationTurn(ctx context.Context, cancel context.CancelC
 		webSearch = a.WebSearch
 	}
 	sessionID := s.convBusyKey(c.ID) // "conv-<id>" transcript session
+	if llmrec.WorkerFrom(ctx) == "" && c != nil && c.AgentKey != "" {
+		ctx = llmrec.WithWorker(ctx, c.AgentKey)
+	}
 	emit := func(rec db.Activity) {
 		if _, err := pg.AppendConvActivity(c.ID, rec); err != nil {
 			log.Printf("[conv %d] append activity failed: %v", c.ID, err)
@@ -866,8 +870,18 @@ func (s *Server) runTriggeredRun(item triggeredRun) {
 		log.Printf("[trigger] append msg failed: %v", err)
 		return
 	}
+	ctx = triggeredRunContext(ctx, item)
 	started = true
 	s.runConversationTurn(ctx, cancel, c, msg, busyKey)
+}
+
+func triggeredRunContext(ctx context.Context, item triggeredRun) context.Context {
+	if item.taskID > 0 {
+		ctx = llmrec.WithTaskID(ctx, strconv.FormatInt(item.taskID, 10))
+	}
+	ctx = llmrec.WithWorker(ctx, item.agentKey)
+	ctx = llmrec.WithCallReason(ctx, llmrec.CallReasonTriggerRun)
+	return ctx
 }
 
 // firstLine returns a single-line, length-capped preview (shared with summaries).

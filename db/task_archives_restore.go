@@ -384,6 +384,24 @@ func insertArchiveRows(tx *sql.Tx, table string, raw json.RawMessage) error {
 			return err
 		}
 	}
+	if table == "llm_usage" && len(raw) > 0 {
+		var rows []map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &rows); err != nil {
+			return err
+		}
+		for _, row := range rows {
+			for _, intCol := range []string{"input_tokens", "output_tokens", "cache_read", "cache_write", "sys_est_tokens", "tools_est_tokens", "msg_est_tokens"} {
+				if len(row[intCol]) == 0 || string(row[intCol]) == "null" {
+					row[intCol] = json.RawMessage(`0`)
+				}
+			}
+		}
+		var err error
+		raw, err = json.Marshal(rows)
+		if err != nil {
+			return err
+		}
+	}
 	allowed := map[string]bool{
 		"exploration_nodes": true, "exploration_edges": true, "exploration_anchors": true,
 		"task_constraints": true, "activity": true, "task_asset_links": true, "findings": true,

@@ -222,6 +222,9 @@ func (r *taskLLMRuntime) streamHooks() taskLLMStreamHooks {
 
 func (r *taskLLMRuntime) Stream(ctx context.Context, req llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
 	ctx = llmrec.WithTaskID(ctx, r.taskID)
+	if llmrec.WorkerFrom(ctx) == "" {
+		ctx = llmrec.WithWorker(ctx, r.agentKey)
+	}
 	return streamTaskLLM(ctx, r.taskID, req, r.streamHooks())
 }
 
@@ -232,11 +235,23 @@ func (r *taskLLMRuntime) Stream(ctx context.Context, req llm.CompletionRequest) 
 // streaming path needs is unnecessary here).
 func (r *taskLLMRuntime) Complete(ctx context.Context, req llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
 	ctx = llmrec.WithTaskID(ctx, r.taskID)
+	if llmrec.WorkerFrom(ctx) == "" {
+		ctx = llmrec.WithWorker(ctx, r.agentKey)
+	}
 	return completeTaskLLM(ctx, r.taskID, req, r.streamHooks())
 }
 
+func retryCallContext(ctx context.Context) context.Context {
+	switch llmrec.CallReasonFrom(ctx) {
+	case "", llmrec.CallReasonNormal:
+		return llmrec.WithCallReason(ctx, llmrec.CallReasonModelErrorRetry)
+	default:
+		return ctx
+	}
+}
+
 func completeTaskLLM(ctx context.Context, taskID string, req llm.CompletionRequest, hooks taskLLMStreamHooks) (llm.Message, string, llm.Usage, error) {
-	for {
+	for failover := 0; ; failover++ {
 		selection, err := hooks.current()
 		if err != nil {
 			return llm.Message{}, "", llm.Usage{}, err
@@ -251,7 +266,11 @@ func completeTaskLLM(ctx context.Context, taskID string, req llm.CompletionReque
 		// 中途已交付输出的问题,所以任何瞬时失败都可原样重试。
 		retries, backoffOf := sameProviderRetryPolicy(selection.retry)
 		for attempt := 0; ; attempt++ {
-			msg, sr, usage, callErr = selection.provider.Complete(ctx, req)
+			callCtx := ctx
+			if attempt > 0 || failover > 0 {
+				callCtx = retryCallContext(ctx)
+			}
+			msg, sr, usage, callErr = selection.provider.Complete(callCtx, req)
 			if callErr != nil && ctx.Err() == nil &&
 				attempt < retries && isRetryableStreamError(callErr) {
 				backoff := backoffOf(attempt)
@@ -287,7 +306,7 @@ func completeTaskLLM(ctx context.Context, taskID string, req llm.CompletionReque
 
 func streamTaskLLM(ctx context.Context, taskID string, req llm.CompletionRequest, hooks taskLLMStreamHooks) iter.Seq2[llm.StreamEvent, error] {
 	return func(yield func(llm.StreamEvent, error) bool) {
-		for {
+		for failover := 0; ; failover++ {
 			selection, err := hooks.current()
 			if err != nil {
 				yield(llm.StreamEvent{}, err)
@@ -304,7 +323,11 @@ func streamTaskLLM(ctx context.Context, taskID string, req llm.CompletionRequest
 				committed = false
 				pending = nil
 				streamErr = nil
-				for event, err := range selection.provider.Stream(ctx, req) {
+				callCtx := ctx
+				if attempt > 0 || failover > 0 {
+					callCtx = retryCallContext(ctx)
+				}
+				for event, err := range selection.provider.Stream(callCtx, req) {
 					if err != nil {
 						streamErr = err
 						break
@@ -671,6 +694,7 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 		if t.compactor == nil {
 			tid := t.ID
 			t.compactor = agent.NewCompactor(plannerRuntime, "task-router")
+			t.compactor.SetTaskID(tid)
 			t.compactor.SetTaskOperation(func() func() {
 				if !s.engine.beginTaskOperation(tid) {
 					return nil

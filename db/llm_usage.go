@@ -13,34 +13,42 @@ import (
 // only the dimensions needed to slice token spend (model / profile / task / agent),
 // never any prompt or response content.
 type LLMUsage struct {
-	TaskID        string `json:"task_id"`        // task registry id (matches llm_records.task_id)
-	ExplorationID int64  `json:"exploration_id"` // exploration id parsed from the session (0 = unknown/non-task)
-	Worker        string `json:"worker"`         // agent lane: worker / planner / mainagent / goals
-	Model         string `json:"model"`
-	ProfileName   string `json:"profile_name"`
-	LatencyMs     int    `json:"latency_ms"`
-	InputTokens   int    `json:"input_tokens"`
-	OutputTokens  int    `json:"output_tokens"`
-	CacheRead     int    `json:"cache_read"`
-	CacheWrite    int    `json:"cache_write"`
-	Status        string `json:"status"` // ok | error
+	TaskID         string `json:"task_id"`        // task registry id (matches llm_records.task_id)
+	ExplorationID  int64  `json:"exploration_id"` // exploration id parsed from the session (0 = unknown/non-task)
+	Worker         string `json:"worker"`         // agent lane: worker / planner / reporter / compactor / judge / goals / mainagent
+	CallReason     string `json:"call_reason"`    // call reason: normal / planner_heartbeat / trigger_run / cold_digest / intercept_judge / model_error_retry
+	Model          string `json:"model"`
+	ProfileName    string `json:"profile_name"`
+	LatencyMs      int    `json:"latency_ms"`
+	InputTokens    int    `json:"input_tokens"`
+	OutputTokens   int    `json:"output_tokens"`
+	CacheRead      int    `json:"cache_read"`
+	CacheWrite     int    `json:"cache_write"`
+	SysEstTokens   int    `json:"sys_est_tokens"`
+	ToolsEstTokens int    `json:"tools_est_tokens"`
+	MsgEstTokens   int    `json:"msg_est_tokens"`
+	Status         string `json:"status"` // ok | error
 }
 
 const llmUsageSchema = `
 CREATE TABLE IF NOT EXISTS llm_usage (
-    id             BIGSERIAL PRIMARY KEY,
-    ts             TIMESTAMPTZ NOT NULL DEFAULT now(),
-    task_id        TEXT,
-    exploration_id BIGINT,
-    worker         TEXT,
-    model          TEXT,
-    profile_name   TEXT,
-    latency_ms     INTEGER,
-    input_tokens   INTEGER NOT NULL DEFAULT 0,
-    output_tokens  INTEGER NOT NULL DEFAULT 0,
-    cache_read     INTEGER NOT NULL DEFAULT 0,
-    cache_write    INTEGER NOT NULL DEFAULT 0,
-    status         TEXT
+    id               BIGSERIAL PRIMARY KEY,
+    ts               TIMESTAMPTZ NOT NULL DEFAULT now(),
+    task_id          TEXT,
+    exploration_id   BIGINT,
+    worker           TEXT,
+    call_reason      TEXT,
+    model            TEXT,
+    profile_name     TEXT,
+    latency_ms       INTEGER,
+    input_tokens     INTEGER NOT NULL DEFAULT 0,
+    output_tokens    INTEGER NOT NULL DEFAULT 0,
+    cache_read       INTEGER NOT NULL DEFAULT 0,
+    cache_write      INTEGER NOT NULL DEFAULT 0,
+    sys_est_tokens   INTEGER NOT NULL DEFAULT 0,
+    tools_est_tokens INTEGER NOT NULL DEFAULT 0,
+    msg_est_tokens   INTEGER NOT NULL DEFAULT 0,
+    status           TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_llm_usage_task  ON llm_usage(task_id);
 CREATE INDEX IF NOT EXISTS idx_llm_usage_model ON llm_usage(task_id, model);
@@ -51,7 +59,16 @@ CREATE INDEX IF NOT EXISTS idx_llm_usage_task_model_tokens
     INCLUDE (task_id, input_tokens, output_tokens, cache_read, cache_write);
 `
 
-// EnsureLLMUsageTable creates the llm_usage metering table if it does not exist.
+// llmUsageMigrate idempotently adds Stage 0 attribution and request-component
+// token estimate columns to existing pre-upgrade llm_usage tables.
+const llmUsageMigrate = `
+ALTER TABLE llm_usage ADD COLUMN IF NOT EXISTS call_reason TEXT;
+ALTER TABLE llm_usage ADD COLUMN IF NOT EXISTS sys_est_tokens INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE llm_usage ADD COLUMN IF NOT EXISTS tools_est_tokens INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE llm_usage ADD COLUMN IF NOT EXISTS msg_est_tokens INTEGER NOT NULL DEFAULT 0;
+`
+
+// EnsureLLMUsageTable creates or upgrades the llm_usage metering table.
 func (d *DB) EnsureLLMUsageTable() error {
 	tx, err := d.Begin()
 	if err != nil {
@@ -62,6 +79,9 @@ func (d *DB) EnsureLLMUsageTable() error {
 		return err
 	}
 	if _, err := tx.Exec(llmUsageSchema); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(llmUsageMigrate); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -75,10 +95,15 @@ func (d *DB) InsertLLMUsage(u *LLMUsage) error {
 		expID = u.ExplorationID
 	}
 	_, err := d.Exec(`
-INSERT INTO llm_usage(task_id, exploration_id, worker, model, profile_name, latency_ms, input_tokens, output_tokens, cache_read, cache_write, status)
-VALUES (NULLIF($1,''),$2,NULLIF($3,''),NULLIF($4,''),NULLIF($5,''),$6,$7,$8,$9,$10,$11)`,
-		u.TaskID, expID, u.Worker, u.Model, u.ProfileName,
-		u.LatencyMs, u.InputTokens, u.OutputTokens, u.CacheRead, u.CacheWrite, u.Status)
+INSERT INTO llm_usage(
+	task_id, exploration_id, worker, call_reason, model, profile_name, latency_ms,
+	input_tokens, output_tokens, cache_read, cache_write,
+	sys_est_tokens, tools_est_tokens, msg_est_tokens, status
+)
+VALUES (NULLIF($1,''),$2,NULLIF($3,''),NULLIF($4,''),NULLIF($5,''),NULLIF($6,''),$7,$8,$9,$10,$11,$12,$13,$14,$15)`,
+		u.TaskID, expID, u.Worker, u.CallReason, u.Model, u.ProfileName,
+		u.LatencyMs, u.InputTokens, u.OutputTokens, u.CacheRead, u.CacheWrite,
+		u.SysEstTokens, u.ToolsEstTokens, u.MsgEstTokens, u.Status)
 	return err
 }
 
@@ -107,6 +132,76 @@ ORDER BY SUM(input_tokens) + SUM(output_tokens) DESC, model`, taskID)
 			return nil, err
 		}
 		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
+// TaskTokenBreakdown aggregates one (worker, call_reason, model) slice of a
+// task's LLM spend from llm_usage. InputTokens follows norma's normalized total
+// input (uncached + cache_read + cache_write), so UncachedInput is clamped at
+// MAX(0, input_tokens - cache_read - cache_write). SysEstRatio / ToolsEstRatio /
+// MsgEstRatio give the relative share of static system prompt, tool schemas, and
+// message history estimated by byte/4.
+type TaskTokenBreakdown struct {
+	Worker           string  `json:"worker"`
+	CallReason       string  `json:"call_reason"`
+	Model            string  `json:"model"`
+	Calls            int     `json:"calls"`
+	InputTokens      int     `json:"input_tokens"`
+	UncachedInput    int     `json:"uncached_input"`
+	CacheReadTokens  int     `json:"cache_read_tokens"`
+	CacheWriteTokens int     `json:"cache_write_tokens"`
+	OutputTokens     int     `json:"output_tokens"`
+	SysEstTokens     int     `json:"sys_est_tokens"`
+	ToolsEstTokens   int     `json:"tools_est_tokens"`
+	MsgEstTokens     int     `json:"msg_est_tokens"`
+	SysEstRatio      float64 `json:"sys_est_ratio"`
+	ToolsEstRatio    float64 `json:"tools_est_ratio"`
+	MsgEstRatio      float64 `json:"msg_est_ratio"`
+}
+
+// TokenBreakdownByTask slices a task's LLM usage by (worker, call_reason, model),
+// ordered by total tokens descending.
+func (d *DB) TokenBreakdownByTask(taskID string) ([]TaskTokenBreakdown, error) {
+	rows, err := d.Query(`
+SELECT COALESCE(NULLIF(worker,''),'(unknown)') AS worker_lane,
+       COALESCE(NULLIF(call_reason,''),'normal') AS reason,
+       COALESCE(NULLIF(model,''),'(unknown)') AS model_name,
+       COUNT(*) AS calls,
+       COALESCE(SUM(input_tokens),0),
+       COALESCE(SUM(CASE WHEN (input_tokens - cache_read - cache_write) > 0 THEN (input_tokens - cache_read - cache_write) ELSE 0 END),0),
+       COALESCE(SUM(cache_read),0),
+       COALESCE(SUM(cache_write),0),
+       COALESCE(SUM(output_tokens),0),
+       COALESCE(SUM(sys_est_tokens),0),
+       COALESCE(SUM(tools_est_tokens),0),
+       COALESCE(SUM(msg_est_tokens),0)
+FROM llm_usage
+WHERE COALESCE(task_id,'') = $1
+GROUP BY COALESCE(NULLIF(worker,''),'(unknown)'),
+         COALESCE(NULLIF(call_reason,''),'normal'),
+         COALESCE(NULLIF(model,''),'(unknown)')
+ORDER BY SUM(input_tokens) + SUM(output_tokens) DESC, worker_lane, reason, model_name`, taskID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []TaskTokenBreakdown{}
+	for rows.Next() {
+		var b TaskTokenBreakdown
+		if err := rows.Scan(
+			&b.Worker, &b.CallReason, &b.Model, &b.Calls,
+			&b.InputTokens, &b.UncachedInput, &b.CacheReadTokens, &b.CacheWriteTokens,
+			&b.OutputTokens, &b.SysEstTokens, &b.ToolsEstTokens, &b.MsgEstTokens,
+		); err != nil {
+			return nil, err
+		}
+		if estTotal := b.SysEstTokens + b.ToolsEstTokens + b.MsgEstTokens; estTotal > 0 {
+			b.SysEstRatio = float64(b.SysEstTokens) / float64(estTotal)
+			b.ToolsEstRatio = float64(b.ToolsEstTokens) / float64(estTotal)
+			b.MsgEstRatio = float64(b.MsgEstTokens) / float64(estTotal)
+		}
+		out = append(out, b)
 	}
 	return out, rows.Err()
 }

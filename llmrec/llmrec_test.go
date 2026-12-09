@@ -51,6 +51,15 @@ func TestParseSessionFallbackIsExplorationScoped(t *testing.T) {
 	if taskID, worker := parseSession("not-a-task"); taskID != "" || worker != "" {
 		t.Fatalf("unexpected non-session parse: (%q,%q)", taskID, worker)
 	}
+	if taskID, worker := parseSession("exp7-main"); taskID != "7" || worker != "mainagent" {
+		t.Fatalf("exp7-main should normalize to mainagent, got (%q,%q)", taskID, worker)
+	}
+	if taskID, worker := parseSession("exp7-main-s3"); taskID != "7" || worker != "mainagent" {
+		t.Fatalf("exp7-main-s3 should normalize to mainagent, got (%q,%q)", taskID, worker)
+	}
+	if taskID, worker := parseSession("exp7-compactor"); taskID != "7" || worker != "compactor" {
+		t.Fatalf("exp7-compactor parse=(%q,%q)", taskID, worker)
+	}
 }
 
 func TestCompleteForwardsAtomicResponse(t *testing.T) {
@@ -95,8 +104,8 @@ func TestConversationRecordingsRemainDeletable(t *testing.T) {
 CREATE TABLE llm_records (id INTEGER PRIMARY KEY, model, profile_name, session_id, task_id, worker,
  latency_ms, input_tokens, output_tokens, cache_read, cache_write, status, error,
  request_body, response_body, raw_request, raw_response);
-CREATE TABLE llm_usage (task_id, exploration_id, worker, model, profile_name, latency_ms,
- input_tokens, output_tokens, cache_read, cache_write, status);`); err != nil {
+CREATE TABLE llm_usage (task_id, exploration_id, worker, call_reason, model, profile_name, latency_ms,
+ input_tokens, output_tokens, cache_read, cache_write, sys_est_tokens, tools_est_tokens, msg_est_tokens, status);`); err != nil {
 		t.Fatal(err)
 	}
 	pg := &db.DB{DB: conn}
@@ -166,5 +175,69 @@ FROM llm_usage WHERE profile_name=$1`, profile).Scan(&count, &input, &output, &w
 		if count != 1 || input != 23 || output != 5 || worker != "btw" || status != wantStatus {
 			t.Fatalf("early=%v: count=%d usage=%d/%d worker=%q status=%q", early, count, input, output, worker, status)
 		}
+	}
+}
+
+func TestStreamAndCompleteRecordCallReasonAndEstimates(t *testing.T) {
+	conn, err := sql.Open("sqlite", ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	conn.SetMaxOpenConns(1)
+	if _, err := conn.Exec(`
+CREATE TABLE llm_usage (
+    task_id TEXT, exploration_id INTEGER, worker TEXT, call_reason TEXT, model TEXT, profile_name TEXT,
+    latency_ms INTEGER, input_tokens INTEGER, output_tokens INTEGER, cache_read INTEGER, cache_write INTEGER,
+    sys_est_tokens INTEGER, tools_est_tokens INTEGER, msg_est_tokens INTEGER, status TEXT
+)`); err != nil {
+		t.Fatal(err)
+	}
+	pg := &db.DB{DB: conn}
+	rec := Wrap(meteredStreamProvider{}, pg, "claude-test", "prof-a", "", "", func() bool { return false })
+
+	req := llm.CompletionRequest{
+		System: []string{"You are a penetration testing reporter agent."},
+		Tools: []llm.ToolSchema{{
+			Name:        "get_finding_traffic",
+			Description: "Load bound HTTP traffic proof for a finding.",
+			InputSchema: map[string]any{"type": "object", "properties": map[string]any{"finding_id": map[string]any{"type": "integer"}}},
+		}},
+		Messages: []llm.Message{llm.UserText("Verify and format finding #18.")},
+	}
+
+	// 1) Streaming path with explicit reporter + trigger_run context
+	streamCtx := WithCallReason(WithWorker(WithTaskID(t.Context(), "55"), "reporter"), CallReasonTriggerRun)
+	for _, err := range rec.Stream(streamCtx, req) {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 2) Non-streaming Complete path (Stream=false) with judge + intercept_judge context
+	completeCtx := WithCallReason(WithWorker(WithTaskID(t.Context(), "55"), "judge"), CallReasonInterceptJudge)
+	if _, _, _, err := rec.Complete(completeCtx, req); err != nil {
+		t.Fatal(err)
+	}
+
+	breakdown, err := pg.TokenBreakdownByTask("55")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(breakdown) != 2 {
+		t.Fatalf("TokenBreakdownByTask(55) = %+v, want 2 buckets", breakdown)
+	}
+	byLane := map[string]db.TaskTokenBreakdown{}
+	for _, b := range breakdown {
+		byLane[b.Worker] = b
+		if b.SysEstTokens <= 0 || b.ToolsEstTokens <= 0 || b.MsgEstTokens <= 0 {
+			t.Fatalf("lane %s missing component estimates: %+v", b.Worker, b)
+		}
+	}
+	if r := byLane["reporter"]; r.CallReason != CallReasonTriggerRun || r.InputTokens != 23 || r.OutputTokens != 5 {
+		t.Fatalf("reporter stream bucket = %+v", r)
+	}
+	if j := byLane["judge"]; j.CallReason != CallReasonInterceptJudge || j.InputTokens != 7 || j.OutputTokens != 3 {
+		t.Fatalf("judge non-stream bucket = %+v", j)
 	}
 }

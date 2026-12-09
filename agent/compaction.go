@@ -29,6 +29,7 @@ import (
 	"time"
 
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/llmrec"
 	"github.com/Autumn-27/norma/llm"
 	"github.com/Autumn-27/norma/transcript"
 )
@@ -37,6 +38,7 @@ import (
 type Compactor struct {
 	prov           llm.Provider
 	model          string
+	taskID         string
 	params         coldParams
 	n, m           int           // minor / major thresholds (§7 N=20, M=8)
 	cooldown       time.Duration // min gap between compactions per task (§7 60s)
@@ -70,6 +72,23 @@ func NewCompactor(prov llm.Provider, model string) *Compactor {
 // means the task is no longer admitting work.
 func (c *Compactor) SetTaskOperation(begin func() func()) {
 	c.beginOperation = begin
+}
+
+// SetTaskID binds the owning task registry id so background compaction LLM calls
+// always attribute usage to the exact task even when exploration id != task id.
+func (c *Compactor) SetTaskID(taskID string) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.taskID = strings.TrimSpace(taskID)
+	c.mu.Unlock()
+}
+
+func (c *Compactor) taskIDValue() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.taskID
 }
 
 func (c *Compactor) OnPlannerRound(ctx context.Context, ts *db.ExplorationStore) {
@@ -110,6 +129,11 @@ func (c *Compactor) OnPlannerRound(ctx context.Context, ts *db.ExplorationStore)
 		bg, cancel := context.WithDeadline(ctx, deadline)
 		defer cancel()
 		bg = transcript.WithSessionID(bg, fmt.Sprintf("exp%d-compactor", ts.ID()))
+		if tid := c.taskIDValue(); tid != "" {
+			bg = llmrec.WithTaskID(bg, tid)
+		}
+		bg = llmrec.WithWorker(bg, "compactor")
+		bg = llmrec.WithCallReason(bg, llmrec.CallReasonColdDigest)
 		if active := c.compact(bg, ts, needMajor); !needMajor && active >= c.m {
 			// Minor compaction can push the segment count over the major threshold.
 			c.compact(bg, ts, true)
@@ -589,6 +613,13 @@ func buildCompressionInput(g *coldGraph, b block, nodeByID map[int64]*db.Node) s
 // compress runs the §4 body LLM call on one block. Uses the same model the agent
 // runs on; thinking disabled (a pure summarization step).
 func (c *Compactor) compress(ctx context.Context, input string) (string, error) {
+	if tid := c.taskIDValue(); tid != "" && llmrec.TaskIDFrom(ctx) == "" {
+		ctx = llmrec.WithTaskID(ctx, tid)
+	}
+	if llmrec.WorkerFrom(ctx) == "" {
+		ctx = llmrec.WithWorker(ctx, "compactor")
+	}
+	ctx = llmrec.WithCallReason(ctx, llmrec.CallReasonColdDigest)
 	req := llm.CompletionRequest{
 		System:    []string{compressionSystemPrompt},
 		Messages:  []llm.Message{llm.UserText(input)},

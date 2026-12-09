@@ -53,6 +53,7 @@ func (s *Server) wireInterceptReviewer() func() {
 		// how much the fallback approval has spent, separate from model profiles.
 		ctx = llmrec.WithWorker(ctx, judgeWorkerLane)
 		ctx = llmrec.WithTaskID(ctx, intercept.TaskIDFrom(ctx))
+		ctx = llmrec.WithCallReason(ctx, llmrec.CallReasonInterceptJudge)
 		text, err := reviewCompletion(ctx, prov, cfg.Stream, prompt, input)
 		if err != nil {
 			return intercept.Decision{ProfileID: profileID}, err
