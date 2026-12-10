@@ -250,17 +250,22 @@ func (t *ToolSet) insertAssets() actool.CoreTool {
 				typ := asset.Type
 				var id int64
 				var err error
+				var newlyLinked []int64
+				as := t.as
+				if taskID > 0 {
+					as = t.as.WithNewTaskAssetTracker(taskID, &newlyLinked)
+				}
 
 				switch typ {
 				case "root_domain":
-					id, err = t.as.UpsertRootDomain(db.UpsertRootDomainReq{
+					id, err = as.UpsertRootDomain(db.UpsertRootDomainReq{
 						Domain: item.Domain,
 						ICP:    item.ICP,
 						TaskID: taskID,
 					})
 
 				case "ip":
-					id, err = t.as.UpsertIP(db.UpsertIPReq{
+					id, err = as.UpsertIP(db.UpsertIPReq{
 						IP:           item.IP,
 						BoundDomains: item.BoundDomains,
 						OpenPorts:    item.OpenPorts,
@@ -268,7 +273,7 @@ func (t *ToolSet) insertAssets() actool.CoreTool {
 					})
 
 				case "subdomain":
-					id, err = t.as.UpsertSubdomain(db.UpsertSubdomainReq{
+					id, err = as.UpsertSubdomain(db.UpsertSubdomainReq{
 						Domain:      item.Domain,
 						RecordType:  item.RecordType,
 						RecordValue: item.RecordValue,
@@ -277,7 +282,7 @@ func (t *ToolSet) insertAssets() actool.CoreTool {
 					})
 
 				case "app":
-					id, err = t.as.UpsertApp(db.UpsertAppReq{
+					id, err = as.UpsertApp(db.UpsertAppReq{
 						Name:        item.AppName,
 						BundleID:    item.BundleID,
 						Category:    item.Category,
@@ -295,7 +300,7 @@ func (t *ToolSet) insertAssets() actool.CoreTool {
 						if svcIP == "" {
 							svcIP = item.IP
 						}
-						id, err = t.as.UpsertHTTPService(db.UpsertHTTPServiceReq{
+						id, err = as.UpsertHTTPService(db.UpsertHTTPServiceReq{
 							URL:           item.URL,
 							Technologies:  item.Technologies,
 							StatusCode:    item.StatusCode,
@@ -307,7 +312,7 @@ func (t *ToolSet) insertAssets() actool.CoreTool {
 							TaskID:        taskID,
 						})
 					} else {
-						id, err = t.as.UpsertOtherService(db.UpsertOtherServiceReq{
+						id, err = as.UpsertOtherService(db.UpsertOtherServiceReq{
 							Domain:      item.Domain,
 							IP:          item.IP,
 							Port:        item.Port,
@@ -318,7 +323,7 @@ func (t *ToolSet) insertAssets() actool.CoreTool {
 					}
 
 				case "endpoint":
-					id, err = t.as.UpsertEndpoint(db.UpsertEndpointReq{
+					id, err = as.UpsertEndpoint(db.UpsertEndpointReq{
 						URL:    item.URL,
 						Method: item.Method,
 						Params: item.Params,
@@ -337,6 +342,7 @@ func (t *ToolSet) insertAssets() actool.CoreTool {
 				}
 				results = append(results, result{Index: i, ID: id, Type: typ})
 				t.writes.Assets++
+				t.newAssetIDs = appendUniqueInt64(t.newAssetIDs, newlyLinked...)
 				t.anchorOwner(id)
 				if taskID > 0 {
 					var sourceNodeID *int64
@@ -535,7 +541,7 @@ func (t *ToolSet) listUntestedAssets() actool.CoreTool {
 func (t *ToolSet) listAssets() actool.CoreTool {
 	return readTool(
 		"list_assets",
-		"查询资产库：DSL 表达式搜索，或按 id/ids 直取；支持分页。任务内仅查询已关联本任务的资产，有声明范围时再按本任务范围限制。\n"+
+		"查询资产库：DSL 表达式搜索，或按 id/ids 直取；支持分页。任务内查询本任务可见资产（非严格范围下为本任务关联资产与本任务/直接源任务声明范围资产的并集；严格范围下仅限本任务有效范围资产，无有效范围时回退初始关联种子）。\n"+
 			"DSL：field=value 模糊(ILIKE) | field==value 精确 | field!=value 排除 | 数字字段支持 > >= < <= | 裸词=全文模糊；AND/OR 组合(AND 优先级高)，可用括号分组。资产类型用独立 type 参数，不写进 DSL。\n"+
 			"未传 id/ids 时 dsl 必须非空（不允许无条件全量查询）。\n"+
 			"可用字段：domain(根/子/服务域名)、root_domain、ip、url、page_title、icp、service_name、app_name、method(如 GET/POST)、service_type(http|other)、record_type(如 A/CNAME)、technology(数组，=模糊 ==精确)、port/status_code/company_id(整数)。\n"+

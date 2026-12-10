@@ -1,0 +1,403 @@
+package agent
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"iter"
+	"strings"
+	"testing"
+	"time"
+	"unicode/utf8"
+
+	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/norma/llm"
+)
+
+type scriptedPlannerProvider struct {
+	requests  []llm.CompletionRequest
+	toolCalls []string
+	onTurn    func(turn int, req llm.CompletionRequest) (llm.Message, string)
+}
+
+func (p *scriptedPlannerProvider) Stream(context.Context, llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
+	return func(func(llm.StreamEvent, error) bool) {}
+}
+
+func (p *scriptedPlannerProvider) Complete(_ context.Context, req llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
+	p.requests = append(p.requests, req)
+	for _, m := range req.Messages {
+		for _, b := range m.Content {
+			if b.Type == llm.BlockToolUse {
+				p.toolCalls = append(p.toolCalls, b.Name)
+			}
+		}
+	}
+	turn := len(p.requests)
+	msg, stop := p.onTurn(turn, req)
+	return msg, stop, llm.Usage{InputTokens: 100, OutputTokens: 30}, nil
+}
+
+func allUserMessagesText(req llm.CompletionRequest) string {
+	var parts []string
+	for _, m := range req.Messages {
+		if m.Role == llm.RoleUser {
+			for _, b := range m.Content {
+				if b.Type == llm.BlockText {
+					parts = append(parts, b.Text)
+				}
+			}
+		}
+	}
+	return strings.Join(parts, "\n")
+}
+
+func TestPlannerPushOverPullInjectsCommittedNodesAndCompletesWithoutPullTools(t *testing.T) {
+	oldResolve, oldAugment, oldPolicy := ToolResolve, ToolAugment, FindingTrafficBindingEnabled
+	t.Cleanup(func() {
+		ToolResolve, ToolAugment, FindingTrafficBindingEnabled = oldResolve, oldAugment, oldPolicy
+	})
+	ToolResolve = nil
+	ToolAugment = nil
+	FindingTrafficBindingEnabled = nil
+
+	pg := openExplorationSQLiteFixture(t)
+	if _, err := pg.Exec(`
+INSERT INTO explorations(id, description, goal) VALUES (1, 'Shiro RCE 渗透', '获取 payment.target.local RCE');
+INSERT INTO tasks(id, exploration_id, description, goal, status) VALUES (10, 1, 'Shiro RCE 渗透', '获取 payment.target.local RCE', 'running');`); err != nil {
+		t.Fatal(err)
+	}
+	ts := pg.Exploration(1)
+
+	if _, err := ts.AddNode(db.KindGoal, map[string]any{"text": "获取 payment.target.local RCE"}, 0, "open", "user", nil); err != nil {
+		t.Fatal(err)
+	}
+	intentID, err := ts.AddNode(db.KindIntent, map[string]any{"summary": "检测 https://payment.target.local/login Shiro 密钥与鉴权"}, 10, "done", "planner", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	factID, err := ts.AddNode(db.KindFact, map[string]any{
+		"summary":    "识别 Shiro 1.2.4 默认密钥 kPH+bIxk5D2deZiIxcaaaA== 可解密",
+		"detail":     "RememberMe Cookie 触发 URLDNS 回连，且服务端存在 CommonsBeanutils1 依赖链",
+		"evidence":   "curl -k -b 'rememberMe=...' https://payment.target.local/login -> deleteMe header absent",
+		"confidence": "observed",
+	}, 0, "confirmed", "work#1", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ts.Link(intentID, db.RelYields, factID); err != nil {
+		t.Fatal(err)
+	}
+	findingNodeID, err := ts.AddNode(db.KindFinding, map[string]any{
+		"name":      "Shiro 默认密钥 RememberMe 反序列化",
+		"vulnclass": "deserialization",
+		"severity":  "critical",
+		"summary":   "payment.target.local /login 存在 Shiro 默认密钥反序列化",
+		"evidence":  "POST /login Cookie: rememberMe=<CB1-Echo-Payload> -> X-Echo: uid=0(root)",
+	}, 0, "confirmed", "work#1", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ts.Link(intentID, db.RelYields, findingNodeID); err != nil {
+		t.Fatal(err)
+	}
+
+	prov := &scriptedPlannerProvider{
+		onTurn: func(turn int, _ llm.CompletionRequest) (llm.Message, string) {
+			if turn == 1 {
+				rawInput, _ := json.Marshal(map[string]any{
+					"intents": []map[string]any{
+						{
+							"summary":      "利用已证实的 Shiro CB1 链在 https://payment.target.local/login 读取目标内网配置并完成目标取证",
+							"derived_from": []int64{factID, findingNodeID},
+							"priority":     10,
+						},
+					},
+				})
+				return llm.Message{
+					Role: llm.RoleAssistant,
+					Content: []llm.ContentBlock{
+						{
+							Type:  llm.BlockToolUse,
+							ID:    "call_add_intent_1",
+							Name:  "add_intent",
+							Input: rawInput,
+						},
+					},
+				}, "tool_use"
+			}
+			return llm.Message{
+				Role:    llm.RoleAssistant,
+				Content: []llm.ContentBlock{llm.TextBlock("已依据直推的事实与漏洞证据直接派发下一步利用意图。")},
+			}, "end_turn"
+		},
+	}
+
+	pl := NewPlanner(prov, "claude-planner-s3", t.TempDir(), nil, 128000, 4)
+	pl.SetNonStreaming(func() bool { return true })
+
+	triggers := []TriggerEvent{
+		{
+			Kind:           "done",
+			IntentID:       intentID,
+			RunID:          "task10-i1-run1",
+			EndState:       "done",
+			Conclusion:     "已完成 Shiro RememberMe 密钥检测与 CB1 回显验证，确认 root 权限执行。",
+			HasRunSnapshot: true,
+			NodeIDs:        []int64{findingNodeID, factID},
+			NewAssetsTotal: 6,
+			NewAssetsByType: map[string]int{
+				"endpoint":  5,
+				"subdomain": 1,
+			},
+		},
+	}
+
+	_, _, err = pl.Plan(t.Context(), 10, nil, ts, "获取 payment.target.local RCE", triggers, nil, nil)
+	if err != nil {
+		t.Fatalf("Planner.Plan failed: %v", err)
+	}
+	var openCount int
+	if err := pg.QueryRow(`SELECT COUNT(*) FROM exploration_nodes WHERE exploration_id=1 AND kind='intent' AND state='open'`).Scan(&openCount); err != nil || openCount != 1 {
+		t.Fatalf("expected Planner to add 1 open follow-up intent, got count=%d err=%v", openCount, err)
+	}
+	if len(prov.requests) == 0 {
+		t.Fatal("provider captured 0 requests")
+	}
+
+	userMsg := allUserMessagesText(prov.requests[0])
+	for _, want := range []string{
+		"已完成 Shiro RememberMe 密钥检测与 CB1 回显验证",
+		"本次新关联资产 6 条（endpoint×5, subdomain×1）",
+		"CommonsBeanutils1 依赖链",
+		"deleteMe header absent",
+		"critical",
+		"X-Echo: uid=0(root)",
+	} {
+		if !strings.Contains(userMsg, want) {
+			t.Fatalf("Planner first user message missing pushed evidence %q:\n%s", want, userMsg)
+		}
+	}
+
+	// Scripted Planner finished scheduling in 1 tool call without pulling node_detail or get_worker_output.
+	for _, tcName := range prov.toolCalls {
+		if tcName == "node_detail" || tcName == "get_worker_output" {
+			t.Fatalf("Planner unexpectedly called pull tool %q despite pushed evidence", tcName)
+		}
+	}
+
+	// Raw DB payloads must remain completely untruncated/unmutated.
+	factNode, err := ts.GetNode(factID)
+	if err != nil || factNode == nil || !strings.Contains(string(factNode.Payload), "CommonsBeanutils1 依赖链") {
+		t.Fatalf("raw DB fact payload was unexpectedly altered: %v", err)
+	}
+}
+
+func TestRenderTriggersEnforcesDual1200And6000RuneCapsAndPrioritizesFindings(t *testing.T) {
+	pg := openExplorationSQLiteFixture(t)
+	if _, err := pg.Exec(`
+INSERT INTO explorations(id, description, goal) VALUES (1, 'Cap test', 'goal');
+INSERT INTO tasks(id, exploration_id, description, goal, status) VALUES (10, 1, 'Cap test', 'goal', 'running');`); err != nil {
+		t.Fatal(err)
+	}
+	ts := pg.Exploration(1)
+
+	// 1. Single huge fact + huge conclusion -> each item capped at <= 1,200 runes while DB payload stays > 3,000 runes.
+	intent1, err := ts.AddNode(db.KindIntent, map[string]any{"summary": "单条超长证据测试"}, 5, "done", "planner", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hugeDetail := "详细观察：" + strings.Repeat("超长中文响应体与参数枚举特征记录段", 220) // > 3,500 runes
+	hugeFactID, err := ts.AddNode(db.KindFact, map[string]any{
+		"summary":    "单条超长事实摘要",
+		"detail":     hugeDetail,
+		"evidence":   "curl -i https://example.com/huge -> 200 OK",
+		"confidence": "observed",
+	}, 0, "confirmed", "work#1", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	snaps := HydrateTriggerNodeSnapshots(ts, []int64{hugeFactID})
+	if len(snaps) != 1 {
+		t.Fatalf("expected 1 hydrated snapshot, got %d", len(snaps))
+	}
+	formattedSingle := formatTriggerNodeFull(intent1, snaps[0])
+	if !utf8.ValidString(formattedSingle) || utf8.RuneCountInString(formattedSingle) > MaxTriggerItemRunes {
+		t.Fatalf("single node block exceeded %d runes: got %d", MaxTriggerItemRunes, utf8.RuneCountInString(formattedSingle))
+	}
+	if !strings.Contains(formattedSingle, "node_detail") {
+		t.Fatalf("truncated node block missing node_detail hint:\n%s", formattedSingle)
+	}
+
+	rawNodeAfter, err := ts.GetNode(hugeFactID)
+	if err != nil || utf8.RuneCountInString(string(rawNodeAfter.Payload)) < 3500 {
+		t.Fatalf("DB raw payload must stay intact (>3500 runes), got %d", utf8.RuneCountInString(string(rawNodeAfter.Payload)))
+	}
+
+	// 2. Multi-worker burst: 4 workers × 2,500-rune conclusions + 2 findings + 8 huge facts + 50 new assets
+	// -> entire renderTriggers output MUST stay strictly <= 6,000 Unicode runes, findings prioritized over facts,
+	//    and new assets rendered ONLY as compact count + type distribution!
+	var burst []TriggerEvent
+	var findingMarker string
+	for w := 0; w < 4; w++ {
+		iid, err := ts.AddNode(db.KindIntent, map[string]any{"summary": fmt.Sprintf("并发意图 #%d", w+1)}, 5, "done", "planner", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var nodeIDs []int64
+		if w < 2 {
+			marker := fmt.Sprintf("CRITICAL_FINDING_EVIDENCE_MARKER_%d", w+1)
+			if w == 0 {
+				findingMarker = marker
+			}
+			fid, err := ts.AddNode(db.KindFinding, map[string]any{
+				"name":      fmt.Sprintf("高危漏洞 #%d", w+1),
+				"vulnclass": "sqli",
+				"severity":  "high",
+				"summary":   fmt.Sprintf("接口 /api/v%d/order 存在报错注入", w+1),
+				"evidence":  marker + " :: " + strings.Repeat("报错注入回显载荷证据", 40),
+			}, 0, "confirmed", "work", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			nodeIDs = append(nodeIDs, fid)
+		}
+		for f := 0; f < 2; f++ {
+			fctID, err := ts.AddNode(db.KindFact, map[string]any{
+				"summary":    fmt.Sprintf("并发事实 w%d-f%d", w+1, f+1),
+				"detail":     strings.Repeat("大段目录扫描与参数爆破中间观测数据", 160),
+				"confidence": "observed",
+			}, 0, "confirmed", "work", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			nodeIDs = append(nodeIDs, fctID)
+		}
+		burst = append(burst, TriggerEvent{
+			Kind:            "done",
+			IntentID:        iid,
+			RunID:           fmt.Sprintf("burst-run-%d", w+1),
+			EndState:        "done",
+			Conclusion:      strings.Repeat("工作线程长篇总结输出段落", 220),
+			HasRunSnapshot:  true,
+			NodeIDs:         nodeIDs,
+			NewAssetsTotal:  50,
+			NewAssetsByType: map[string]int{"endpoint": 45, "service": 5},
+		})
+	}
+
+	renderedBurst := renderTriggers(ts, burst)
+	if !utf8.ValidString(renderedBurst) {
+		t.Fatal("renderedBurst contains invalid UTF-8")
+	}
+	totalRunes := utf8.RuneCountInString(renderedBurst)
+	if totalRunes > MaxTriggerTotalRunes {
+		t.Fatalf("renderTriggers exceeded MaxTriggerTotalRunes (%d): got %d runes\n%s", MaxTriggerTotalRunes, totalRunes, renderedBurst)
+	}
+	if !strings.Contains(renderedBurst, findingMarker) {
+		t.Fatalf("expected high-priority finding detail (%s) to survive 6000-rune budget:\n%s", findingMarker, renderedBurst)
+	}
+	if !strings.Contains(renderedBurst, "详情调 node_detail") {
+		t.Fatalf("expected lower-priority overflow facts to degrade to single-line summary:\n%s", renderedBurst)
+	}
+	if !strings.Contains(renderedBurst, "本次新关联资产 50 条（endpoint×45, service×5）") {
+		t.Fatalf("expected compact new asset count+type summary:\n%s", renderedBurst)
+	}
+}
+
+func TestPlannerPureHeartbeatInjectsZeroHistoricalWorkerOutputs(t *testing.T) {
+	oldResolve, oldAugment, oldPolicy := ToolResolve, ToolAugment, FindingTrafficBindingEnabled
+	t.Cleanup(func() {
+		ToolResolve, ToolAugment, FindingTrafficBindingEnabled = oldResolve, oldAugment, oldPolicy
+	})
+	ToolResolve = nil
+	ToolAugment = nil
+	FindingTrafficBindingEnabled = nil
+
+	pg := openExplorationSQLiteFixture(t)
+	if _, err := pg.Exec(`
+INSERT INTO explorations(id, description, goal) VALUES (1, 'Heartbeat test', 'goal');
+INSERT INTO tasks(id, exploration_id, description, goal, status) VALUES (10, 1, 'Heartbeat test', 'goal', 'running');`); err != nil {
+		t.Fatal(err)
+	}
+	ts := pg.Exploration(1)
+	if _, err := ts.AddNode(db.KindGoal, map[string]any{"text": "goal"}, 0, "open", "user", nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ts.AddNode(db.KindFact, map[string]any{
+		"summary":    "历史事实摘要",
+		"detail":     "HISTORICAL_SECRET_FACT_DETAIL_SHOULD_NOT_BE_PUSHED_ON_HEARTBEAT",
+		"confidence": "observed",
+	}, 0, "confirmed", "work#1", nil); err != nil {
+		t.Fatal(err)
+	}
+
+	prov := &scriptedPlannerProvider{
+		onTurn: func(_ int, _ llm.CompletionRequest) (llm.Message, string) {
+			return llm.Message{
+				Role:    llm.RoleAssistant,
+				Content: []llm.ContentBlock{llm.TextBlock("心跳检查完毕。")},
+			}, "end_turn"
+		},
+	}
+	pl := NewPlanner(prov, "claude-planner-s3", t.TempDir(), nil, 128000, 2)
+	pl.SetNonStreaming(func() bool { return true })
+
+	if _, _, err := pl.Plan(t.Context(), 10, nil, ts, "goal", nil, nil, nil); err != nil {
+		t.Fatalf("Planner.Plan heartbeat failed: %v", err)
+	}
+	userMsg := allUserMessagesText(prov.requests[0])
+	if strings.Contains(userMsg, "【本次触发本轮的实际变动") {
+		t.Fatalf("pure heartbeat should have empty trigger block:\n%s", userMsg)
+	}
+	if strings.Contains(userMsg, "HISTORICAL_SECRET_FACT_DETAIL_SHOULD_NOT_BE_PUSHED_ON_HEARTBEAT") {
+		t.Fatalf("pure heartbeat leaked historical fact detail:\n%s", userMsg)
+	}
+}
+
+func TestSummarizeNewTaskAssetsIsolatesCrossTaskIDs(t *testing.T) {
+	d := testDB(t)
+	t.Cleanup(func() { _ = d.Close() })
+
+	taskA, err := d.CreateTask("asset push A", "goal", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = d.DeleteTask(taskA.ID) })
+	taskB, err := d.CreateTask("asset push B", "goal", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = d.DeleteTask(taskB.ID) })
+
+	as := d.Assets()
+	marker := fmt.Sprintf("pushiso%d", time.Now().UnixNano())
+	domA := marker + "-a.invalid"
+	domB := marker + "-b.invalid"
+
+	epA1, err := as.UpsertEndpoint(db.UpsertEndpointReq{URL: "https://" + domA + "/p1", Method: "GET", TaskID: taskA.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	epA2, err := as.UpsertEndpoint(db.UpsertEndpointReq{URL: "https://" + domA + "/p2", Method: "POST", TaskID: taskA.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	subA, err := as.UpsertSubdomain(db.UpsertSubdomainReq{Domain: "sub." + domA, TaskID: taskA.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	foreignEpB, err := as.UpsertEndpoint(db.UpsertEndpointReq{URL: "https://" + domB + "/secret", Method: "GET", TaskID: taskB.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = d.Exec("DELETE FROM assets WHERE root_domain IN ($1,$2) OR id IN ($3,$4,$5,$6)", domA, domB, epA1, epA2, subA, foreignEpB)
+	})
+
+	total, byType := SummarizeNewTaskAssets(taskA.ID, as, []int64{epA1, epA2, subA, foreignEpB, epA1})
+	if total != 3 || byType["endpoint"] != 2 || byType["subdomain"] != 1 {
+		t.Fatalf("SummarizeNewTaskAssets(taskA) = (%d, %v), want (3, endpoint:2 subdomain:1)", total, byType)
+	}
+}

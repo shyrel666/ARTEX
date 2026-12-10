@@ -951,7 +951,7 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 			Summary: fmt.Sprintf("第 %d 轮规划", e.nextPlannerRound(t.ID))})
 		// what fired this round (worker done / finding; may be several — debounce
 		// coalesces a burst; empty for time/heartbeat wakes).
-		triggers := t.drainTriggers()
+		triggers := t.drainTriggersForPlanner(e.m.assets)
 		planCtx := ectx
 		if src == "heartbeat" && len(triggers) == 0 {
 			planCtx = llmrec.WithCallReason(planCtx, llmrec.CallReasonPlannerHeartbeat)
@@ -1108,19 +1108,22 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 		label:  label,
 	}
 	wTaskID, _ := strconv.ParseInt(t.ID, 10, 64)
+	runID := t.NextWorkerRunID(intent.ID)
 	e.BeginLLMCall(t.ID)
-	var reason harness.TerminalReason
-	var wrote agent.WriteCounts
+	var runRes agent.WorkerRunResult
 	var err error
 	if hasChatMessage {
-		reason, wrote, err = worker.ExecuteWithMessage(workCtx, name, wTaskID, e.m.assets, t.Store, intent, hooks, emit, e.m.enrich, t.NotifyFinding, requestID, message)
+		runRes, err = worker.ExecuteWithMessageRun(workCtx, name, wTaskID, e.m.assets, t.Store, intent, hooks, emit, e.m.enrich, t.NotifyFindingNode, requestID, message)
 	} else {
-		reason, wrote, err = worker.Execute(workCtx, name, wTaskID, e.m.assets, t.Store, intent, hooks, emit, e.m.enrich, t.NotifyFinding)
+		runRes, err = worker.ExecuteRun(workCtx, name, wTaskID, e.m.assets, t.Store, intent, hooks, emit, e.m.enrich, t.NotifyFindingNode)
 	}
 	e.EndLLMCall(t.ID)
+	reason := runRes.TerminalReason
+	wrote := runRes.Writes
 	// model_error 收场 → 额外重跑几次（退避后再试）。仅在意图仍属本 work、任务
 	// 未暂停/未终止/未取消【且未进入收尾】时重试；否则让位给对应分支处理(收尾期不
 	// 再重试,避免退避挤占其他 worker 的优雅收尾窗口)。
+	// 前序失败尝试中已落库的 fact/finding/新关联资产跨重试做去重并集，绝不丢失。
 	maxRetries, retryBackoff := e.modelErrorRetryPolicy()
 	for attempt := 1; attempt <= maxRetries &&
 		retryableWorkerModelError(reason, err) &&
@@ -1132,12 +1135,16 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 		}
 		retryCtx := llmrec.WithCallReason(workCtx, llmrec.CallReasonModelErrorRetry)
 		e.BeginLLMCall(t.ID)
+		var retryRes agent.WorkerRunResult
 		if hasChatMessage {
-			reason, wrote, err = worker.ExecuteWithMessage(retryCtx, name, wTaskID, e.m.assets, t.Store, intent, hooks, emit, e.m.enrich, t.NotifyFinding, requestID, message)
+			retryRes, err = worker.ExecuteWithMessageRun(retryCtx, name, wTaskID, e.m.assets, t.Store, intent, hooks, emit, e.m.enrich, t.NotifyFindingNode, requestID, message)
 		} else {
-			reason, wrote, err = worker.Execute(retryCtx, name, wTaskID, e.m.assets, t.Store, intent, hooks, emit, e.m.enrich, t.NotifyFinding)
+			retryRes, err = worker.ExecuteRun(retryCtx, name, wTaskID, e.m.assets, t.Store, intent, hooks, emit, e.m.enrich, t.NotifyFindingNode)
 		}
 		e.EndLLMCall(t.ID)
+		runRes = runRes.MergeRetry(retryRes)
+		reason = runRes.TerminalReason
+		wrote = runRes.Writes
 	}
 	// Capture kill state before detachWork cancels workCtx. kill = this work's
 	// ctx was cancelled (planner kill_work) while the TASK ctx kept running; a
@@ -1212,6 +1219,7 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 		}
 		log.Printf("[worker %s] task %s 意图 #%d 因任务超时收尾结束(exhausted)，写回 %s", name, t.ID, intent.ID, wrote)
 		e.touch(t.ID)
+		t.recordWorkerDone(intent.ID, "exhausted", runID, runRes)
 		return true
 	}
 	// 任务已判完成(done via 常规路径)→ 上面 cancelExec 取消了本 run。意图结果已无意义,
@@ -1259,7 +1267,7 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	}
 	log.Printf("[worker %s] task %s 意图 #%d 结束: %s (写回 %s)", name, t.ID, intent.ID, state, wrote)
 	e.touch(t.ID)
-	t.NotifyDone(intent.ID) // results changed the graph -> wake the planner (with the just-finished intent id)
+	t.NotifyWorkerDone(intent.ID, state, runID, runRes) // results changed the graph -> wake the planner with structured run outputs
 	return true
 }
 

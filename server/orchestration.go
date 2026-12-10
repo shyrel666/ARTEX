@@ -740,9 +740,11 @@ func (s *Server) seedOrchestrationTools() {
 func (s *Server) refreshBuiltinToolSchemas() {
 	const stage1Flag = "tool_schema_refresh_v8_stage1_cas"
 	const assetScopeFlag = "tool_list_assets_scope_stage3_cas"
+	const stage3AFlag = "tool_schema_refresh_v9_stage3a_cas"
 	stage1, _, _ := s.m.pg.GetSetting(stage1Flag)
 	assetScope, _, _ := s.m.pg.GetSetting(assetScopeFlag)
-	if stage1 == "true" && assetScope == "true" {
+	stage3A, _, _ := s.m.pg.GetSetting(stage3AFlag)
+	if stage1 == "true" && assetScope == "true" && stage3A == "true" {
 		return
 	}
 	failed := false
@@ -765,7 +767,7 @@ func (s *Server) refreshBuiltinToolSchemas() {
 		}
 	}
 	for _, sd := range agent.BuiltinToolSeeds() {
-		if stage1 != "true" || sd.Key == "list_assets" {
+		if stage1 != "true" || stage3A != "true" || sd.Key == "list_assets" {
 			refreshOne(sd.Key, sd.Desc, sd.Schema)
 		}
 	}
@@ -777,6 +779,9 @@ func (s *Server) refreshBuiltinToolSchemas() {
 	}
 	if assetScope != "true" {
 		_ = s.m.pg.SetSetting(assetScopeFlag, "true")
+	}
+	if stage3A != "true" {
+		_ = s.m.pg.SetSetting(stage3AFlag, "true")
 	}
 	log.Printf("[tools] 已通过 CAS 校验刷新内置工具目录描述与 Schema(保留用户自定义)")
 }
@@ -842,7 +847,7 @@ func (s *Server) reseedMainAgentPrompt() {
 }
 
 func (s *Server) reseedPlannerPrompt() {
-	s.reseedBuiltinPromptCAS("planner", "planner_prompt_compact_realistic_v3", "精简重构+coverage静态说明+否定复核上界")
+	s.reseedBuiltinPromptCAS("planner", "planner_prompt_stage3a_push_assets_v4", "图谱资产内联摘要+有界证据直推说明")
 }
 
 func (s *Server) reseedWorkerPrompt() {

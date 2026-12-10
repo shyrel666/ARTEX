@@ -248,7 +248,7 @@ func TestRunTriggeredRunAttributesReporterUsageToTask(t *testing.T) {
 
 	profID, err := m.pg.SaveProfile(&db.LLMProfile{
 		Name: "stage0-reporter-prof", Format: "anthropic", Model: "claude-reporter-test",
-		APIKey: "sk-test", BaseURL: srv.URL,
+		APIKey: "sk-test", BaseURL: srv.URL, Streaming: true,
 	})
 	if err != nil {
 		t.Fatal(err)

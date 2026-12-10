@@ -418,6 +418,42 @@ func applyWorkerSystemPromptAndNoa(
 	opts.DynamicBoundary = staticBoundary
 }
 
+// WorkerRunResult captures one Worker execution's terminal reason, write breakdown,
+// final conclusion text, and the exact task-owned graph/asset IDs committed during
+// this execution so Supervisor wake-ups can push incremental results without re-pulling.
+type WorkerRunResult struct {
+	TerminalReason         harness.TerminalReason
+	Writes                 WriteCounts
+	Conclusion             string
+	FactIDs                []int64
+	FindingNodeIDs         []int64
+	NotifiedFindingNodeIDs []int64
+	NewAssetIDs            []int64
+}
+
+// MergeRetry combines committed outputs across same-intent model_error retry attempts
+// so facts, findings, or newly linked assets persisted before a mid-run drop are
+// never lost when a retry rebuilds its ToolSet.
+func (r WorkerRunResult) MergeRetry(next WorkerRunResult) WorkerRunResult {
+	conc := strings.TrimSpace(next.Conclusion)
+	if conc == "" {
+		conc = strings.TrimSpace(r.Conclusion)
+	}
+	return WorkerRunResult{
+		TerminalReason: next.TerminalReason,
+		Writes: WriteCounts{
+			Facts:    r.Writes.Facts + next.Writes.Facts,
+			Assets:   r.Writes.Assets + next.Writes.Assets,
+			Findings: r.Writes.Findings + next.Writes.Findings,
+		},
+		Conclusion:             conc,
+		FactIDs:                appendUniqueInt64(append([]int64(nil), r.FactIDs...), next.FactIDs...),
+		FindingNodeIDs:         appendUniqueInt64(append([]int64(nil), r.FindingNodeIDs...), next.FindingNodeIDs...),
+		NotifiedFindingNodeIDs: appendUniqueInt64(append([]int64(nil), r.NotifiedFindingNodeIDs...), next.NotifiedFindingNodeIDs...),
+		NewAssetIDs:            appendUniqueInt64(append([]int64(nil), r.NewAssetIDs...), next.NewAssetIDs...),
+	}
+}
+
 // Execute runs one intent. hooks (the per-task Guard) gates every tool call; may
 // be nil. emit, if non-nil, receives one ActivityRecord per execution step.
 // notifyFinding, if non-nil, is called (intentID, summary) when this worker writes
@@ -428,7 +464,8 @@ func applyWorkerSystemPromptAndNoa(
 // explored but persisted nothing isn't mistaken for done, and the engine can log
 // facts/assets/findings separately instead of lumping them under "facts").
 func (w *Worker) Execute(ctx context.Context, name string, taskID int64, as *db.AssetStore, ts *db.ExplorationStore, intent *db.Node, hooks harness.HookRunner, emit func(db.Activity), enr EnrichTrigger, notifyFinding func(int64, string)) (harness.TerminalReason, WriteCounts, error) {
-	return w.execute(ctx, name, taskID, as, ts, intent, hooks, emit, enr, notifyFinding, "", "")
+	res, err := w.execute(ctx, name, taskID, as, ts, intent, hooks, emit, enr, notifyFinding, nil, "", "")
+	return res.TerminalReason, res.Writes, err
 }
 
 // ExecuteWithMessage runs the next turn in the same intent conversation with a
@@ -436,10 +473,21 @@ func (w *Worker) Execute(ctx context.Context, name string, taskID int64, as *db.
 // agentcore records the message as a normal user turn when this Worker starts.
 // This keeps Worker continuation identical to the regular agent chat flow.
 func (w *Worker) ExecuteWithMessage(ctx context.Context, name string, taskID int64, as *db.AssetStore, ts *db.ExplorationStore, intent *db.Node, hooks harness.HookRunner, emit func(db.Activity), enr EnrichTrigger, notifyFinding func(int64, string), requestID, message string) (harness.TerminalReason, WriteCounts, error) {
-	return w.execute(ctx, name, taskID, as, ts, intent, hooks, emit, enr, notifyFinding, strings.TrimSpace(requestID), strings.TrimSpace(message))
+	res, err := w.execute(ctx, name, taskID, as, ts, intent, hooks, emit, enr, notifyFinding, nil, strings.TrimSpace(requestID), strings.TrimSpace(message))
+	return res.TerminalReason, res.Writes, err
 }
 
-func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.AssetStore, ts *db.ExplorationStore, intent *db.Node, hooks harness.HookRunner, emit func(db.Activity), enr EnrichTrigger, notifyFinding func(int64, string), requestID, message string) (harness.TerminalReason, WriteCounts, error) {
+// ExecuteRun is the structured-result entry used by Engine for Push-over-Pull wake-ups.
+func (w *Worker) ExecuteRun(ctx context.Context, name string, taskID int64, as *db.AssetStore, ts *db.ExplorationStore, intent *db.Node, hooks harness.HookRunner, emit func(db.Activity), enr EnrichTrigger, notifyFindingNode func(int64, int64, string)) (WorkerRunResult, error) {
+	return w.execute(ctx, name, taskID, as, ts, intent, hooks, emit, enr, nil, notifyFindingNode, "", "")
+}
+
+// ExecuteWithMessageRun is the structured-result counterpart of ExecuteWithMessage.
+func (w *Worker) ExecuteWithMessageRun(ctx context.Context, name string, taskID int64, as *db.AssetStore, ts *db.ExplorationStore, intent *db.Node, hooks harness.HookRunner, emit func(db.Activity), enr EnrichTrigger, notifyFindingNode func(int64, int64, string), requestID, message string) (WorkerRunResult, error) {
+	return w.execute(ctx, name, taskID, as, ts, intent, hooks, emit, enr, nil, notifyFindingNode, strings.TrimSpace(requestID), strings.TrimSpace(message))
+}
+
+func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.AssetStore, ts *db.ExplorationStore, intent *db.Node, hooks harness.HookRunner, emit func(db.Activity), enr EnrichTrigger, notifyFinding func(int64, string), notifyFindingNode func(int64, int64, string), requestID, message string) (WorkerRunResult, error) {
 	sessionID := WorkerSessionID(explorationID(ts), intent.ID)
 	ctx = transcript.WithSessionID(ctx, sessionID)
 	if w.hooks != nil {
@@ -458,9 +506,10 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	if as != nil {
 		tsx.SetAssetStore(as, as.Companies())
 	}
-	tsx.SetOwnerNode(intent.ID)         // assets this worker discovers anchor to its intent → visible to the task
-	tsx.SetEnrich(enr)                  // async DNS/HTTP auto-completion for assets this worker writes
-	tsx.SetNotifyFinding(notifyFinding) // report_finding 落库时当场唤醒 planner，带上「哪个意图+finding」
+	tsx.SetOwnerNode(intent.ID)                  // assets this worker discovers anchor to its intent → visible to the task
+	tsx.SetEnrich(enr)                           // async DNS/HTTP auto-completion for assets this worker writes
+	tsx.SetNotifyFinding(notifyFinding)          // report_finding 落库时当场唤醒 planner，带上「哪个意图+finding」
+	tsx.SetNotifyFindingNode(notifyFindingNode)  // S3-2 节点级通知，供盘中推送与完结事件精确去重
 	// base = built-in worker tools ∪ host tools (traffic) ∪ default tools (incl. Bash);
 	// then augment with the agent's visible skills/MCP. During the SDK settlement
 	// phase, Bash is hidden via Settlement.DisabledTools (no local gating needed).
@@ -631,6 +680,14 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	// enters the wrap-up phase on the live ctx, so a run whose tool overran the budget
 	// still settles (no external hard-timeout backstop needed). ctx itself carries only
 	// pause / planner kill / shutdown, which the engine distinguishes and re-queues/stops.
-	_, reason, err := captureRunTrackedSession(ctx, s, tracker, input, emitWrap)
-	return reason, tsx.Writes(), err
+	conclusion, reason, err := captureRunTrackedSession(ctx, s, tracker, input, emitWrap)
+	return WorkerRunResult{
+		TerminalReason:         reason,
+		Writes:                 tsx.Writes(),
+		Conclusion:             strings.TrimSpace(conclusion),
+		FactIDs:                tsx.CommittedFactIDs(),
+		FindingNodeIDs:         tsx.CommittedFindingNodeIDs(),
+		NotifiedFindingNodeIDs: tsx.NotifiedFindingNodeIDs(),
+		NewAssetIDs:            tsx.NewAssetIDs(),
+	}, err
 }

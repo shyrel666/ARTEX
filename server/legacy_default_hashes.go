@@ -8,11 +8,15 @@ package server
 // historical hashes only, so existing databases running unedited older defaults are
 // safely recognized and upgraded while user-customized prose is never clobbered.
 
-// Pre-Stage-3A HEAD (6f9e4f27) still has the original list_assets description
-// and schema. Keep those same canonical hashes in the migration chain.
+// Pre-Stage-3A HEAD (6f9e4f27 / ef1b2d9b) frozen hashes so databases running
+// either pre-Stage-1 defaults, Stage 1/2 defaults, or intermediate ef1b2d9b defaults
+// upgrade cleanly via CAS without clobbering user edits.
 const (
-	stage3AListAssetsPreviousDescHash   = "cf302317a50c3f326e7eaefcd0d7f038bac04424d84cf3deeeb602198aa11aff"
+	stage3AListAssetsPreS3DescHash      = "cf302317a50c3f326e7eaefcd0d7f038bac04424d84cf3deeeb602198aa11aff"
+	stage3AListAssetsEf1b2d9bDescHash   = "c47876b329028e50657ac1e5afb5331be5042a3f6d3f30ffe74b504dddeac57e"
 	stage3AListAssetsPreviousSchemaHash = "2bf157a188a490e31ac4d281813b9663b942c7e96d9db247fb87e96ebbd7db71"
+	stage1GraphOverviewDescHash         = "29586252816ed08e8d864bc04254d77ff4a1dc0d5024e5dbb543f3acc8f02d83"
+	stage1PlannerPromptHash             = "e8a92394641f482180958456b8449e84f20ae602c2e1844d11a69a6a0ef36ab7"
 )
 
 var legacyDefaultToolHashes = map[string][]string{
@@ -34,10 +38,19 @@ var legacyDefaultToolHashes = map[string][]string{
 	"get_worker_output":         {"f25ffdc9580a39cb8f6aca6c3bde7860934b73b579157533e97ee85ee271f21e"},
 	"get_worker_trace":          {"5931721f9a063a608b1ad5d72c2ca48b0bd763d607769c4d2161f074c23835ec"},
 	"goal_met":                  {"cba19394662c07ae525bcf3e21ead34b671a3e391c4e2a020518d4b096a0ac00"},
-	"graph_overview":            {"541280dbe0192fe121e79d956d9bc41553fa2b317a344cf635ee602aa196ada3"},
-	"insert_assets":             {"c377ce43215f3b6b573b21e301b27180e62a0cc2a480f7b41d54f61692167dbd"},
-	"kill_work":                 {"34036c67e6fa85c1abe66fb5983e390c97acc525b499d6cad20e907877002db9"},
-	"list_assets":               {stage3AListAssetsPreviousDescHash},
+	"graph_overview": {
+		"541280dbe0192fe121e79d956d9bc41553fa2b317a344cf635ee602aa196ada3",
+		stage1GraphOverviewDescHash,
+	},
+	"insert_assets": {
+		"c377ce43215f3b6b573b21e301b27180e62a0cc2a480f7b41d54f61692167dbd",
+		"3409bc1d4e7f0e7dc546a5503cc978bd27e46322d2b9118074afa046cec1f676",
+	},
+	"kill_work": {"34036c67e6fa85c1abe66fb5983e390c97acc525b499d6cad20e907877002db9"},
+	"list_assets": {
+		stage3AListAssetsPreS3DescHash,
+		stage3AListAssetsEf1b2d9bDescHash,
+	},
 	"list_companies":            {"100d9924f89e3c50313af8296dafbc16d802733995f32f09cb24709276d2d9a3"},
 	"list_facts":                {"367be32e153ea77e11ab5d4fdc25b8e2a1a7b733cc8e4bbe20df592c322283e0"},
 	"list_findings":             {"1e25104858ba614987dee500ff60d67e1fe837910f38ea750d9e2d2e8312bc15"},
@@ -50,7 +63,10 @@ var legacyDefaultToolHashes = map[string][]string{
 	"node_detail":               {"15b983a6465d518528df5f0042ca1fbfde7d6f6a7e9a8072656c34b982426417"},
 	"pause_task":                {"d37d81dbb74321da470ca15e9b2cc6a04f85538f4b1611ef7e05f7f2e11bf6b1"},
 	"prove_goal":                {"8a40e6de058ad1d43cb9a666b045beeb868f8ad0a04320e76edba6d80fbfad66"},
-	"record_fact":               {"8b9446c8c11a2cd45f6f5c45bb541a732c399415a718b44b69479e4619078593"},
+	"record_fact": {
+		"8b9446c8c11a2cd45f6f5c45bb541a732c399415a718b44b69479e4619078593",
+		"8b15c392cc5c011c36d0ca26cbf1c91fcd6a2e5171746094a7176ecc8436d14a",
+	},
 	"report_finding":            {"91675222f3d26a6fd171f6a7c1693c735d9985a7f93d16dcb77610f550d9655d"},
 	"search_all_worker_traces":  {"a5198e6bdabe3c86b660a542fe30464ce6846cb522f29312f687ae84a340a0ac"},
 	"search_task_worker_traces": {"3a52371e00c54c2287ecdc0cd824faed79e4e409281d2b7a991b7fb619efcb34"},
@@ -59,7 +75,10 @@ var legacyDefaultToolHashes = map[string][]string{
 	"spawn_task":                {"d79dc8da3dbfe456ec7ca051ad6751ff8dbf3e2a4db00e0bd26bdbc2631471a6"},
 	"steer_work":                {"a7a86be80c94c7e3525493136124939428413a3311b5283afa66256da6b5e135"},
 	"traffic_blob":              {"315f23469723e3c655c74e77f59e87608d750aebc2dce3b14619b24e1a3953c2"},
-	"traffic_get":               {"f530c0796b3822cde3bd18677d07b4189de5122dca6109ecbe8cd0e9a6e2f790"},
+	"traffic_get": {
+		"f530c0796b3822cde3bd18677d07b4189de5122dca6109ecbe8cd0e9a6e2f790",
+		"041ee0f6eed09dc1aea090144c2f601a97f0f22a2a42bb2fa7f5ca2a0ac3c46c",
+	},
 	"traffic_search": {
 		"68cd3bfc0d83573b4696a2015b346f60d4950746d08b9658a1f930965d094b95",
 		"5adfaf6a43f0c3d34d3b9d9994394f6dc2e3174d4789600d1b5abe44fa21617c", // pre-v3 host search description
@@ -76,13 +95,19 @@ var legacyDefaultToolSchemaHashes = map[string][]string{
 	"add_intent":                {"4f1e846d98a2d864aaba60343c43646724370f4a4373ec126cce39315bbb00c0"},
 	"add_task_hint":             {"8f1a0868a563f27a4377168d01e0221ff0536ffee3465979cde902f65b59cec1"},
 	"add_task_scope":            {"6148afed45ca873053d7d49426c6dccffc04a0acfc3167783aee231365bdcb57"},
-	"bind_finding_traffic":      {"c6e20fef4f661a056dbcfae8017faa878acb05afcdc0c6645ab89d921ad0dbb1"},
+	"bind_finding_traffic": {
+		"c6e20fef4f661a056dbcfae8017faa878acb05afcdc0c6645ab89d921ad0dbb1",
+		"734a10cd79221cc8ce4e65ba78a74198136c9b6833fd89ff9389ca752dc23415",
+	},
 	"create_custom_tool":        {"133e4656acfc4bfcbb2c7af39f1799062b526f526088a07debd88275b5a96f55"},
 	"create_mcp":                {"5126eae05c31f6318b8eecb66ba85e6126a110d7365afb5dc6365f3a8f25686a"},
 	"create_skill":              {"79ca2cee65e01d9fe85af95733cf5d1c2801559e76be555b942a37f9d8389360"},
 	"delete_assets_by_host":     {"c8537929e7f4449cc5cdca4284432c48f953ce14cdfdca5f78f16113972723f6"},
 	"expand_digest":             {"7ccbb8680abca77b46d38ef17eadac5f63e6967a06ca4edddae75498f2a540cb"},
-	"get_finding_traffic":       {"1d9e37e5413e4536d3c03093734dbe93b66f73c611991d155ebb4066e1ee12c5"},
+	"get_finding_traffic": {
+		"1d9e37e5413e4536d3c03093734dbe93b66f73c611991d155ebb4066e1ee12c5",
+		"76c2d62c6db0be2baff909e776732db890cce59e04e216c224f61f6e4b694327",
+	},
 	"get_task_graph":            {"5ac12509110ede5be63ffacb351c9033692963b4f7fbaec9e010789c2848136a"},
 	"get_task_node_detail":      {"63e322daf00af66c3bdb4760f0ba0c840e55c37702ae96e8f1bb9f4c180abd3d"},
 	"get_task_worker_trace":     {"e16e6db15ce1b49fa7f48f246fdf95f00914f3614e8ee608f2d6b6b43dfabca0"},
@@ -90,7 +115,10 @@ var legacyDefaultToolSchemaHashes = map[string][]string{
 	"get_worker_trace":          {"a8e4b3a384fb993a4e93c6a849abfa1530575d539497370fda4590dcc5df4ee4"},
 	"goal_met":                  {"fb8a1cce4d627271fec128df490217763a1789e5db23251b47b416be3373ced5"},
 	"graph_overview":            {"efddc7bd8bbcef73a14eb1ace1ffdaec81e518ef1e13c1e9271d0b8acb694a49"},
-	"insert_assets":             {"8af3162953a7fecccadaa4591aeada0a7378e365f869977819f7baa49da352a8"},
+	"insert_assets": {
+		"8af3162953a7fecccadaa4591aeada0a7378e365f869977819f7baa49da352a8",
+		"45c6a5a33f371738839047ff3b8b7ec269ce98e88c2bd78f603ed4fb2c8fa6a6",
+	},
 	"kill_work":                 {"5b3c16008cf2f3b78d7ba2b858ecfaf0ed3623108f9e7de80a5c284c876eedff"},
 	"list_assets":               {stage3AListAssetsPreviousSchemaHash},
 	"list_companies":            {"989193dca6a1b0098cf897b6a0dd1461927981c03a383287c52f2a49cdcd80f4"},
@@ -105,7 +133,10 @@ var legacyDefaultToolSchemaHashes = map[string][]string{
 	"node_detail":               {"485579fda1c67a87fe3c64f5c60a0e6e51b3707cfbf8203081cc439351fbef1d"},
 	"pause_task":                {"6058a042c6985e7599de7b7da5ed071d10254068396cb577c600be6320567799"},
 	"prove_goal":                {"ef7eee2ca11acbab5a87f2aa6e8b8e31feb5fde2c077a8bcf16275feaebd5815"},
-	"record_fact":               {"18152162586d4490c1651838f1811074e847183b99db9d9b49cbe323def55941"},
+	"record_fact": {
+		"18152162586d4490c1651838f1811074e847183b99db9d9b49cbe323def55941",
+		"e9380121b644dfc16dae96dc2d5d67c81d4591bfbff511ec99981f20fbb72a8f",
+	},
 	"report_finding":            {"b0d190c0a1dacc7282cb5e501a3ca64912a2908e72f8611a909330df492e29f2"},
 	"search_all_worker_traces":  {"4ad19f7a06001c1bb3d1e91de3b37623ed93b7ec52b921875333e40addcea372"},
 	"search_task_worker_traces": {"cc02120f5b50d1ad31028428f371591918de54e3764a611fefe4847fa9183827"},
@@ -114,7 +145,10 @@ var legacyDefaultToolSchemaHashes = map[string][]string{
 	"spawn_task":                {"9c3d471cedb044b3695e47f63469d53a86ba7223b16a89f7d56c49653c2d3152"},
 	"steer_work":                {"b8af9ecbc011be98992ca412004f36d4d1bcc5963c42f6601f47737096bab6ac"},
 	"traffic_blob":              {"3ee745920a6633c040f361d55a07504b4eecd05427297072fa28a90f770b8c1d"},
-	"traffic_get":               {"fe9b7d35c8afb03c9cfe89f02e9be1493c8946ae1d56b95bffa2cea33f1224c9"},
+	"traffic_get": {
+		"fe9b7d35c8afb03c9cfe89f02e9be1493c8946ae1d56b95bffa2cea33f1224c9",
+		"ffbe8f503a78322e04770614e3febc80578580a93cbab14295b6bde0b8e3e529",
+	},
 	"traffic_search":            {"b4fc267a72e14b3fd53e235f3ee2786736de51900349fda64c5fab6600839eb3"},
 	"update_custom_tool":        {"c337d431553fecb5dc47e4560ac9a70157107e8c076be67a852d90aaf33a3748"},
 	"update_finding_report":     {"0cdf7cf2e4bc901f8734a01a982298f41f16b1f31be3842217525aa608972508"},
@@ -127,7 +161,10 @@ var legacyDefaultPromptHashes = map[string][]string{
 	"goals":     {"72a7a0159443b41dde29dfba8a3de6a2c8a15b273935495a7b88561fa708aa68"},
 	"mainagent": {"12bb69ee0886c4fb9beb936d882021a91104860f1da69a5e3eda3d9e345cd399"},
 	"pentest":   {"a54bd5713b1c121d0f2ff3a72e0304820b1368c4b4b8159d5d651895663ac652"},
-	"planner":   {"14e163f4a44da9fee20a214048a607adc3659b2025275569eb512532ca8c15d5"},
+	"planner": {
+		"14e163f4a44da9fee20a214048a607adc3659b2025275569eb512532ca8c15d5",
+		stage1PlannerPromptHash,
+	},
 	"reporter":  {"8ba98208f6c5f2ccb103c88ef13239c4264733400c0e3dfec96d3a3572d78d39"},
 	"worker":    {"80fbb1c610dd57e266c20b9145793339eee540b809f6db8f5336261b45879f08"},
 }

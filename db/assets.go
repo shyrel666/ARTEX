@@ -85,12 +85,43 @@ type PortService struct {
 	Service string `json:"service,omitempty"`
 }
 
+const (
+	DefaultAssetOverviewInlineLimit = 30
+	MaxAssetOverviewLabelRunes      = 160
+)
+
+type AssetOverviewCoverage string
+
+const (
+	AssetCoverageCovered   AssetOverviewCoverage = "covered"
+	AssetCoverageUncovered AssetOverviewCoverage = "uncovered"
+	AssetCoverageUnknown   AssetOverviewCoverage = "unknown"
+)
+
+// TaskAssetOverviewItem is one compact single-line asset entry in TaskAssetOverview.
+type TaskAssetOverviewItem struct {
+	ID       int64                 `json:"id"`
+	Type     string                `json:"type"`
+	Label    string                `json:"label"`
+	Coverage AssetOverviewCoverage `json:"coverage"`
+}
+
+// TaskAssetOverview summarizes a task's visible asset inventory from one SQL snapshot.
+type TaskAssetOverview struct {
+	Total  int                     `json:"total"`
+	ByType map[string]int          `json:"by_type,omitempty"`
+	Inline bool                    `json:"inline"`
+	Items  []TaskAssetOverviewItem `json:"items,omitempty"`
+}
+
 // AssetStore operates on the assets table.
 type AssetStore struct {
-	db      *DB
-	company *CompanyStore
-	tx      *sql.Tx
-	ctx     context.Context
+	db          *DB
+	company     *CompanyStore
+	tx          *sql.Tx
+	ctx         context.Context
+	trackTaskID int64
+	trackNewIDs *[]int64
 }
 
 // Assets returns the asset store.
@@ -119,6 +150,19 @@ func (s *AssetStore) opCtx() context.Context {
 // Companies returns the company store associated with this asset store.
 func (s *AssetStore) Companies() *CompanyStore { return s.company }
 
+// WithNewTaskAssetTracker returns a shallow copy of s that records asset IDs newly
+// associated with taskID during top-level Upsert mutations (ignoring repeat upserts
+// on assets already linked to taskID).
+func (s *AssetStore) WithNewTaskAssetTracker(taskID int64, dst *[]int64) *AssetStore {
+	if s == nil || taskID <= 0 || dst == nil {
+		return s
+	}
+	cp := *s
+	cp.trackTaskID = taskID
+	cp.trackNewIDs = dst
+	return &cp
+}
+
 // withCompanyScopeMutation serializes scope resolution and every asset write
 // that consumes its result in one transaction. Nested asset side effects reuse
 // the same transaction through the scoped store.
@@ -135,15 +179,55 @@ func (s *AssetStore) withCompanyScopeMutation(fn func(*AssetStore) (int64, error
 	if err := lockCompanyScopeMutationContext(ctx, tx); err != nil {
 		return 0, err
 	}
+	var beforeLinked map[int64]struct{}
+	if s.trackTaskID > 0 && s.trackNewIDs != nil {
+		beforeLinked, err = queryTaskLinkedAssetSetTx(ctx, tx, s.trackTaskID)
+		if err != nil {
+			return 0, err
+		}
+	}
 	scoped := &AssetStore{db: s.db, company: s.company, tx: tx, ctx: ctx}
 	id, err := fn(scoped)
 	if err != nil {
 		return 0, err
 	}
+	var newlyLinked []int64
+	if s.trackTaskID > 0 && s.trackNewIDs != nil {
+		afterLinked, qErr := queryTaskLinkedAssetSetTx(ctx, tx, s.trackTaskID)
+		if qErr != nil {
+			return 0, qErr
+		}
+		for aid := range afterLinked {
+			if _, existed := beforeLinked[aid]; !existed {
+				newlyLinked = append(newlyLinked, aid)
+			}
+		}
+		sort.Slice(newlyLinked, func(i, j int) bool { return newlyLinked[i] < newlyLinked[j] })
+	}
 	if err := tx.Commit(); err != nil {
 		return 0, err
 	}
+	if len(newlyLinked) > 0 && s.trackNewIDs != nil {
+		*s.trackNewIDs = append(*s.trackNewIDs, newlyLinked...)
+	}
 	return id, nil
+}
+
+func queryTaskLinkedAssetSetTx(ctx context.Context, tx *sql.Tx, taskID int64) (map[int64]struct{}, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT asset_id FROM task_asset_links WHERE task_id=$1`, taskID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[int64]struct{})
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out[id] = struct{}{}
+	}
+	return out, rows.Err()
 }
 
 func (s *AssetStore) resolveCompanyWithICP(rootDomain, ipStr, icp string) (*int64, error) {

@@ -56,6 +56,14 @@ func TestFormatGraphOverviewForPromptPreservesAllFieldsWithoutMutatingInput(t *t
 		"finding_list": []map[string]any{
 			{"id": int64(205), "from_intent": int64(88), "summary": "Shiro RememberMe RCE"},
 		},
+		"assets": map[string]any{
+			"total":   2,
+			"by_type": map[string]int{"endpoint": 1, "service": 1},
+			"items": []map[string]any{
+				{"id": int64(5), "type": "service", "label": "https://target.example.com:8443", "coverage": "covered"},
+				{"id": int64(6), "type": "endpoint", "label": "POST https://target.example.com:8443/login", "coverage": "uncovered"},
+			},
+		},
 	}
 
 	rendered := formatGraphOverviewForPrompt(raw)
@@ -67,6 +75,10 @@ func TestFormatGraphOverviewForPromptPreservesAllFieldsWithoutMutatingInput(t *t
 	if _, ok := raw["open_intents"].([]map[string]any); !ok {
 		t.Fatalf("formatGraphOverviewForPrompt mutated input map: %T", raw["open_intents"])
 	}
+	assetsIn := raw["assets"].(map[string]any)
+	if _, ok := assetsIn["items"].([]map[string]any); !ok {
+		t.Fatalf("formatGraphOverviewForPrompt mutated assets.items: %T", assetsIn["items"])
+	}
 
 	for _, want := range []string{
 		`#77 [open|p:#12,#15|assets:5,6] 探测 /admin 未授权`,
@@ -74,9 +86,92 @@ func TestFormatGraphOverviewForPromptPreservesAllFieldsWithoutMutatingInput(t *t
 		`#88 [exhausted|p:#12→y:#101] 测试 /login 反序列化`,
 		`#101 [confirmed|observed|from:#12] 识别 X 站点 Shiro 1.2.4`,
 		`#205 [from:#88] Shiro RememberMe RCE`,
+		`#5 [service|covered] https://target.example.com:8443`,
+		`#6 [endpoint|uncovered] POST https://target.example.com:8443/login`,
 	} {
 		if !strings.Contains(rendered, want) {
 			t.Fatalf("compact prompt overview missing %q:\n%s", want, rendered)
+		}
+	}
+
+	// Verify 0-asset and >30-asset summary shapes render cleanly without items.
+	zeroRendered := formatGraphOverviewForPrompt(map[string]any{
+		"assets": map[string]any{"total": 0},
+	})
+	if !strings.Contains(zeroRendered, `"total":0`) || strings.Contains(zeroRendered, `"items"`) {
+		t.Fatalf("unexpected 0-asset render: %s", zeroRendered)
+	}
+	overLimitRendered := formatGraphOverviewForPrompt(map[string]any{
+		"assets": map[string]any{"total": 31, "by_type": map[string]int{"endpoint": 31}},
+	})
+	if !strings.Contains(overLimitRendered, `"total":31`) || strings.Contains(overLimitRendered, `"items"`) {
+		t.Fatalf("unexpected 31-asset render: %s", overLimitRendered)
+	}
+}
+
+func TestGraphOverviewDataIncludesTaskAssetOverviewAndHonorsCoverageDisabled(t *testing.T) {
+	d := testDB(t)
+	t.Cleanup(func() { _ = d.Close() })
+
+	tk, err := d.CreateTask("graph overview assets", "goal", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = d.DeleteTask(tk.ID) })
+
+	as := d.Assets()
+	epURL := fmt.Sprintf("https://gov%d.invalid/api/check", tk.ID)
+	epID, err := as.UpsertEndpoint(db.UpsertEndpointReq{
+		URL:    epURL,
+		Method: "POST",
+		TaskID: tk.ID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = d.Exec("DELETE FROM assets WHERE domain=$1 OR id=$2", fmt.Sprintf("gov%d.invalid", tk.ID), epID)
+	})
+
+	exp := d.Exploration(tk.ExplorationID)
+	// Anchor OriginFactID() -> must remain uncovered (not false covered).
+	if origID, err := exp.OriginFactID(); err == nil && origID > 0 {
+		_ = exp.Anchor(origID, epID)
+	}
+
+	tsx := NewToolSet(exp, "planner")
+	tsx.SetTaskID(tk.ID)
+	tsx.SetAssetStore(as, as.Companies())
+
+	ovData := tsx.graphOverviewData()
+	assetsView, ok := ovData["assets"].(map[string]any)
+	if !ok {
+		t.Fatalf("graphOverviewData missing assets map: %+v", ovData)
+	}
+	items, ok := assetsView["items"].([]map[string]any)
+	if !ok || len(items) == 0 {
+		t.Fatalf("expected inline items in graphOverviewData.assets: %+v", assetsView)
+	}
+	foundUncovered := false
+	for _, it := range items {
+		if it["id"] == epID {
+			if it["coverage"] != "uncovered" {
+				t.Fatalf("expected ep #%d coverage=uncovered with origin anchor, got %v", epID, it["coverage"])
+			}
+			foundUncovered = true
+		}
+	}
+	if !foundUncovered {
+		t.Fatalf("endpoint #%d missing from assets overview items: %+v", epID, items)
+	}
+
+	// ToolSet.SetCoverageEnabled(false) must override item coverage to "unknown".
+	tsx.SetCoverageEnabled(false)
+	ovDisabled := tsx.graphOverviewData()
+	disabledItems := ovDisabled["assets"].(map[string]any)["items"].([]map[string]any)
+	for _, it := range disabledItems {
+		if it["coverage"] != "unknown" {
+			t.Fatalf("SetCoverageEnabled(false) left coverage=%v on item %+v", it["coverage"], it)
 		}
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode"
@@ -710,7 +711,11 @@ func (s *AssetStore) queryTaskAssetPage(ctx context.Context, taskID int64, filte
 		}
 	}
 	for _, asset := range assets {
-		asset.TaskIDs = []int64{taskID}
+		if slices.Contains(asset.TaskIDs, taskID) {
+			asset.TaskIDs = []int64{taskID}
+		} else {
+			asset.TaskIDs = []int64{}
+		}
 	}
 	if err := s.hydrateTaskAssetSources(taskID, assets); err != nil {
 		return AssetListPage{}, err

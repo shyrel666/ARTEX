@@ -75,8 +75,10 @@ type Task struct {
 	// pendingTriggers accumulates the concrete changes (worker done / finding) that
 	// fired planning rounds since the last one consumed them. The debounce coalesces
 	// a burst into one round, so several may pile up before drainTriggers() clears them.
-	trigMu          sync.Mutex
-	pendingTriggers []agent.TriggerEvent
+	trigMu             sync.Mutex
+	pendingTriggers    []agent.TriggerEvent
+	pushedFindingNodes map[int64]bool
+	workerRunSeq       atomic.Int64
 }
 
 // taskLifecycleState is an internally consistent view of the mutable task
@@ -1828,10 +1830,15 @@ func (t *Task) Notify() {
 	}
 }
 
+// NextWorkerRunID allocates a monotonically unique execution identifier for one
+// Worker intent run on this task.
+func (t *Task) NextWorkerRunID(intentID int64) string {
+	seq := t.workerRunSeq.Add(1)
+	return fmt.Sprintf("task%s-i%d-run%d", t.ID, intentID, seq)
+}
+
 // NotifyDone is Notify plus a hint: a worker just finished intentID and that is
-// what triggered this wake-up. The planner reads the accumulated triggers next
-// round so it can spell out which intent finished (+ its output). Events pile up
-// (debounce) until the round drains them via drainTriggers.
+// what triggered this wake-up. Kept for legacy callers; Engine uses NotifyWorkerDone.
 func (t *Task) NotifyDone(intentID int64) {
 	if intentID > 0 {
 		t.trigMu.Lock()
@@ -1841,11 +1848,74 @@ func (t *Task) NotifyDone(intentID int64) {
 	t.Notify()
 }
 
+// NotifyWorkerDone records a structured Worker execution completion (including
+// committed fact/finding node IDs, newly linked asset IDs, conclusion, and terminal
+// state) after the intent state has committed, then wakes the Planner.
+func (t *Task) NotifyWorkerDone(intentID int64, endState, runID string, result agent.WorkerRunResult) {
+	t.recordWorkerDone(intentID, endState, runID, result)
+	t.Notify()
+}
+
+func (t *Task) recordWorkerDone(intentID int64, endState, runID string, result agent.WorkerRunResult) {
+	if intentID <= 0 {
+		return
+	}
+	if strings.TrimSpace(runID) == "" {
+		runID = t.NextWorkerRunID(intentID)
+	}
+	// Order findings ahead of facts so finding details take priority under budget caps.
+	nodeIDs := make([]int64, 0, len(result.FindingNodeIDs)+len(result.FactIDs))
+	seen := make(map[int64]bool, len(result.FindingNodeIDs)+len(result.FactIDs))
+	for _, id := range result.FindingNodeIDs {
+		if id > 0 && !seen[id] {
+			seen[id] = true
+			nodeIDs = append(nodeIDs, id)
+		}
+	}
+	for _, id := range result.FactIDs {
+		if id > 0 && !seen[id] {
+			seen[id] = true
+			nodeIDs = append(nodeIDs, id)
+		}
+	}
+	newAssets := make([]int64, 0, len(result.NewAssetIDs))
+	seenAsset := make(map[int64]bool, len(result.NewAssetIDs))
+	for _, aid := range result.NewAssetIDs {
+		if aid > 0 && !seenAsset[aid] {
+			seenAsset[aid] = true
+			newAssets = append(newAssets, aid)
+		}
+	}
+	t.trigMu.Lock()
+	t.pendingTriggers = append(t.pendingTriggers, agent.TriggerEvent{
+		Kind:           "done",
+		IntentID:       intentID,
+		RunID:          runID,
+		EndState:       strings.TrimSpace(endState),
+		Conclusion:     strings.TrimSpace(result.Conclusion),
+		HasRunSnapshot: true,
+		NodeIDs:        nodeIDs,
+		NewAssetIDs:    newAssets,
+	})
+	t.trigMu.Unlock()
+}
+
 // NotifyFinding records that a worker reported a finding on intentID (summary),
 // then wakes the planner — so the round spells out which intent found what.
 func (t *Task) NotifyFinding(intentID int64, summary string) {
+	t.NotifyFindingNode(intentID, 0, summary)
+}
+
+// NotifyFindingNode is the node-aware finding notification used by S3-2 so mid-flight
+// finding pushes and subsequent NotifyWorkerDone completions deduplicate by node ID.
+func (t *Task) NotifyFindingNode(intentID, findingNodeID int64, summary string) {
 	t.trigMu.Lock()
-	t.pendingTriggers = append(t.pendingTriggers, agent.TriggerEvent{Kind: "finding", IntentID: intentID, Detail: summary})
+	t.pendingTriggers = append(t.pendingTriggers, agent.TriggerEvent{
+		Kind:          "finding",
+		IntentID:      intentID,
+		FindingNodeID: findingNodeID,
+		Detail:        summary,
+	})
 	t.trigMu.Unlock()
 	t.Notify()
 }
@@ -1925,9 +1995,154 @@ func (t *Task) NotifyCancelled(intentID int64, summary, reason string) {
 
 // drainTriggers returns and clears the trigger events accumulated since the last round.
 func (t *Task) drainTriggers() []agent.TriggerEvent {
+	return t.drainTriggersForPlanner(nil)
+}
+
+// drainTriggersForPlanner atomically drains pending triggers, coalesces duplicate
+// runs and same-finding notifications, skips finding details already pushed in an
+// earlier Planner round, and batch-hydrates task-owned exploration nodes and newly
+// associated visible asset counts.
+func (t *Task) drainTriggersForPlanner(as *pgdb.AssetStore) []agent.TriggerEvent {
 	t.trigMu.Lock()
-	defer t.trigMu.Unlock()
-	ev := t.pendingTriggers
+	raw := t.pendingTriggers
 	t.pendingTriggers = nil
-	return ev
+	if len(raw) == 0 {
+		t.trigMu.Unlock()
+		return nil
+	}
+	if t.pushedFindingNodes == nil {
+		t.pushedFindingNodes = map[int64]bool{}
+	}
+
+	// First pass under trigMu: filter out duplicate RunIDs, strip finding node IDs
+	// that were ALREADY pushed in a prior round into PriorFindingIDs, and record
+	// which finding node IDs are covered by a "done" event in this batch so any
+	// same-batch mid-flight "finding" event for the same node is coalesced into one.
+	seenRun := map[string]bool{}
+	doneCoversFinding := map[int64]bool{}
+	filtered := make([]agent.TriggerEvent, 0, len(raw))
+	for _, ev := range raw {
+		kind := ev.Kind
+		if kind == "" {
+			kind = "done"
+		}
+		ev.Kind = kind
+		if kind == "done" && ev.RunID != "" {
+			if seenRun[ev.RunID] {
+				continue
+			}
+			seenRun[ev.RunID] = true
+		}
+		if kind == "done" && len(ev.NodeIDs) > 0 {
+			keep := make([]int64, 0, len(ev.NodeIDs))
+			var prior []int64
+			for _, id := range ev.NodeIDs {
+				if id <= 0 {
+					continue
+				}
+				if t.pushedFindingNodes[id] {
+					prior = append(prior, id)
+					continue
+				}
+				keep = append(keep, id)
+				doneCoversFinding[id] = true
+			}
+			ev.NodeIDs = keep
+			ev.PriorFindingIDs = append(ev.PriorFindingIDs, prior...)
+		}
+		filtered = append(filtered, ev)
+	}
+
+	seenFindingEv := map[int64]bool{}
+	deduped := make([]agent.TriggerEvent, 0, len(filtered))
+	for _, ev := range filtered {
+		if ev.Kind == "finding" && ev.FindingNodeID > 0 {
+			if doneCoversFinding[ev.FindingNodeID] || t.pushedFindingNodes[ev.FindingNodeID] || seenFindingEv[ev.FindingNodeID] {
+				continue
+			}
+			seenFindingEv[ev.FindingNodeID] = true
+		}
+		deduped = append(deduped, ev)
+	}
+	t.trigMu.Unlock()
+
+	if len(deduped) == 0 {
+		return nil
+	}
+
+	// Second pass outside trigMu: batch-read task-owned exploration nodes and visible
+	// new asset distributions from PostgreSQL without holding trigMu.
+	var allNodeIDs []int64
+	seenBatchQueryID := map[int64]bool{}
+	for _, ev := range deduped {
+		for _, id := range ev.NodeIDs {
+			if id > 0 && !seenBatchQueryID[id] {
+				seenBatchQueryID[id] = true
+				allNodeIDs = append(allNodeIDs, id)
+			}
+		}
+		if ev.Kind == "finding" && ev.FindingNodeID > 0 && !seenBatchQueryID[ev.FindingNodeID] {
+			seenBatchQueryID[ev.FindingNodeID] = true
+			allNodeIDs = append(allNodeIDs, ev.FindingNodeID)
+		}
+	}
+
+	hydratedByID := map[int64]agent.TriggerNodeSnapshot{}
+	if t.Store != nil && len(allNodeIDs) > 0 {
+		for _, snap := range agent.HydrateTriggerNodeSnapshots(t.Store, allNodeIDs) {
+			hydratedByID[snap.ID] = snap
+		}
+	}
+
+	taskIDInt, _ := strconv.ParseInt(t.ID, 10, 64)
+	seenEmittedNode := map[int64]bool{}
+	var newlyPushedFindings []int64
+
+	for i := range deduped {
+		ev := &deduped[i]
+		ids := ev.NodeIDs
+		if ev.Kind == "finding" && ev.FindingNodeID > 0 && len(ids) == 0 {
+			ids = []int64{ev.FindingNodeID}
+		}
+		if len(ids) > 0 && len(hydratedByID) > 0 {
+			snaps := make([]agent.TriggerNodeSnapshot, 0, len(ids))
+			for _, id := range ids {
+				snap, ok := hydratedByID[id]
+				if !ok || seenEmittedNode[id] {
+					continue
+				}
+				seenEmittedNode[id] = true
+				snaps = append(snaps, snap)
+				if snap.Kind == pgdb.KindFinding {
+					newlyPushedFindings = append(newlyPushedFindings, snap.ID)
+				}
+			}
+			ev.Nodes = snaps
+		} else if ev.Kind == "finding" && ev.FindingNodeID > 0 {
+			// Even if Store wasn't attached in an isolated unit test, mark the finding
+			// event as pushed so a subsequent done event does not duplicate it.
+			newlyPushedFindings = append(newlyPushedFindings, ev.FindingNodeID)
+		}
+		ev.NodeIDs = nil // prevent re-querying dropped/foreign IDs downstream
+
+		if len(ev.NewAssetIDs) > 0 {
+			if taskIDInt > 0 && as != nil {
+				ev.NewAssetsTotal, ev.NewAssetsByType = agent.SummarizeNewTaskAssets(taskIDInt, as, ev.NewAssetIDs)
+			}
+			ev.NewAssetIDs = nil
+		}
+	}
+
+	if len(newlyPushedFindings) > 0 {
+		t.trigMu.Lock()
+		if t.pushedFindingNodes == nil {
+			t.pushedFindingNodes = map[int64]bool{}
+		}
+		for _, fid := range newlyPushedFindings {
+			t.pushedFindingNodes[fid] = true
+		}
+		t.trigMu.Unlock()
+	}
+
+	return deduped
 }

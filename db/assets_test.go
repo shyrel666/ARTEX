@@ -1,12 +1,14 @@
 package db
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"slices"
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 // testSetup opens a DB and returns both stores. Skips if no PG.
@@ -1049,17 +1051,31 @@ func TestQueryDSLInScopeMembership(t *testing.T) {
 	if err := assets.SetTaskAssetSource(source.ID, shared, "manual", "other task source", nil); err != nil {
 		t.Fatal(err)
 	}
+	if err := assets.SetTaskAssetSource(source.ID, sourceOnly, "manual", "source task secret summary", nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := assets.SetTaskAssetSource(source.ID, foreign, "manual", "foreign task secret summary", nil); err != nil {
+		t.Fatal(err)
+	}
 
+	ownedByTask := map[int64]bool{shared: true, localIP: true, outside: true}
 	assertIDs := func(got []*Asset, want ...int64) {
 		t.Helper()
 		gotIDs := make([]int64, 0, len(got))
 		for _, a := range got {
 			gotIDs = append(gotIDs, a.ID)
-			if !slices.Equal(a.TaskIDs, []int64{task.ID}) {
-				t.Errorf("asset %d task_ids = %v, want only %d", a.ID, a.TaskIDs, task.ID)
+			wantTaskIDs := []int64{}
+			if ownedByTask[a.ID] {
+				wantTaskIDs = []int64{task.ID}
+			}
+			if !slices.Equal(a.TaskIDs, wantTaskIDs) {
+				t.Errorf("asset %d task_ids = %v, want %v", a.ID, a.TaskIDs, wantTaskIDs)
 			}
 			if a.ID == shared && a.TaskSourceSummary != "local source" {
 				t.Errorf("shared asset returned source %q", a.TaskSourceSummary)
+			}
+			if !ownedByTask[a.ID] && (a.TaskSource != "" || a.TaskSourceSummary != "") {
+				t.Errorf("non-owned asset %d leaked external source (%q, %q)", a.ID, a.TaskSource, a.TaskSourceSummary)
 			}
 		}
 		slices.Sort(gotIDs)
@@ -1071,16 +1087,19 @@ func TestQueryDSLInScopeMembership(t *testing.T) {
 
 	ids := []int64{foreign, shared, localIP, outside, sourceOnly}
 	dsl := fmt.Sprintf("domain==%s OR %s", "foreign."+root, marker)
+
+	// 1. Non-strict mode before task adds its own scope:
+	// visible = ($1 = ANY(task_ids)) UNION direct source task_scope (otherRoot -> sourceOnly).
 	got, err := assets.QueryDSLInScope(dsl, "", task.ID, 50, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	assertIDs(got, shared, localIP, outside)
+	assertIDs(got, shared, localIP, outside, sourceOnly)
 	byID, err := assets.GetByIDsInScope(task.ID, ids)
 	if err != nil {
 		t.Fatal(err)
 	}
-	assertIDs(byID, shared, localIP, outside)
+	assertIDs(byID, shared, localIP, outside, sourceOnly)
 	if _, err := assets.QueryDSLInScope(fmt.Sprintf("task_id==%d OR %s", source.ID, marker), "", task.ID, 50, 0); err == nil {
 		t.Fatal("scoped DSL accepted a different task ID")
 	}
@@ -1089,6 +1108,9 @@ func TestQueryDSLInScopeMembership(t *testing.T) {
 		t.Fatalf("empty task lookup: assets=%v err=%v", missing, err)
 	}
 
+	// 2. Non-strict mode after task adds root_domain + ip scope:
+	// outside (linked to task.ID) and sourceOnly (inherited scope) STAY visible,
+	// and foreign (matching task's new root scope) becomes visible without leaking source.ID.
 	for _, scope := range []TaskScope{
 		{TaskID: task.ID, Kind: "root_domain", Domain: root},
 		{TaskID: task.ID, Kind: "ip", Net: "198.51.100.9/32"},
@@ -1101,12 +1123,42 @@ func TestQueryDSLInScopeMembership(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	assertIDs(got, shared, localIP)
+	assertIDs(got, shared, localIP, outside, sourceOnly, foreign)
 	byID, err = assets.GetByIDsInScope(task.ID, ids)
 	if err != nil {
 		t.Fatal(err)
 	}
-	assertIDs(byID, shared, localIP)
+	assertIDs(byID, shared, localIP, outside, sourceOnly, foreign)
+
+	// 3. Strict scope mode: strictly limited to current task's own effective task_scope
+	// (excludes outside and sourceOnly; includes shared, localIP, and foreign).
+	if err := d.SetTaskStrictScope(task.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	got, err = assets.QueryDSLInScope(dsl, "", task.ID, 50, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertIDs(got, shared, localIP, foreign)
+	byID, err = assets.GetByIDsInScope(task.ID, ids)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertIDs(byID, shared, localIP, foreign)
+
+	// 4. Strict scope mode with 0 effective scope rows (only a keyword row):
+	// falls back to initial task_ids seeds (shared, localIP, outside).
+	if _, err := d.Exec("DELETE FROM task_scope WHERE task_id=$1", task.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := assets.upsertTaskScope(TaskScope{TaskID: task.ID, Kind: "keyword", Value: "portal"}); err != nil {
+		t.Fatal(err)
+	}
+	got, err = assets.QueryDSLInScope(dsl, "", task.ID, 50, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertIDs(got, shared, localIP, outside)
 
 	global, err := assets.QueryDSLInScope(marker, "", 0, 50, 0)
 	if err != nil || !slices.ContainsFunc(global, func(a *Asset) bool { return a.ID == foreign }) {
@@ -1119,5 +1171,250 @@ func TestQueryDSLInScopeMembership(t *testing.T) {
 	got, err = assets.GetByIDsInScope(task.ID, ids)
 	if err != nil || len(got) != 0 {
 		t.Fatalf("deleted task lookup: assets=%v err=%v", got, err)
+	}
+}
+
+func TestAddAutoScopeDoesNotDropSeedOrAppAssets(t *testing.T) {
+	d, assets, _ := testSetup(t)
+	t.Cleanup(func() { checkDBCleanup(t, d.Close()) })
+
+	task, err := d.CreateTask("auto scope union", "goal", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { checkDBCleanup(t, d.DeleteTask(task.ID)) })
+
+	marker := fmt.Sprintf("autoscope%d", time.Now().UnixNano())
+	rootDom := marker + ".example.com"
+	seedURL := "https://seed." + rootDom + "/login"
+
+	var tracked []int64
+	trackedAS := assets.WithNewTaskAssetTracker(task.ID, &tracked)
+	svcID, err := trackedAS.UpsertHTTPService(UpsertHTTPServiceReq{
+		URL:    seedURL,
+		TaskID: task.ID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Re-upserting the exact same service on the same task must yield 0 newly linked IDs.
+	var repeatTracked []int64
+	if _, err := assets.WithNewTaskAssetTracker(task.ID, &repeatTracked).UpsertHTTPService(UpsertHTTPServiceReq{
+		URL:    seedURL,
+		TaskID: task.ID,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(repeatTracked) != 0 {
+		t.Fatalf("re-upsert on already linked service reported new asset IDs: %v", repeatTracked)
+	}
+
+	appID, err := assets.UpsertApp(UpsertAppReq{
+		Name:     "App-" + marker,
+		BundleID: "com.test." + marker,
+		TaskID:   task.ID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		execDBCleanup(t, d, "DELETE FROM assets WHERE root_domain=$1 OR id IN ($2,$3)", rootDom, svcID, appID)
+	})
+
+	// Before AddAutoScope: 0 task_scope rows; seed HTTP service (plus derived root/subdomain) and app are visible.
+	beforeOv, err := assets.TaskAssetOverview(context.Background(), task.ID, DefaultAssetOverviewInlineLimit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if beforeOv.Total < 2 || !beforeOv.Inline {
+		t.Fatalf("unexpected initial overview: %+v", beforeOv)
+	}
+
+	// Simulate worker discovering a new sibling subdomain via insert_assets -> AddAutoScope (0 -> 1 task_scope flip).
+	newSub := "api." + rootDom
+	newSubID, err := assets.UpsertSubdomain(UpsertSubdomainReq{
+		Domain: newSub,
+		TaskID: task.ID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := assets.AddAutoScope(task.ID, "subdomain", newSub, "", ""); err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify seed service, derived root/subdomain, AND app asset (company_id=nil, app_icp='') are ALL preserved!
+	afterList, err := assets.QueryDSLInScope("", "", task.ID, 50, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	visibleIDs := make([]int64, 0, len(afterList))
+	for _, a := range afterList {
+		visibleIDs = append(visibleIDs, a.ID)
+	}
+	for _, mustID := range append([]int64{svcID, appID, newSubID}, tracked...) {
+		if !slices.Contains(visibleIDs, mustID) {
+			t.Fatalf("AddAutoScope 0->1 flip dropped asset #%d! visible=%v", mustID, visibleIDs)
+		}
+	}
+
+	afterOv, err := assets.TaskAssetOverview(context.Background(), task.ID, DefaultAssetOverviewInlineLimit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if afterOv.Total != len(afterList) {
+		t.Fatalf("TaskAssetOverview total=%d != QueryDSLInScope len=%d", afterOv.Total, len(afterList))
+	}
+}
+
+func TestTaskAssetOverviewSnapshotsAndOriginFilter(t *testing.T) {
+	d, assets, _ := testSetup(t)
+	t.Cleanup(func() { checkDBCleanup(t, d.Close()) })
+
+	createTask := func(label string) *Task {
+		t.Helper()
+		tk, err := d.CreateTask(label, "goal", nil, 0, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { checkDBCleanup(t, d.DeleteTask(tk.ID)) })
+		return tk
+	}
+	emptyTask := createTask("overview empty")
+	task := createTask("overview main")
+	source := createTask("overview source")
+	if _, err := d.Exec("INSERT INTO task_relations(task_id, source_task_id) VALUES ($1,$2)", task.ID, source.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. 0 visible assets -> Total=0, Inline=false, Items=nil
+	ov0, err := assets.TaskAssetOverview(context.Background(), emptyTask.ID, 30)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ov0.Total != 0 || ov0.Inline || len(ov0.Items) != 0 {
+		t.Fatalf("0-asset overview = %+v", ov0)
+	}
+
+	marker := fmt.Sprintf("ov%d", time.Now().UnixNano())
+	var createdAssetIDs []int64
+	t.Cleanup(func() {
+		if len(createdAssetIDs) > 0 {
+			execDBCleanup(t, d, "DELETE FROM assets WHERE id = ANY($1)", createdAssetIDs)
+		}
+	})
+
+	insertEndpoint := func(urlPath string) int64 {
+		t.Helper()
+		var id int64
+		fullURL := fmt.Sprintf("https://%s.invalid/%s", marker, urlPath)
+		if err := d.QueryRow(`INSERT INTO assets(type,domain,root_domain,url,method,task_ids,last_seen)
+			VALUES ('endpoint',$1,$1,$2,'POST',$3,now()) RETURNING id`,
+			marker+".invalid", fullURL, []int64{task.ID}).Scan(&id); err != nil {
+			t.Fatal(err)
+		}
+		createdAssetIDs = append(createdAssetIDs, id)
+		return id
+	}
+
+	// 2. Single endpoint with >160-rune Chinese URL + state='origin' anchor:
+	// must NOT be treated as covered, and label must be truncated to <=160 valid UTF-8 runes!
+	longPath := "接口/" + strings.Repeat("超长路径参数段测试", 25)
+	ep1 := insertEndpoint(longPath)
+	if err := assets.upsertTaskScope(TaskScope{TaskID: task.ID, Kind: "root_domain", Domain: marker + ".invalid"}); err != nil {
+		t.Fatal(err)
+	}
+
+	exp := d.Exploration(task.ExplorationID)
+	originID, err := exp.OriginFactID()
+	if err != nil || originID <= 0 {
+		t.Fatalf("OriginFactID: id=%d err=%v", originID, err)
+	}
+	if err := exp.Anchor(originID, ep1); err != nil {
+		t.Fatal(err)
+	}
+
+	ov1, err := assets.TaskAssetOverview(context.Background(), task.ID, 30)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ov1.Total != 1 || !ov1.Inline || len(ov1.Items) != 1 {
+		t.Fatalf("1-asset overview = %+v", ov1)
+	}
+	if ov1.Items[0].Coverage != AssetCoverageUncovered {
+		t.Fatalf("origin node caused false covered status: %+v", ov1.Items[0])
+	}
+	if !utf8.ValidString(ov1.Items[0].Label) || utf8.RuneCountInString(ov1.Items[0].Label) > MaxAssetOverviewLabelRunes || strings.ContainsAny(ov1.Items[0].Label, "\r\n") {
+		t.Fatalf("invalid or un-truncated label (%d runes): %q", utf8.RuneCountInString(ov1.Items[0].Label), ov1.Items[0].Label)
+	}
+	if cov, err := assets.TaskCoverageWithSources(task.ID); err != nil || cov.Tested != 0 {
+		t.Fatalf("TaskCoverageWithSources counted origin node as tested: cov=%+v err=%v", cov, err)
+	}
+	if covSingle, err := assets.TaskCoverage(task.ID, task.ExplorationID); err != nil || covSingle.Tested != 0 {
+		t.Fatalf("TaskCoverage counted origin node as tested: cov=%+v err=%v", covSingle, err)
+	}
+
+	// Anchor a real confirmed fact on task -> ep1 becomes covered.
+	if _, err := exp.AddNode(KindFact, map[string]any{"summary": "real observation", "confidence": "observed"}, 0, "confirmed", "test", []int64{ep1}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Add ep2 and anchor a real fact on direct source task -> ep2 also becomes covered.
+	ep2 := insertEndpoint("from-source")
+	srcExp := d.Exploration(source.ExplorationID)
+	if _, err := srcExp.AddNode(KindFact, map[string]any{"summary": "source observation", "confidence": "observed"}, 0, "confirmed", "test", []int64{ep2}); err != nil {
+		t.Fatal(err)
+	}
+
+	ov2, err := assets.TaskAssetOverview(context.Background(), task.ID, 30)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ov2.Total != 2 || ov2.Items[0].ID != ep1 || ov2.Items[1].ID != ep2 {
+		t.Fatalf("unexpected 2-asset overview order: %+v", ov2)
+	}
+	if ov2.Items[0].Coverage != AssetCoverageCovered || ov2.Items[1].Coverage != AssetCoverageCovered {
+		t.Fatalf("expected both ep1 and ep2 covered: %+v", ov2.Items)
+	}
+
+	// Disable coverage on task -> coverage becomes unknown.
+	if _, err := d.Exec("UPDATE tasks SET coverage_enabled=false WHERE id=$1", task.ID); err != nil {
+		t.Fatal(err)
+	}
+	ovDisabled, err := assets.TaskAssetOverview(context.Background(), task.ID, 30)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ovDisabled.Items[0].Coverage != AssetCoverageUnknown {
+		t.Fatalf("coverage_enabled=false should yield unknown, got %+v", ovDisabled.Items[0])
+	}
+	if _, err := d.Exec("UPDATE tasks SET coverage_enabled=true WHERE id=$1", task.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. Boundary 30 vs 31 visible assets
+	for i := 3; i <= 30; i++ {
+		insertEndpoint(fmt.Sprintf("p%02d", i))
+	}
+	ov30, err := assets.TaskAssetOverview(context.Background(), task.ID, 30)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ov30.Total != 30 || !ov30.Inline || len(ov30.Items) != 30 || ov30.ByType["endpoint"] != 30 {
+		t.Fatalf("30-asset boundary failed: total=%d inline=%v len=%d byType=%v", ov30.Total, ov30.Inline, len(ov30.Items), ov30.ByType)
+	}
+	for i := 1; i < len(ov30.Items); i++ {
+		if ov30.Items[i-1].ID >= ov30.Items[i].ID {
+			t.Fatalf("items not strictly ordered by ID ASC at %d: %d >= %d", i, ov30.Items[i-1].ID, ov30.Items[i].ID)
+		}
+	}
+
+	insertEndpoint("p31")
+	ov31, err := assets.TaskAssetOverview(context.Background(), task.ID, 30)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ov31.Total != 31 || ov31.Inline || len(ov31.Items) != 0 || ov31.ByType["endpoint"] != 31 {
+		t.Fatalf("31-asset boundary failed: total=%d inline=%v len=%d byType=%v", ov31.Total, ov31.Inline, len(ov31.Items), ov31.ByType)
 	}
 }

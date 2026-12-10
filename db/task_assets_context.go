@@ -1,10 +1,14 @@
 package db
 
 import (
+	"context"
+	"database/sql"
+	"fmt"
 	"net/url"
 	"sort"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
 // directTaskContextCTE is the current task plus exactly its explicitly related
@@ -40,24 +44,65 @@ target AS (
 tested AS (
   SELECT DISTINCT ea.asset_id
   FROM exploration_anchors ea
-  JOIN exploration_nodes en ON en.id=ea.node_id AND en.kind='fact'
+  JOIN exploration_nodes en ON en.id=ea.node_id AND en.kind='fact' AND en.state<>'origin'
   JOIN context_tasks ctx ON ctx.exploration_id=en.exploration_id
 )`
 
-// taskAssetTargetCTE limits inventory reads to assets associated with the live
-// task. A declared scope adds a filter. An empty scope keeps the association
-// boundary. Source tasks and graph anchors are outside this inventory boundary.
+// taskAssetTargetCTE defines the task-scoped visible asset inventory:
+//   - Non-strict mode: assets explicitly linked to the live task ($1 = ANY(task_ids))
+//     UNION assets matched by declared task_scope of the live task or its live direct
+//     source tasks (preventing AddAutoScope 0->1 flips from dropping seeded/app assets
+//     while preserving add_task_scope expansion and source-task inheritance).
+//   - Strict mode: strictly assets matched by the live task's own effective task_scope
+//     rules (falling back to $1 = ANY(task_ids) initial seeds only when 0 effective
+//     scope rows exist).
 const taskAssetTargetCTE = `
-declared_scope AS (
-  SELECT * FROM task_scope WHERE task_id=$1
+live_task AS (
+  SELECT t.id AS task_id, t.exploration_id,
+         COALESCE(t.strict_scope, false) AS strict_scope,
+         COALESCE(t.coverage_enabled, true) AS coverage_enabled
+  FROM tasks t
+  WHERE t.id=$1 AND t.deleted_at IS NULL
+),
+context_tasks AS (
+  SELECT lt.task_id, lt.exploration_id
+  FROM live_task lt
+  UNION ALL
+  SELECT source.id, source.exploration_id
+  FROM live_task lt
+  JOIN task_relations relation ON relation.task_id=lt.task_id
+  JOIN tasks source ON source.id=relation.source_task_id AND source.deleted_at IS NULL
+),
+effective_strict_scope AS (
+  SELECT ts.*
+  FROM task_scope ts
+  JOIN live_task lt ON lt.task_id=ts.task_id AND lt.strict_scope
+  WHERE ts.kind IN ('company', 'root_domain', 'subdomain', 'ip', 'cidr', 'icp')
 ),
 target AS (
   SELECT a.id
   FROM assets a
-  WHERE $1=ANY(a.task_ids)
-    AND EXISTS (SELECT 1 FROM tasks WHERE id=$1 AND deleted_at IS NULL)
-    AND (NOT EXISTS (SELECT 1 FROM declared_scope)
-         OR EXISTS (SELECT 1 FROM declared_scope ts WHERE (` + taskScopeAssetMatchPredicate + `)))
+  JOIN live_task lt ON NOT lt.strict_scope
+  WHERE lt.task_id=ANY(a.task_ids)
+  UNION
+  SELECT a.id
+  FROM assets a
+  JOIN live_task lt ON NOT lt.strict_scope
+  JOIN task_scope ts ON (` + taskScopeAssetMatchPredicate + `
+  )
+  JOIN context_tasks ctx ON ctx.task_id=ts.task_id
+  UNION
+  SELECT a.id
+  FROM assets a
+  JOIN live_task lt ON lt.strict_scope
+  WHERE EXISTS (SELECT 1 FROM effective_strict_scope)
+    AND EXISTS (SELECT 1 FROM effective_strict_scope ts WHERE (` + taskScopeAssetMatchPredicate + `))
+  UNION
+  SELECT a.id
+  FROM assets a
+  JOIN live_task lt ON lt.strict_scope
+  WHERE NOT EXISTS (SELECT 1 FROM effective_strict_scope)
+    AND lt.task_id=ANY(a.task_ids)
 )`
 
 // ListTaskScopeWithSources returns the current task's scope followed by the
@@ -221,4 +266,209 @@ FROM assets a JOIN context_assets ctx ON ctx.id=a.id`, taskID)
 	}
 	sort.Strings(out)
 	return out, nil
+}
+
+// TaskAssetOverview computes a snapshot-consistent asset inventory summary for
+// graph_overview and Planner wake-up pre-fetch:
+//   - 0 visible assets: Total=0
+//   - 1..inlineLimit visible assets: Total, ByType, Inline=true, and Items ordered by ID ASC
+//   - >inlineLimit visible assets: Total, ByType, Inline=false (no inline items)
+//
+// Coverage uses the non-origin fact-anchor predicate across the task and its
+// direct live sources; disabled coverage or coverage lookup errors yield "unknown".
+func (s *AssetStore) TaskAssetOverview(ctx context.Context, taskID int64, inlineLimit int) (TaskAssetOverview, error) {
+	if taskID <= 0 {
+		return TaskAssetOverview{}, fmt.Errorf("资产摘要需要有效的任务 ID")
+	}
+	if ctx == nil {
+		ctx = s.opCtx()
+	}
+	if inlineLimit <= 0 {
+		inlineLimit = DefaultAssetOverviewInlineLimit
+	}
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
+	if err != nil {
+		return TaskAssetOverview{}, err
+	}
+	defer tx.Rollback()
+
+	typeRows, err := tx.QueryContext(ctx, "WITH "+taskAssetTargetCTE+
+		" SELECT a.type, COUNT(*) FROM assets a WHERE a.id IN (SELECT id FROM target) GROUP BY a.type", taskID)
+	if err != nil {
+		return TaskAssetOverview{}, err
+	}
+	counts, err := scanTypeCounts(typeRows)
+	typeRows.Close()
+	if err != nil {
+		return TaskAssetOverview{}, err
+	}
+	total := 0
+	for _, n := range counts {
+		total += n
+	}
+	if total == 0 {
+		if err := tx.Commit(); err != nil {
+			return TaskAssetOverview{}, err
+		}
+		return TaskAssetOverview{Total: 0}, nil
+	}
+	if total > inlineLimit {
+		if err := tx.Commit(); err != nil {
+			return TaskAssetOverview{}, err
+		}
+		return TaskAssetOverview{Total: total, ByType: counts}, nil
+	}
+
+	itemRows, err := tx.QueryContext(ctx, "WITH "+taskAssetTargetCTE+`
+SELECT a.id, a.type,
+       COALESCE(a.method, ''),
+       COALESCE(a.url, ''),
+       COALESCE(a.domain, ''),
+       COALESCE(a.ip, ''),
+       COALESCE(a.port, 0),
+       COALESCE(a.service_name, ''),
+       COALESCE(a.app_name, ''),
+       COALESCE(a.root_domain, ''),
+       lt.coverage_enabled
+FROM assets a
+CROSS JOIN live_task lt
+WHERE a.id IN (SELECT id FROM target)
+ORDER BY a.id ASC`, taskID)
+	if err != nil {
+		return TaskAssetOverview{}, err
+	}
+	items := make([]TaskAssetOverviewItem, 0, total)
+	ids := make([]int64, 0, total)
+	coverageEnabled := true
+	for itemRows.Next() {
+		var (
+			id                              int64
+			typ, method, rawURL, domain, ip string
+			port                            int
+			serviceName, appName, rootDom   string
+			covOn                           bool
+		)
+		if err := itemRows.Scan(&id, &typ, &method, &rawURL, &domain, &ip, &port, &serviceName, &appName, &rootDom, &covOn); err != nil {
+			itemRows.Close()
+			return TaskAssetOverview{}, err
+		}
+		coverageEnabled = covOn
+		label := formatAssetOverviewLabel(typ, method, rawURL, domain, ip, port, serviceName, appName, rootDom)
+		items = append(items, TaskAssetOverviewItem{
+			ID:       id,
+			Type:     typ,
+			Label:    label,
+			Coverage: AssetCoverageUnknown,
+		})
+		ids = append(ids, id)
+	}
+	if err := itemRows.Err(); err != nil {
+		itemRows.Close()
+		return TaskAssetOverview{}, err
+	}
+	itemRows.Close()
+
+	if coverageEnabled && len(ids) > 0 {
+		coveredSet := make(map[int64]bool, len(ids))
+		covRows, covErr := tx.QueryContext(ctx, "WITH "+directTaskContextCTE+`
+SELECT DISTINCT ea.asset_id
+FROM exploration_anchors ea
+JOIN exploration_nodes en ON en.id=ea.node_id AND en.kind='fact' AND en.state<>'origin'
+JOIN context_tasks ctx ON ctx.exploration_id=en.exploration_id
+WHERE ea.asset_id=ANY($2::bigint[])`, taskID, ids)
+		if covErr == nil {
+			scanErr := func() error {
+				defer covRows.Close()
+				for covRows.Next() {
+					var aid int64
+					if err := covRows.Scan(&aid); err != nil {
+						return err
+					}
+					coveredSet[aid] = true
+				}
+				return covRows.Err()
+			}()
+			if scanErr == nil {
+				for i := range items {
+					if coveredSet[items[i].ID] {
+						items[i].Coverage = AssetCoverageCovered
+					} else {
+						items[i].Coverage = AssetCoverageUncovered
+					}
+				}
+			}
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return TaskAssetOverview{}, err
+	}
+	return TaskAssetOverview{
+		Total:  len(items),
+		ByType: counts,
+		Inline: len(items) > 0,
+		Items:  items,
+	}, nil
+}
+
+func formatAssetOverviewLabel(typ, method, rawURL, domain, ip string, port int, serviceName, appName, rootDom string) string {
+	var raw string
+	switch typ {
+	case "endpoint":
+		m := strings.ToUpper(strings.TrimSpace(method))
+		u := strings.TrimSpace(rawURL)
+		if m != "" && u != "" {
+			raw = m + " " + u
+		} else if u != "" {
+			raw = u
+		}
+	case "service":
+		if u := strings.TrimSpace(rawURL); u != "" {
+			raw = u
+		} else {
+			host := strings.TrimSpace(domain)
+			if host == "" {
+				host = strings.TrimSpace(ip)
+			}
+			svc := strings.TrimSpace(serviceName)
+			switch {
+			case host != "" && port > 0 && svc != "":
+				raw = fmt.Sprintf("%s:%d/%s", host, port, svc)
+			case host != "" && port > 0:
+				raw = fmt.Sprintf("%s:%d", host, port)
+			case host != "":
+				raw = host
+			}
+		}
+	case "app":
+		raw = strings.TrimSpace(appName)
+	case "ip":
+		raw = strings.TrimSpace(ip)
+	case "subdomain", "root_domain":
+		raw = strings.TrimSpace(domain)
+	}
+	if raw == "" {
+		for _, cand := range []string{rawURL, domain, ip, appName, rootDom} {
+			if s := strings.TrimSpace(cand); s != "" {
+				raw = s
+				break
+			}
+		}
+	}
+	return truncateSingleLineRunes(raw, MaxAssetOverviewLabelRunes)
+}
+
+func truncateSingleLineRunes(s string, maxRunes int) string {
+	s = strings.ReplaceAll(s, "\r\n", " ")
+	s = strings.ReplaceAll(s, "\n", " ")
+	s = strings.ReplaceAll(s, "\r", " ")
+	s = strings.TrimSpace(s)
+	if maxRunes <= 0 || utf8.RuneCountInString(s) <= maxRunes {
+		return s
+	}
+	runes := []rune(s)
+	if maxRunes == 1 {
+		return "…"
+	}
+	return string(runes[:maxRunes-1]) + "…"
 }

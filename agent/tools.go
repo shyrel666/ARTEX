@@ -74,9 +74,13 @@ type ToolSet struct {
 	// touches get anchored to it as lineage/provenance (NOT visibility — the asset
 	// graph is global and shared). Worker = its claimed intent; planner = begin root.
 	ownerNode int64
-	GoalMet   bool
-	Reason    string
-	writes    WriteCounts
+	GoalMet                bool
+	Reason                 string
+	writes                 WriteCounts
+	factIDs                []int64
+	findingNodeIDs         []int64
+	notifiedFindingNodeIDs []int64
+	newAssetIDs            []int64
 	// killWork, if set, terminates a running work by intent id (engine callback,
 	// wired by the planner). nil = the kill_work tool reports unavailable.
 	killWork func(intentID int64) error
@@ -95,6 +99,9 @@ type ToolSet struct {
 	// carrying (intentID, summary) so the round can spell out which intent found what.
 	// Wired for workers; nil elsewhere → falls back to notify (bare wake).
 	notifyFinding func(intentID int64, summary string)
+	// notifyFindingNode is the node-aware counterpart of notifyFinding used by S3-2
+	// so mid-flight finding pushes and worker-done events deduplicate by finding node ID.
+	notifyFindingNode func(intentID, nodeID int64, summary string)
 	// resumeTask, if set, revives the task after a graph change that should make a
 	// stopped task run again (currently: set_goals adds a goal). It flips a terminal/
 	// paused task back to running and (re)starts the engine loops — a plain notify()
@@ -146,6 +153,11 @@ func (t *ToolSet) SetNotify(fn func()) { t.notify = fn }
 // SetNotifyFinding wires the finding-wake callback (see ToolSet.notifyFinding).
 func (t *ToolSet) SetNotifyFinding(fn func(int64, string)) { t.notifyFinding = fn }
 
+// SetNotifyFindingNode wires the node-ID-aware finding-wake callback.
+func (t *ToolSet) SetNotifyFindingNode(fn func(intentID, nodeID int64, summary string)) {
+	t.notifyFindingNode = fn
+}
+
 // EnrichTrigger is the enrichment engine seen from the tool layer (see package
 // enrich). Kept as an interface here to avoid coupling agent → enrich.
 type EnrichTrigger interface {
@@ -176,6 +188,41 @@ func (w WriteCounts) String() string {
 // tell "explored but persisted nothing" apart from a completed intent, and log an
 // honest breakdown instead of calling assets/findings "facts").
 func (t *ToolSet) Writes() WriteCounts { return t.writes }
+
+// CommittedFactIDs returns the deduplicated fact node IDs created during this ToolSet run.
+func (t *ToolSet) CommittedFactIDs() []int64 { return append([]int64(nil), t.factIDs...) }
+
+// CommittedFindingNodeIDs returns the deduplicated finding exploration node IDs created during this run.
+func (t *ToolSet) CommittedFindingNodeIDs() []int64 {
+	return append([]int64(nil), t.findingNodeIDs...)
+}
+
+// NotifiedFindingNodeIDs returns finding node IDs already announced mid-flight via notifyFinding/notifyFindingNode.
+func (t *ToolSet) NotifiedFindingNodeIDs() []int64 {
+	return append([]int64(nil), t.notifiedFindingNodeIDs...)
+}
+
+// NewAssetIDs returns deduplicated asset IDs newly associated with this task during this run.
+func (t *ToolSet) NewAssetIDs() []int64 { return append([]int64(nil), t.newAssetIDs...) }
+
+func appendUniqueInt64(dst []int64, vals ...int64) []int64 {
+	for _, v := range vals {
+		if v <= 0 {
+			continue
+		}
+		dup := false
+		for _, existing := range dst {
+			if existing == v {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			dst = append(dst, v)
+		}
+	}
+	return dst
+}
 
 func NewToolSet(ts *db.ExplorationStore, worker string) *ToolSet {
 	return &ToolSet{ts: ts, worker: worker}
@@ -360,7 +407,7 @@ func jsonResult(v any) (actool.Result, error) {
 
 func (t *ToolSet) graphOverview() actool.CoreTool {
 	return t.readExpTool("graph_overview",
-		"(探索链路图)探索态势蒸馏摘要：资产计数、无接口的站点、frontier、发现、hints(人类/主 agent 的战略提示，生成意图时须纳入)。注：Planner 每轮唤醒已自动预取该快照，无需重复调用。",
+		"(探索链路图)探索态势蒸馏摘要：本任务可见资产摘要(≤30 条单行内联含覆盖状态，>30 条给总数与类型分布)、frontier、发现、hints(人类/主 agent 的战略提示，生成意图时须纳入)。注：Planner 每轮唤醒已自动预取该快照，无需重复调用。",
 		obj(map[string]any{}),
 		func(context.Context, json.RawMessage) (actool.Result, error) {
 			return jsonResult(t.graphOverviewData())
@@ -556,6 +603,29 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 			if len(m) > 0 {
 				out["coverage"] = m
 			}
+			if ov, err := t.as.TaskAssetOverview(context.Background(), t.taskID, db.DefaultAssetOverviewInlineLimit); err == nil {
+				assetsView := map[string]any{"total": ov.Total}
+				if len(ov.ByType) > 0 {
+					assetsView["by_type"] = ov.ByType
+				}
+				if ov.Inline && len(ov.Items) > 0 {
+					items := make([]map[string]any, 0, len(ov.Items))
+					for _, it := range ov.Items {
+						cov := string(it.Coverage)
+						if t.coverageDisabled {
+							cov = string(db.AssetCoverageUnknown)
+						}
+						items = append(items, map[string]any{
+							"id":       it.ID,
+							"type":     it.Type,
+							"label":    it.Label,
+							"coverage": cov,
+						})
+					}
+					assetsView["items"] = items
+				}
+				out["assets"] = assetsView
+			}
 		}
 	}
 	return out
@@ -640,6 +710,25 @@ func formatCompactIntentLine(m map[string]any) string {
 	return fmt.Sprintf("#%s [%s] %s", idStr, strings.Join(tags, "|"), summary)
 }
 
+func formatCompactAssetOverviewLine(m map[string]any) string {
+	idStr := fmt.Sprint(m["id"])
+	typ := oneLineText(m["type"])
+	cov := oneLineText(m["coverage"])
+	if cov == "" {
+		cov = string(db.AssetCoverageUnknown)
+	}
+	var tags []string
+	if typ != "" {
+		tags = append(tags, typ)
+	}
+	tags = append(tags, cov)
+	label := oneLineText(m["label"])
+	if label == "" {
+		return fmt.Sprintf("#%s [%s]", idStr, strings.Join(tags, "|"))
+	}
+	return fmt.Sprintf("#%s [%s] %s", idStr, strings.Join(tags, "|"), label)
+}
+
 func formatCompactFactOrFindingLine(m map[string]any) string {
 	idStr := fmt.Sprint(m["id"])
 	var tags []string
@@ -717,6 +806,22 @@ func formatGraphOverviewForPrompt(data map[string]any) string {
 					lines = append(lines, formatCompactFactOrFindingLine(it))
 				}
 				view[k] = lines
+				continue
+			}
+		case "assets":
+			if assetsMap, ok := v.(map[string]any); ok {
+				cloned := make(map[string]any, len(assetsMap))
+				for ak, av := range assetsMap {
+					cloned[ak] = av
+				}
+				if items, ok := mapSliceFromAny(assetsMap["items"]); ok {
+					lines := make([]string, 0, len(items))
+					for _, it := range items {
+						lines = append(lines, formatCompactAssetOverviewLine(it))
+					}
+					cloned["items"] = lines
+				}
+				view[k] = cloned
 				continue
 			}
 		}
@@ -2131,12 +2236,21 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 		if err != nil {
 			return actool.Errorf(err.Error()), nil
 		}
-		if t.notifyFinding != nil {
+		t.findingNodeIDs = appendUniqueInt64(t.findingNodeIDs, recorded.NodeID)
+		if t.notifyFindingNode != nil {
+			iid := input.IntentID
+			if iid <= 0 {
+				iid = t.ownerNode
+			}
+			t.notifyFindingNode(iid, recorded.NodeID, a.Summary)
+			t.notifiedFindingNodeIDs = appendUniqueInt64(t.notifiedFindingNodeIDs, recorded.NodeID)
+		} else if t.notifyFinding != nil {
 			iid := input.IntentID
 			if iid <= 0 {
 				iid = t.ownerNode
 			}
 			t.notifyFinding(iid, a.Summary)
+			t.notifiedFindingNodeIDs = appendUniqueInt64(t.notifiedFindingNodeIDs, recorded.NodeID)
 		} else if t.notify != nil {
 			t.notify()
 		}
@@ -2213,6 +2327,7 @@ func (t *ToolSet) recordOneFact(it factItem, defaultIntent int64) (int64, error)
 		_ = t.ts.Link(intent, db.RelYields, id) // chain: intent -> fact
 	}
 	t.writes.Facts++
+	t.factIDs = appendUniqueInt64(t.factIDs, id)
 	return id, nil
 }
 

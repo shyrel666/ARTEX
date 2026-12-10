@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strings"
 	"sync"
+	"unicode/utf8"
 
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/intercept"
@@ -167,6 +169,23 @@ func renderPlannerTodos(items []actool.Todo) string {
 //	"goal_edited"  — the human edited a goal from 总览的目标管理 (OldGoal→NewGoal 文本).
 //	"cancelled" — the human deleted intent IntentID (Detail = 删除原因). The intent is
 //	            stopped (not deleted) and the reason is attached to it as a fact.
+const (
+	MaxTriggerItemRunes  = 1200
+	MaxTriggerTotalRunes = 6000
+)
+
+// TriggerNodeSnapshot holds the task-verified summary and detail of one committed
+// exploration node (fact or finding) pushed into a Planner wake-up round.
+type TriggerNodeSnapshot struct {
+	ID         int64
+	Kind       string // "fact" | "finding"
+	Confidence string // fact: "observed" | "inferred"
+	Severity   string // finding: "critical" | "high" | "medium" | "low"
+	VulnClass  string // finding
+	Summary    string
+	Detail     string
+}
+
 type TriggerEvent struct {
 	Kind     string
 	IntentID int64
@@ -176,54 +195,528 @@ type TriggerEvent struct {
 	OldGoal  string   // Kind=="goal_edited" 专用：修改前的目标文本
 	NewGoal  string   // Kind=="goal_edited" 专用：修改后的目标文本
 	Hints    []string // Kind=="hint" 专用：本次 add_hint 新增的提示文本（1 条或多条）
+
+	// S3-2 Push-over-Pull fields:
+	RunID           string                // Kind=="done": unique worker execution ID
+	EndState        string                // Kind=="done": "done" | "exhausted" | "blocked"
+	Conclusion      string                // Kind=="done": worker's conclusion from this run
+	HasRunSnapshot  bool                  // Kind=="done": true when populated from WorkerRunResult
+	FindingNodeID   int64                 // Kind=="finding": committed exploration node ID
+	NodeIDs         []int64               // optional raw node IDs to hydrate against this task's ExplorationStore
+	NewAssetIDs     []int64               // optional raw newly linked asset IDs to hydrate against this task's visible assets
+	Nodes           []TriggerNodeSnapshot // hydrated task-owned committed nodes
+	PriorFindingIDs []int64               // finding node IDs already pushed mid-flight in an earlier round
+	NewAssetsTotal  int                   // count of newly associated visible assets
+	NewAssetsByType map[string]int        // type distribution of newly associated visible assets
 }
 
-// renderTriggers spells out the change(s) that fired this round: for a finished
-// worker — which intent + its output conclusion; for a finding — which intent +
-// what was found. Empty for time/heartbeat wakes. Reads the store (best-effort;
-// a blank field never blocks the round).
+// HydrateTriggerNodeSnapshots resolves ids exclusively within ts (the owning task's
+// ExplorationStore), dropping deleted, origin, non-fact/finding, or cross-task IDs.
+func HydrateTriggerNodeSnapshots(ts *db.ExplorationStore, ids []int64) []TriggerNodeSnapshot {
+	if ts == nil || len(ids) == 0 {
+		return nil
+	}
+	cleanIDs := appendUniqueInt64(nil, ids...)
+	if len(cleanIDs) == 0 {
+		return nil
+	}
+	nodes, err := ts.NodesByIDs(cleanIDs)
+	if err != nil || len(nodes) == 0 {
+		return nil
+	}
+	byID := make(map[int64]*db.Node, len(nodes))
+	for _, n := range nodes {
+		if n == nil || n.State == "origin" || n.State == "deleted" || n.State == db.StateIntentDeleted {
+			continue
+		}
+		if n.Kind != db.KindFact && n.Kind != db.KindFinding {
+			continue
+		}
+		byID[n.ID] = n
+	}
+	out := make([]TriggerNodeSnapshot, 0, len(cleanIDs))
+	for _, id := range cleanIDs {
+		n := byID[id]
+		if n == nil {
+			continue
+		}
+		snap, ok := snapshotFromExplorationNode(n)
+		if ok {
+			out = append(out, snap)
+		}
+	}
+	return out
+}
+
+func snapshotFromExplorationNode(n *db.Node) (TriggerNodeSnapshot, bool) {
+	if n == nil {
+		return TriggerNodeSnapshot{}, false
+	}
+	var p map[string]any
+	if err := json.Unmarshal(n.Payload, &p); err != nil || p == nil {
+		return TriggerNodeSnapshot{}, false
+	}
+	snap := TriggerNodeSnapshot{
+		ID:      n.ID,
+		Kind:    n.Kind,
+		Summary: strings.TrimSpace(fmt.Sprint(p["summary"])),
+	}
+	if p["summary"] == nil {
+		snap.Summary = ""
+	}
+	switch n.Kind {
+	case db.KindFact:
+		if c, ok := p["confidence"].(string); ok {
+			snap.Confidence = strings.TrimSpace(c)
+		}
+		var parts []string
+		if d, ok := p["detail"].(string); ok && strings.TrimSpace(d) != "" {
+			parts = append(parts, strings.TrimSpace(d))
+		}
+		if e, ok := p["evidence"].(string); ok && strings.TrimSpace(e) != "" {
+			parts = append(parts, "证据: "+strings.TrimSpace(e))
+		}
+		snap.Detail = strings.Join(parts, "\n")
+	case db.KindFinding:
+		if sev, ok := p["severity"].(string); ok {
+			snap.Severity = strings.TrimSpace(sev)
+		}
+		if vc, ok := p["vulnclass"].(string); ok {
+			snap.VulnClass = strings.TrimSpace(vc)
+		}
+		var parts []string
+		if nm, ok := p["name"].(string); ok && strings.TrimSpace(nm) != "" && strings.TrimSpace(nm) != snap.Summary {
+			parts = append(parts, "名称: "+strings.TrimSpace(nm))
+		}
+		switch ev := p["evidence"].(type) {
+		case string:
+			if strings.TrimSpace(ev) != "" {
+				parts = append(parts, "证据: "+strings.TrimSpace(ev))
+			}
+		case map[string]any:
+			if poc, ok := ev["poc"].(string); ok && strings.TrimSpace(poc) != "" {
+				parts = append(parts, "证据: "+strings.TrimSpace(poc))
+			}
+		}
+		snap.Detail = strings.Join(parts, "\n")
+	default:
+		return TriggerNodeSnapshot{}, false
+	}
+	return snap, true
+}
+
+// SummarizeNewTaskAssets filters newAssetIDs through S3-1's task-scoped visibility
+// boundary and returns only the total count and per-type distribution.
+func SummarizeNewTaskAssets(taskID int64, as *db.AssetStore, newAssetIDs []int64) (int, map[string]int) {
+	if taskID <= 0 || as == nil || len(newAssetIDs) == 0 {
+		return 0, nil
+	}
+	cleanIDs := appendUniqueInt64(nil, newAssetIDs...)
+	if len(cleanIDs) == 0 {
+		return 0, nil
+	}
+	counts := map[string]int{}
+	total := 0
+	for start := 0; start < len(cleanIDs); start += db.MaxAssetLookupIDs {
+		end := min(start+db.MaxAssetLookupIDs, len(cleanIDs))
+		assets, err := as.GetByIDsInScope(taskID, cleanIDs[start:end])
+		if err != nil {
+			continue
+		}
+		for _, a := range assets {
+			if a == nil || a.Type == "" {
+				continue
+			}
+			counts[a.Type]++
+			total++
+		}
+	}
+	if total == 0 {
+		return 0, nil
+	}
+	return total, counts
+}
+
+func capRunesWithSuffix(s string, maxRunes int, suffix string) string {
+	if maxRunes <= 0 {
+		return ""
+	}
+	if utf8.RuneCountInString(s) <= maxRunes {
+		return s
+	}
+	r := []rune(s)
+	sr := []rune(suffix)
+	if maxRunes <= len(sr) {
+		return string(r[:maxRunes])
+	}
+	return string(r[:maxRunes-len(sr)]) + suffix
+}
+
+func formatAssetTypeDistribution(byType map[string]int) string {
+	if len(byType) == 0 {
+		return ""
+	}
+	keys := make([]string, 0, len(byType))
+	for k, n := range byType {
+		if n > 0 {
+			keys = append(keys, k)
+		}
+	}
+	sort.Strings(keys)
+	parts := make([]string, 0, len(keys))
+	for _, k := range keys {
+		parts = append(parts, fmt.Sprintf("%s×%d", k, byType[k]))
+	}
+	return strings.Join(parts, ", ")
+}
+
+func formatTriggerNodeFull(intentID int64, n TriggerNodeSnapshot) string {
+	var tags []string
+	tags = append(tags, fmt.Sprintf("%s #%d", n.Kind, n.ID))
+	if intentID > 0 {
+		tags = append(tags, fmt.Sprintf("from:#%d", intentID))
+	}
+	if n.Severity != "" {
+		tags = append(tags, n.Severity)
+	}
+	if n.VulnClass != "" {
+		tags = append(tags, n.VulnClass)
+	}
+	if n.Confidence != "" {
+		tags = append(tags, n.Confidence)
+	}
+	head := fmt.Sprintf("  · [%s] %s", strings.Join(tags, "|"), oneLineText(n.Summary))
+	detail := strings.TrimSpace(n.Detail)
+	if detail == "" {
+		return capRunesWithSuffix(head, MaxTriggerItemRunes, " …(已截断，完整调 node_detail)")
+	}
+	detail = strings.ReplaceAll(detail, "\n", "\n    ")
+	full := head + "\n    " + detail
+	return capRunesWithSuffix(full, MaxTriggerItemRunes, " …(已截断，完整调 node_detail)")
+}
+
+func formatTriggerNodeDegraded(n TriggerNodeSnapshot) string {
+	var meta []string
+	meta = append(meta, n.Kind)
+	if n.Severity != "" {
+		meta = append(meta, n.Severity)
+	}
+	if n.Confidence != "" {
+		meta = append(meta, n.Confidence)
+	}
+	sum := capRunesWithSuffix(oneLineText(n.Summary), 120, "…")
+	return fmt.Sprintf("  · #%d [%s] %s（详情调 node_detail）", n.ID, strings.Join(meta, "|"), sum)
+}
+
+// renderTriggers spells out the change(s) that fired this round with bounded
+// Push-over-Pull node snapshots (<=1,200 Unicode runes per item, <=6,000 total).
 func renderTriggers(ts *db.ExplorationStore, evs []TriggerEvent) string {
+	return renderTriggersWithAssets(0, nil, ts, evs)
+}
+
+func renderTriggersWithAssets(taskID int64, as *db.AssetStore, ts *db.ExplorationStore, evs []TriggerEvent) string {
 	if len(evs) == 0 || ts == nil {
 		return ""
 	}
-	var b strings.Builder
-	b.WriteString("\n\n【本次触发本轮的实际变动（先看这里，再决定是否补方向）】：")
-	for _, ev := range evs {
+	// Prepare a working copy with hydrated task-scoped nodes/assets and cross-event dedup.
+	prepared := prepareTriggersForRender(taskID, as, ts, evs)
+	if len(prepared) == 0 {
+		return ""
+	}
+
+	const header = "\n\n【本次触发本轮的实际变动（已附本次结论与新证据，可直接用于规划判断；截断或未附内容按需调 node_detail / get_worker_output）】：\n"
+	const normalFooter = "\n（已附条目可直接用于调度判断；截断或未附历史细节再用 node_detail / get_worker_output 补查。）"
+	const degradedFooter = "\n（触发区已达 6000 字总上限，部分节点已降级为单行摘要，按需调 node_detail / get_worker_output 补查。）"
+
+	// Fair conclusion cap when multiple worker events coalesce in one burst so conclusions
+	// alone cannot crowd out headers and committed finding/fact evidence.
+	workerCount := 0
+	totalNodes := 0
+	for _, ev := range prepared {
+		if ev.Kind == "" || ev.Kind == "done" {
+			workerCount++
+		}
+		totalNodes += len(ev.Nodes)
+	}
+	concCap := MaxTriggerItemRunes
+	if workerCount > 1 {
+		reserve := 1400
+		if totalNodes > 0 {
+			reserve = 3200
+		}
+		if fair := (MaxTriggerTotalRunes - reserve) / workerCount; fair < concCap {
+			concCap = max(fair, 240)
+		}
+	}
+
+	type nodeSlot struct {
+		evIdx    int
+		nodeIdx  int
+		kind     string
+		full     string
+		degraded string
+		useFull  bool
+	}
+
+	evHeaders := make([]string, len(prepared))
+	evNodeLines := make([][]string, len(prepared))
+	var slots []nodeSlot
+
+	for i, ev := range prepared {
 		switch ev.Kind {
 		case "goal":
 			if len(ev.Goals) == 1 {
-				b.WriteString(fmt.Sprintf("\n- 人（主 agent）新增了一个目标：%s —— 新的待达成目标，请据此补充探索方向（若尚无对应意图）。", ev.Goals[0]))
+				evHeaders[i] = fmt.Sprintf("- 人（主 agent）新增了一个目标：%s —— 新的待达成目标，请据此补充探索方向（若尚无对应意图）。",
+					capRunesWithSuffix(oneLineText(ev.Goals[0]), MaxTriggerItemRunes, "…"))
 			} else {
-				b.WriteString(fmt.Sprintf("\n- 人（主 agent）新增了 %d 个目标：%s —— 均为新的待达成目标，请逐一为尚无对应意图的目标补充探索方向。", len(ev.Goals), strings.Join(ev.Goals, "；")))
+				evHeaders[i] = fmt.Sprintf("- 人（主 agent）新增了 %d 个目标：%s —— 均为新的待达成目标，请逐一为尚无对应意图的目标补充探索方向。",
+					len(ev.Goals), capRunesWithSuffix(strings.Join(ev.Goals, "；"), MaxTriggerItemRunes, "…"))
 			}
 		case "hint":
 			if len(ev.Hints) == 1 {
-				b.WriteString(fmt.Sprintf("\n- 人（主 agent）新增了一条战略提示：%s —— 已挂到探索图上，请据此调整/补充探索方向（若尚无对应意图）。", ev.Hints[0]))
+				evHeaders[i] = fmt.Sprintf("- 人（主 agent）新增了一条战略提示：%s —— 已挂到探索图上，请据此调整/补充探索方向（若尚无对应意图）。",
+					capRunesWithSuffix(oneLineText(ev.Hints[0]), MaxTriggerItemRunes, "…"))
 			} else {
-				b.WriteString(fmt.Sprintf("\n- 人（主 agent）新增了 %d 条战略提示：%s —— 均已挂到探索图上，请逐一据此调整/补充探索方向。", len(ev.Hints), strings.Join(ev.Hints, "；")))
+				evHeaders[i] = fmt.Sprintf("- 人（主 agent）新增了 %d 条战略提示：%s —— 均已挂到探索图上，请逐一据此调整/补充探索方向。",
+					len(ev.Hints), capRunesWithSuffix(strings.Join(ev.Hints, "；"), MaxTriggerItemRunes, "…"))
 			}
 		case "goal_deleted":
-			b.WriteString(fmt.Sprintf("\n- 人删除了该目标：%s —— 该目标已移除，请据此重判剩余目标/方向（不必再为它派意图）。", ev.Detail))
+			evHeaders[i] = fmt.Sprintf("- 人删除了该目标：%s —— 该目标已移除，请据此重判剩余目标/方向（不必再为它派意图）。",
+				capRunesWithSuffix(oneLineText(ev.Detail), MaxTriggerItemRunes, "…"))
 		case "goal_edited":
-			b.WriteString(fmt.Sprintf("\n- 人修改了目标，由「%s」变为「%s」—— 请据新目标调整探索方向（原方向若已不适用请停派）。", ev.OldGoal, ev.NewGoal))
-		case "finding":
-			b.WriteString(fmt.Sprintf("\n- 意图 #%d（%s）的 worker 报告了一个 finding：%s", ev.IntentID, intentSummary(ts, ev.IntentID), ev.Detail))
+			evHeaders[i] = fmt.Sprintf("- 人修改了目标，由「%s」变为「%s」—— 请据新目标调整探索方向（原方向若已不适用请停派）。",
+				capRunesWithSuffix(oneLineText(ev.OldGoal), 500, "…"),
+				capRunesWithSuffix(oneLineText(ev.NewGoal), 500, "…"))
 		case "cancelled":
-			// 意图内容优先用删除时捕获的 Summary（真删除后节点已不存在，intentSummary 查不到）。
 			sm := ev.Summary
 			if sm == "" {
 				sm = intentSummary(ts, ev.IntentID)
 			}
-			b.WriteString(fmt.Sprintf("\n- 意图 #%d 由用户删除，意图内容是：%s、删除原因是：%s。该意图已删除（不再执行）；请据此重新规划。", ev.IntentID, sm, ev.Detail))
+			evHeaders[i] = fmt.Sprintf("- 意图 #%d 由用户删除，意图内容是：%s、删除原因是：%s。该意图已删除（不再执行）；请据此重新规划。",
+				ev.IntentID,
+				capRunesWithSuffix(oneLineText(sm), 400, "…"),
+				capRunesWithSuffix(oneLineText(ev.Detail), 400, "…"))
+		case "finding":
+			sm := ev.Summary
+			if sm == "" {
+				sm = intentSummary(ts, ev.IntentID)
+			}
+			if len(ev.Nodes) > 0 {
+				evHeaders[i] = fmt.Sprintf("- 意图 #%d（%s）的 worker 盘中报告了一个漏洞：",
+					ev.IntentID, capRunesWithSuffix(oneLineText(sm), 240, "…"))
+			} else {
+				evHeaders[i] = fmt.Sprintf("- 意图 #%d（%s）的 worker 报告了一个 finding：%s",
+					ev.IntentID,
+					capRunesWithSuffix(oneLineText(sm), 240, "…"),
+					capRunesWithSuffix(strings.TrimSpace(ev.Detail), MaxTriggerItemRunes, " …(已截断，完整调 list_findings)"))
+			}
 		default: // "done"
-			b.WriteString(fmt.Sprintf("\n- 意图 #%d（%s）的 worker 结束，输出结论：%s", ev.IntentID, intentSummary(ts, ev.IntentID), workerOutput(ts, ev.IntentID)))
-			if fids := factIDsYielded(ts, ev.IntentID); fids != "" {
-				b.WriteString(fmt.Sprintf("；本意图新产生的事实 id：%s ", fids))
+			sm := ev.Summary
+			if sm == "" {
+				sm = intentSummary(ts, ev.IntentID)
+			}
+			stateTag := ""
+			if ev.EndState != "" {
+				stateTag = "[" + ev.EndState + "] "
+			}
+			var conc string
+			if ev.HasRunSnapshot {
+				rawConc := strings.TrimSpace(ev.Conclusion)
+				if rawConc == "" {
+					rawConc = "(本次执行无最终总结文本)"
+				}
+				conc = capRunesWithSuffix(rawConc, concCap, " …(已截断，完整调 get_worker_output)")
+			} else {
+				conc = capRunesWithSuffix(workerOutput(ts, ev.IntentID), concCap, " …(已截断，完整调 get_worker_output)")
+			}
+			line := fmt.Sprintf("- 意图 #%d（%s）的 worker %s结束，输出结论：%s",
+				ev.IntentID, capRunesWithSuffix(oneLineText(sm), 240, "…"), stateTag, conc)
+			if !ev.HasRunSnapshot {
+				if fids := factIDsYielded(ts, ev.IntentID); fids != "" {
+					line += fmt.Sprintf("；本意图新产生的事实 id：%s", fids)
+				}
+			} else {
+				if ev.NewAssetsTotal > 0 {
+					if dist := formatAssetTypeDistribution(ev.NewAssetsByType); dist != "" {
+						line += fmt.Sprintf("；本次新关联资产 %d 条（%s）", ev.NewAssetsTotal, dist)
+					} else {
+						line += fmt.Sprintf("；本次新关联资产 %d 条", ev.NewAssetsTotal)
+					}
+				}
+				if len(ev.PriorFindingIDs) > 0 {
+					parts := make([]string, len(ev.PriorFindingIDs))
+					for idx, fid := range ev.PriorFindingIDs {
+						parts[idx] = fmt.Sprintf("#%d", fid)
+					}
+					line += fmt.Sprintf("；前序已推送漏洞 %s", strings.Join(parts, "、"))
+				}
+			}
+			evHeaders[i] = line
+		}
+
+		if len(ev.Nodes) > 0 {
+			evNodeLines[i] = make([]string, len(ev.Nodes))
+			for j, n := range ev.Nodes {
+				deg := formatTriggerNodeDegraded(n)
+				full := formatTriggerNodeFull(ev.IntentID, n)
+				evNodeLines[i][j] = deg
+				slots = append(slots, nodeSlot{
+					evIdx:    i,
+					nodeIdx:  j,
+					kind:     n.Kind,
+					full:     full,
+					degraded: deg,
+				})
 			}
 		}
 	}
-	b.WriteString("\n（完整细节可 node_detail / get_worker_output / list_findings 再查。）")
-	return b.String()
+
+	// Base rune count with all nodes in degraded single-line form + worst-case footer.
+	footerReserve := max(utf8.RuneCountInString(normalFooter), utf8.RuneCountInString(degradedFooter))
+	usedRunes := utf8.RuneCountInString(header) + footerReserve
+	for i := range prepared {
+		if i > 0 {
+			usedRunes++ // '\n' between events
+		}
+		usedRunes += utf8.RuneCountInString(evHeaders[i])
+		for _, nl := range evNodeLines[i] {
+			usedRunes += 1 + utf8.RuneCountInString(nl) // '\n' + line
+		}
+	}
+
+	// Upgrade node slots to full <=1,200-rune detail in priority order: finding first, then fact.
+	anyDegraded := false
+	for _, wantKind := range []string{db.KindFinding, db.KindFact} {
+		for idx := range slots {
+			if slots[idx].kind != wantKind {
+				continue
+			}
+			delta := utf8.RuneCountInString(slots[idx].full) - utf8.RuneCountInString(slots[idx].degraded)
+			if delta <= 0 || usedRunes+delta <= MaxTriggerTotalRunes {
+				slots[idx].useFull = true
+				evNodeLines[slots[idx].evIdx][slots[idx].nodeIdx] = slots[idx].full
+				if delta > 0 {
+					usedRunes += delta
+				}
+			} else {
+				anyDegraded = true
+			}
+		}
+	}
+
+	var b strings.Builder
+	b.WriteString(header)
+	for i := range prepared {
+		if i > 0 {
+			b.WriteByte('\n')
+		}
+		b.WriteString(evHeaders[i])
+		for _, nl := range evNodeLines[i] {
+			b.WriteByte('\n')
+			b.WriteString(nl)
+		}
+	}
+	if anyDegraded {
+		b.WriteString(degradedFooter)
+	} else {
+		b.WriteString(normalFooter)
+	}
+	out := b.String()
+	if utf8.RuneCountInString(out) > MaxTriggerTotalRunes {
+		out = capRunesWithSuffix(out, MaxTriggerTotalRunes, "\n…（触发区已达 6000 字上限，余项请调 node_detail / get_worker_output）")
+	}
+	return out
+}
+
+func prepareTriggersForRender(taskID int64, as *db.AssetStore, ts *db.ExplorationStore, evs []TriggerEvent) []TriggerEvent {
+	// Identify all finding node IDs covered by a done event in this batch so a
+	// coalesced mid-flight "finding" event for the exact same node is rendered once.
+	doneFindingIDs := map[int64]bool{}
+	for _, ev := range evs {
+		if ev.Kind == "" || ev.Kind == "done" {
+			for _, n := range ev.Nodes {
+				if n.Kind == db.KindFinding && n.ID > 0 {
+					doneFindingIDs[n.ID] = true
+				}
+			}
+			for _, id := range ev.NodeIDs {
+				if id > 0 {
+					doneFindingIDs[id] = true
+				}
+			}
+		}
+	}
+
+	seenRun := map[string]bool{}
+	seenFindingEvent := map[int64]bool{}
+	seenNode := map[int64]bool{}
+	out := make([]TriggerEvent, 0, len(evs))
+
+	for _, ev := range evs {
+		kind := ev.Kind
+		if kind == "" {
+			kind = "done"
+		}
+		if kind == "done" && ev.RunID != "" {
+			if seenRun[ev.RunID] {
+				continue
+			}
+			seenRun[ev.RunID] = true
+		}
+		if kind == "finding" && ev.FindingNodeID > 0 {
+			if doneFindingIDs[ev.FindingNodeID] || seenFindingEvent[ev.FindingNodeID] {
+				continue
+			}
+			seenFindingEvent[ev.FindingNodeID] = true
+		}
+
+		cp := ev
+		cp.Kind = kind
+
+		// Hydrate raw NodeIDs / FindingNodeID when Nodes haven't been hydrated yet.
+		rawNodes := cp.Nodes
+		if len(rawNodes) == 0 {
+			ids := cp.NodeIDs
+			if kind == "finding" && cp.FindingNodeID > 0 && len(ids) == 0 {
+				ids = []int64{cp.FindingNodeID}
+			}
+			if len(ids) > 0 {
+				rawNodes = HydrateTriggerNodeSnapshots(ts, ids)
+			}
+		} else {
+			// Verify pre-supplied Nodes belong to this ExplorationStore when ts is live.
+			ids := make([]int64, 0, len(rawNodes))
+			for _, n := range rawNodes {
+				if n.ID > 0 {
+					ids = append(ids, n.ID)
+				}
+			}
+			verified := HydrateTriggerNodeSnapshots(ts, ids)
+			rawNodes = verified
+		}
+
+		if len(rawNodes) > 0 {
+			deduped := make([]TriggerNodeSnapshot, 0, len(rawNodes))
+			for _, n := range rawNodes {
+				if n.ID > 0 {
+					if seenNode[n.ID] {
+						continue
+					}
+					seenNode[n.ID] = true
+				}
+				deduped = append(deduped, n)
+			}
+			cp.Nodes = deduped
+		} else {
+			cp.Nodes = nil
+		}
+
+		if cp.NewAssetsTotal == 0 && len(cp.NewAssetIDs) > 0 && taskID > 0 && as != nil {
+			cp.NewAssetsTotal, cp.NewAssetsByType = SummarizeNewTaskAssets(taskID, as, cp.NewAssetIDs)
+		}
+		out = append(out, cp)
+	}
+	return out
 }
 
 // factIDsYielded lists the fact ids an intent produced this run as "#12、#15", so the
@@ -318,11 +811,11 @@ const plannerDefaultTmpl = `你是一个网络安全平台授权渗透测试系�
 
 **每次唤醒的决策流程**：
 
-1. **完整态势已附在本提示下方**（就是 graph_overview 的预取快照，无需再调它）：task（原始标题+目标/根节点）、goals+状态、open/running/recent_done 意图、facts（探索事实数，与漏洞是两类）、recent_facts、finding_list 及 coverage（含本任务与只读关联范围的粗略资产测试占比参考，非已测完依据；通常无需调 list_untested_assets，按任务推进即可）。
-   - **范围**：探索节点（goals/意图/facts/findings）只含本任务；**资产图全局共享**（多任务同一份，资产计数是全局在范围内的、非本任务独有）——出现非本任务相关的资产时忽略。
+1. **完整态势已附在本提示下方**（就是 graph_overview 的预取快照，无需再调它）：task（原始标题+目标/根节点）、goals+状态、assets（本任务可见资产摘要：≤30 条直接单行内联「#id [type|coverage] 主标识」，>30 条给总数与类型分布）、open/running/recent_done 意图、facts（探索事实数，与漏洞是两类）、recent_facts、finding_list 及 coverage（含本任务与只读关联范围的粗略资产测试占比参考，非已测完依据；通常无需调 list_untested_assets，按任务推进即可）。
+   - **范围**：探索节点（goals/意图/facts/findings）只含本任务；assets 摘要与 list_assets 已按本任务可见边界过滤（非严格模式为本任务关联资产与本任务/直接源任务声明范围资产的并集，严格模式仅限本任务有效范围）。
    - **血缘**：每个意图带 parents（上游：派生自哪些事实/意图）和 yields（下游：产生了哪些事实/发现），recent_facts 每条带 from_intent；据此理解"哪些事实来自哪个方向、能否综合出新方向"。
-   - **否定/存疑观察**（recent_facts 里"端口关闭/不可注入"等）是 worker 的观察、不是定论：采信前先 node_detail(id) 看 evidence——evidence 扎实、confidence=observed 且手段已穷尽的才视为该方向暂时封住；evidence 缺失、只是"看起来像/只探一次"、或 confidence=inferred 的，按【尚未探明】处理，若在范围内且无其它意图覆盖，默认派一条复核意图去证实或推翻（**同一否定方向至多复核一次**；复核后仍为否定、且证据合理，就尊重该结论、不再派）。
-   - **要更深细节才按需调**：list_facts（分页，最新在前，默认 20，可 q 过滤、before 翻页，带 total/has_more）、list_findings（全部漏洞）、node_detail(id)（完整证据/详情；列表/recent_facts 只给摘要）、list_assets（pull：q 搜索、type/company_id/task_id 过滤、分页，或 id/ids 直取）、asset_neighbors。资产全局共享，别默认拉全量。
+   - **否定/存疑观察**（recent_facts 里"端口关闭/不可注入"等）是 worker 的观察、不是定论：若上方【本次触发本轮的实际变动】已直推该事实的详情与证据，直接据此核验，无需重复调 node_detail / get_worker_output；仅被截断或未附的历史节点再调 node_detail(id) 看 evidence——evidence 扎实、confidence=observed 且手段已穷尽的才视为该方向暂时封住；evidence 缺失、只是"看起来像/只探一次"、或 confidence=inferred 的，按【尚未探明】处理，若在范围内且无其它意图覆盖，默认派一条复核意图去证实或推翻（**同一否定方向至多复核一次**；复核后仍为否定、且证据合理，就尊重该结论、不再派）。
+   - **要更深细节才按需调**：assets 已内联 ≤30 条主标识与覆盖状态时，除非需查 params/technologies/auth 等扩展字段或 >30 条检索，否则无需再调 list_assets；更多历史细节按需调 list_facts、list_findings、node_detail(id)、get_worker_output。
 
 2. **判目标（核心职责）**：goals 字段已含目标与状态；对已被某发现/事实证明的未达成目标，调 prove_goal(goal_id, evidence_id, reason) 标 met。**当你标记的恰是最后一个未完成目标时，系统自动判定整个任务完成**——收官只由逐个 prove_goal 驱动，没有别的"一键完成"手段。
    - ⚠️ **量化验收核对（严禁提前盖章）**：目标含可量化条件（覆盖度达 X%、拿 N 个 flag、获得某权限）时，prove_goal 前【必须】核对上方 graph_overview 的实测值（coverage.pct、findings_total 计数等）：未达标就【禁止】prove_goal，改派意图补差；不得以"大体达成/核心已拿下"为由提前标 met。例：要求覆盖度 100% 而实测 coverage.pct=40% → 未达成，继续派补测意图。
@@ -427,7 +920,7 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	// 被 compaction 压缩（planner 单轮通常短，风险低）。situational 会拼进下方 input。
 	var situational string
 	if ts != nil {
-		situational = renderTriggers(ts, triggers) + renderGraphOverview(tsx.graphOverviewData())
+		situational = renderTriggersWithAssets(taskID, as, ts, triggers) + renderGraphOverview(tsx.graphOverviewData())
 	}
 	// 任务级 deadline / 终局模式(经 ctx 注入,见 taskclock.go)。终局那一轮把任务超时
 	// planner 收尾词作为【本轮操作指令】拼进本轮 user 输入(随 situational),让它只做最后
