@@ -1001,130 +1001,123 @@ func TestAssetIPRejectsHostname(t *testing.T) {
 	deleteAsset(d, id)
 }
 
-// TestQueryDSLInScopeMembership pins the agent-facing list_assets behavior: it
-// returns assets that BELONG to the task's declared scope (membership, not literal
-// value) — a root_domain scope surfaces its subdomains/services/endpoints even when
-// those rows were produced by a different task — and honors ip/cidr scope for
-// IP-literal hosts (the try_inet(domain) arm). Out-of-scope assets, including by id,
-// are excluded. Direct source tasks' scope is included.
 func TestQueryDSLInScopeMembership(t *testing.T) {
 	d, assets, _ := testSetup(t)
 	t.Cleanup(func() { checkDBCleanup(t, d.Close()) })
-
-	task, err := d.CreateTask("scope membership", "goal", nil, 0, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	src, err := d.CreateTask("scope source", "goal", nil, 0, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		checkDBCleanup(t, d.DeleteTask(task.ID))
-		checkDBCleanup(t, d.DeleteTask(src.ID))
-	})
-	// task ← src is a direct source relation.
-	if _, err := d.Exec(`INSERT INTO task_relations(task_id, source_task_id) VALUES ($1,$2)`, task.ID, src.ID); err != nil {
-		t.Fatal(err)
-	}
-
-	stamp := time.Now().UnixNano()
-	root := fmt.Sprintf("sc%d.invalid", stamp)     // in-scope root domain (task)
-	srcRoot := fmt.Sprintf("src%d.invalid", stamp) // in-scope via source task
-	out := fmt.Sprintf("out%d.invalid", stamp)     // out of every scope
-	marker := fmt.Sprintf("mk%d", stamp)           // bare-text token present in all rows
-	foreignTask := stamp + 777                     // asset produced by an unrelated task
-
-	// Scope: task owns root; source task owns srcRoot; task owns an IP /24.
-	for _, sc := range []struct {
-		tid  int64
-		kind string
-		dom  string
-		net  string
-	}{
-		{task.ID, "root_domain", root, ""},
-		{src.ID, "root_domain", srcRoot, ""},
-		{task.ID, "ip", "", "198.51.100.0/24"},
-	} {
-		if err := assets.upsertTaskScope(TaskScope{TaskID: sc.tid, Kind: sc.kind, Domain: sc.dom, Net: sc.net}); err != nil {
-			t.Fatalf("seed scope: %v", err)
+	createTask := func(label string) *Task {
+		t.Helper()
+		task, err := d.CreateTask(label, "goal", nil, 0, 0)
+		if err != nil {
+			t.Fatal(err)
 		}
+		t.Cleanup(func() { checkDBCleanup(t, d.DeleteTask(task.ID)) })
+		return task
+	}
+	task := createTask("scope membership")
+	source := createTask("source task")
+	empty := createTask("empty task")
+	if _, err := d.Exec("INSERT INTO task_relations(task_id, source_task_id) VALUES ($1,$2)", task.ID, source.ID); err != nil {
+		t.Fatal(err)
 	}
 
-	// Insert rows directly so root_domain/task_ids are controlled exactly. Every
-	// in-scope row carries foreignTask in task_ids (never the current task) to prove
-	// membership is by scope, not by producer.
-	type row struct {
-		typ, domain, rootDom, url, method, ip, title string
+	marker := fmt.Sprintf("mk%d", time.Now().UnixNano())
+	root, otherRoot := marker+".invalid", "other-"+marker+".invalid"
+	if err := assets.upsertTaskScope(TaskScope{TaskID: source.ID, Kind: "root_domain", Domain: otherRoot}); err != nil {
+		t.Fatal(err)
 	}
-	rows := []row{
-		{"subdomain", "api." + root, root, "", "", "", marker},                        // under task root
-		{"service", "www." + root, root, "https://www." + root + "/", "", "", marker}, // service under task root
-		{"endpoint", "www." + root, root, "https://www." + root + "/a?" + marker + "=1", "GET", "", ""},
-		{"subdomain", "dev." + srcRoot, srcRoot, "", "", "", marker},                                      // under source-task root
-		{"endpoint", "198.51.100.9", "198.51.100.9", "http://198.51.100.9:8080/" + marker, "GET", "", ""}, // IP-literal host, ip col empty
-		{"subdomain", "x." + out, out, "", "", "", marker},                                                // out of scope
-	}
-	var inScopeIDs, outIDs []int64
-	for _, r := range rows {
+
+	insert := func(typ, domain, rootDomain, url, method string, owners ...int64) int64 {
+		t.Helper()
 		var id int64
-		if err := d.QueryRow(`INSERT INTO assets(type,domain,root_domain,url,method,ip,page_title,task_ids,last_seen)
-			VALUES ($1,NULLIF($2,''),NULLIF($3,''),NULLIF($4,''),NULLIF($5,''),NULLIF($6,''),NULLIF($7,''),ARRAY[$8]::bigint[],now())
-			RETURNING id`,
-			r.typ, r.domain, r.rootDom, r.url, r.method, r.ip, r.title, foreignTask).Scan(&id); err != nil {
-			t.Fatalf("insert %s: %v", r.domain, err)
+		err := d.QueryRow(`INSERT INTO assets(type,domain,root_domain,url,method,page_title,task_ids,last_seen)
+			VALUES ($1,$2,$3,NULLIF($4,''),NULLIF($5,''),$6,$7,now()) RETURNING id`,
+			typ, domain, rootDomain, url, method, marker, owners).Scan(&id)
+		if err != nil {
+			t.Fatal(err)
 		}
-		if r.rootDom == out {
-			outIDs = append(outIDs, id)
-		} else {
-			inScopeIDs = append(inScopeIDs, id)
+		t.Cleanup(func() { execDBCleanup(t, d, "DELETE FROM assets WHERE id=$1", id) })
+		return id
+	}
+	shared := insert("subdomain", "shared."+root, root, "", "", task.ID, source.ID)
+	localIP := insert("endpoint", "198.51.100.9", "198.51.100.9", "http://198.51.100.9:8080/"+marker, "GET", task.ID)
+	outside := insert("subdomain", "local."+otherRoot, otherRoot, "", "", task.ID)
+	foreign := insert("subdomain", "foreign."+root, root, "", "", source.ID)
+	sourceOnly := insert("subdomain", "source."+otherRoot, otherRoot, "", "", source.ID)
+	if err := assets.SetTaskAssetSource(task.ID, shared, "manual", "local source", nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := assets.SetTaskAssetSource(source.ID, shared, "manual", "other task source", nil); err != nil {
+		t.Fatal(err)
+	}
+
+	assertIDs := func(got []*Asset, want ...int64) {
+		t.Helper()
+		gotIDs := make([]int64, 0, len(got))
+		for _, a := range got {
+			gotIDs = append(gotIDs, a.ID)
+			if !slices.Equal(a.TaskIDs, []int64{task.ID}) {
+				t.Errorf("asset %d task_ids = %v, want only %d", a.ID, a.TaskIDs, task.ID)
+			}
+			if a.ID == shared && a.TaskSourceSummary != "local source" {
+				t.Errorf("shared asset returned source %q", a.TaskSourceSummary)
+			}
+		}
+		slices.Sort(gotIDs)
+		slices.Sort(want)
+		if !slices.Equal(gotIDs, want) {
+			t.Fatalf("asset ids = %v, want %v", gotIDs, want)
 		}
 	}
-	t.Cleanup(func() {
-		execDBCleanup(t, d, `DELETE FROM assets WHERE id=ANY($1::bigint[]) OR id=ANY($2::bigint[])`, inScopeIDs, outIDs)
-	})
 
-	got, err := assets.QueryDSLInScope(marker, "", task.ID, 50, 0)
+	ids := []int64{foreign, shared, localIP, outside, sourceOnly}
+	dsl := fmt.Sprintf("domain==%s OR %s", "foreign."+root, marker)
+	got, err := assets.QueryDSLInScope(dsl, "", task.ID, 50, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	gotIDs := map[int64]bool{}
-	for _, a := range got {
-		gotIDs[a.ID] = true
-	}
-	for _, id := range inScopeIDs {
-		if !gotIDs[id] {
-			t.Fatalf("in-scope asset %d missing from QueryDSLInScope result %v", id, gotIDs)
-		}
-	}
-	for _, id := range outIDs {
-		if gotIDs[id] {
-			t.Fatalf("out-of-scope asset %d leaked into scoped query", id)
-		}
-	}
-
-	// GetByIDsInScope: in-scope id returns, out-of-scope id is dropped.
-	mixed := append(append([]int64{}, inScopeIDs[0]), outIDs[0])
-	byID, err := assets.GetByIDsInScope(task.ID, mixed)
+	assertIDs(got, shared, localIP, outside)
+	byID, err := assets.GetByIDsInScope(task.ID, ids)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(byID) != 1 || byID[0].ID != inScopeIDs[0] {
-		t.Fatalf("GetByIDsInScope mixed ids → %+v, want only %d", byID, inScopeIDs[0])
+	assertIDs(byID, shared, localIP, outside)
+	if _, err := assets.QueryDSLInScope(fmt.Sprintf("task_id==%d OR %s", source.ID, marker), "", task.ID, 50, 0); err == nil {
+		t.Fatal("scoped DSL accepted a different task ID")
+	}
+	missing, err := assets.QueryDSLInScope(marker, "", empty.ID, 50, 0)
+	if err != nil || len(missing) != 0 {
+		t.Fatalf("empty task lookup: assets=%v err=%v", missing, err)
 	}
 
-	// taskID<=0 (non-task context) falls back to global: the out-of-scope row is reachable.
+	for _, scope := range []TaskScope{
+		{TaskID: task.ID, Kind: "root_domain", Domain: root},
+		{TaskID: task.ID, Kind: "ip", Net: "198.51.100.9/32"},
+	} {
+		if err := assets.upsertTaskScope(scope); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err = assets.QueryDSLInScope(dsl, "", task.ID, 50, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertIDs(got, shared, localIP)
+	byID, err = assets.GetByIDsInScope(task.ID, ids)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertIDs(byID, shared, localIP)
+
 	global, err := assets.QueryDSLInScope(marker, "", 0, 50, 0)
-	if err != nil {
+	if err != nil || !slices.ContainsFunc(global, func(a *Asset) bool { return a.ID == foreign }) {
+		t.Fatalf("global query missed unscoped asset: %v", err)
+	}
+
+	if _, err := d.Exec("UPDATE tasks SET deleted_at=now() WHERE id=$1", task.ID); err != nil {
 		t.Fatal(err)
 	}
-	var sawOut bool
-	for _, a := range global {
-		if a.ID == outIDs[0] {
-			sawOut = true
-		}
-	}
-	if !sawOut {
-		t.Fatalf("taskID<=0 should fall back to global and include out-of-scope asset %d", outIDs[0])
+	got, err = assets.GetByIDsInScope(task.ID, ids)
+	if err != nil || len(got) != 0 {
+		t.Fatalf("deleted task lookup: assets=%v err=%v", got, err)
 	}
 }

@@ -535,7 +535,7 @@ func (t *ToolSet) listUntestedAssets() actool.CoreTool {
 func (t *ToolSet) listAssets() actool.CoreTool {
 	return readTool(
 		"list_assets",
-		"查询资产库：DSL 表达式搜索，或按 id/ids 直取；支持分页。只返回【本任务及直接关联任务】测试范围内的资产。\n"+
+		"查询资产库：DSL 表达式搜索，或按 id/ids 直取；支持分页。任务内仅查询已关联本任务的资产，有声明范围时再按本任务范围限制。\n"+
 			"DSL：field=value 模糊(ILIKE) | field==value 精确 | field!=value 排除 | 数字字段支持 > >= < <= | 裸词=全文模糊；AND/OR 组合(AND 优先级高)，可用括号分组。资产类型用独立 type 参数，不写进 DSL。\n"+
 			"未传 id/ids 时 dsl 必须非空（不允许无条件全量查询）。\n"+
 			"可用字段：domain(根/子/服务域名)、root_domain、ip、url、page_title、icp、service_name、app_name、method(如 GET/POST)、service_type(http|other)、record_type(如 A/CNAME)、technology(数组，=模糊 ==精确)、port/status_code/company_id(整数)。\n"+
@@ -548,11 +548,11 @@ func (t *ToolSet) listAssets() actool.CoreTool {
 			"limit":  intp("返回上限，默认 10，最大 100（可选）"),
 			"offset": intp("分页偏移，默认 0（可选）"),
 		}),
-		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
+		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			if t.as == nil {
 				return actool.Errorf("list_assets 未启用: AssetStore 未初始化"), nil
 			}
-			var a struct {
+			var a *struct {
 				DSL    string  `json:"dsl"`
 				Type   string  `json:"type"`
 				ID     int64   `json:"id"`
@@ -560,37 +560,56 @@ func (t *ToolSet) listAssets() actool.CoreTool {
 				Limit  int     `json:"limit"`
 				Offset int     `json:"offset"`
 			}
-			_ = json.Unmarshal(in, &a)
-			a.Limit = clampToolLimit(a.Limit, 10)
-			a.Offset = clampToolOffset(a.Offset)
+			if err := json.Unmarshal(in, &a); err != nil || a == nil {
+				return actool.Errorf("list_assets 参数必须是字段类型正确的 JSON 对象"), nil
+			}
+			if t.ts != nil && t.taskID <= 0 {
+				return actool.Errorf("list_assets 缺少有效任务 ID"), nil
+			}
 
-			var assets []*db.Asset
-			var err error
-			switch {
-			case a.ID > 0:
-				assets, err = t.as.GetByIDsInScope(t.taskID, []int64{a.ID})
-			case len(a.IDs) > 0:
-				if len(a.IDs) > toolPageMax {
-					return actool.Errorf(fmt.Sprintf("ids 数量过多（最多 %d 个，当前 %d 个）", toolPageMax, len(a.IDs))), nil
-				}
-				assets, err = t.as.GetByIDsInScope(t.taskID, a.IDs)
-			case a.DSL != "":
+			ids := a.IDs
+			if a.ID > 0 {
+				ids = []int64{a.ID}
+			}
+			if len(ids) > toolPageMax {
+				return actool.Errorf(fmt.Sprintf("ids 数量过多（最多 %d 个，当前 %d 个）", toolPageMax, len(ids))), nil
+			}
+			if len(ids) == 0 {
 				if err := db.ValidateDSL(a.DSL); err != nil {
 					return actool.Errorf("DSL 错误: " + err.Error()), nil
 				}
 				if strings.TrimSpace(a.DSL) == "" {
 					return actool.Errorf("未传 id/ids 时 dsl 不能为空：不允许无条件查询全部资产，请提供查询条件"), nil
 				}
-				assets, err = t.as.QueryDSLInScope(a.DSL, a.Type, t.taskID, a.Limit, a.Offset)
+			}
+
+			limit, offset := clampToolLimit(a.Limit, 10), clampToolOffset(a.Offset)
+			var page db.AssetListPage
+			var err error
+			switch {
+			case t.taskID > 0:
+				page, err = t.as.ListTaskAssets(ctx, t.taskID, db.AssetListQuery{
+					IDs: ids, DSL: a.DSL, Type: a.Type, Limit: limit, Offset: offset,
+				})
+			case len(ids) > 0:
+				page.Assets, err = t.as.GetByIDs(ids)
 			default:
-				return actool.Errorf("未传 id/ids 时 dsl 不能为空：不允许无条件查询全部资产，请提供查询条件"), nil
+				page.Assets, err = t.as.QueryDSL(a.DSL, a.Type, 0, limit, offset)
 			}
 			if err != nil {
-				return actool.Errorf("DSL 错误: " + err.Error()), nil
+				return actool.Errorf("资产查询失败: " + err.Error()), nil
 			}
-			return jsonResult(map[string]any{
-				"count":  len(assets),
-				"assets": assets,
+			if page.Assets == nil {
+				page.Assets = []*db.Asset{}
+			}
+			return jsonResult(struct {
+				Assets         []*db.Asset    `json:"assets"`
+				Count          int            `json:"count"`
+				Reason         string         `json:"reason,omitempty"`
+				AvailableTypes map[string]int `json:"available_types,omitempty"`
+			}{
+				Assets: page.Assets, Count: len(page.Assets),
+				Reason: page.EmptyReason, AvailableTypes: page.AvailableTypes,
 			})
 		},
 	)

@@ -125,7 +125,8 @@ func openSQLiteCatalogDB(t *testing.T) *db.DB {
 	if _, err := conn.Exec(`
 CREATE TABLE settings (
     key TEXT PRIMARY KEY,
-    value TEXT NOT NULL
+    value TEXT NOT NULL,
+    updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 CREATE TABLE tools (
     key TEXT PRIMARY KEY,

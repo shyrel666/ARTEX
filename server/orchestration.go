@@ -738,8 +738,11 @@ func (s *Server) seedOrchestrationTools() {
 //     defaults untouched, while any newly introduced schema.properties (such as
 //     traffic_get's section/offset/max_chars/grep) are incrementally merged in.
 func (s *Server) refreshBuiltinToolSchemas() {
-	const flag = "tool_schema_refresh_v8_stage1_cas"
-	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
+	const stage1Flag = "tool_schema_refresh_v8_stage1_cas"
+	const assetScopeFlag = "tool_list_assets_scope_stage3_cas"
+	stage1, _, _ := s.m.pg.GetSetting(stage1Flag)
+	assetScope, _, _ := s.m.pg.GetSetting(assetScopeFlag)
+	if stage1 == "true" && assetScope == "true" {
 		return
 	}
 	failed := false
@@ -756,16 +759,25 @@ func (s *Server) refreshBuiltinToolSchemas() {
 		}
 	}
 
-	for _, t := range append(append(s.orchestrationTools(), s.platformTools()...), traffic.SeedToolMetas()...) {
-		refreshOne(t.Name(), t.Description(), t.InputSchema())
+	if stage1 != "true" {
+		for _, t := range append(append(s.orchestrationTools(), s.platformTools()...), traffic.SeedToolMetas()...) {
+			refreshOne(t.Name(), t.Description(), t.InputSchema())
+		}
 	}
 	for _, sd := range agent.BuiltinToolSeeds() {
-		refreshOne(sd.Key, sd.Desc, sd.Schema)
+		if stage1 != "true" || sd.Key == "list_assets" {
+			refreshOne(sd.Key, sd.Desc, sd.Schema)
+		}
 	}
 	if failed {
 		return
 	}
-	_ = s.m.pg.SetSetting(flag, "true")
+	if stage1 != "true" {
+		_ = s.m.pg.SetSetting(stage1Flag, "true")
+	}
+	if assetScope != "true" {
+		_ = s.m.pg.SetSetting(assetScopeFlag, "true")
+	}
 	log.Printf("[tools] 已通过 CAS 校验刷新内置工具目录描述与 Schema(保留用户自定义)")
 }
 

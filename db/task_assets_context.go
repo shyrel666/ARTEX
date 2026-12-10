@@ -44,32 +44,20 @@ tested AS (
   JOIN context_tasks ctx ON ctx.exploration_id=en.exploration_id
 )`
 
-// scopeTargetCTE selects every asset that BELONGS to the current task's (and its
-// direct source tasks') declared scope — membership, not literal value: a
-// root_domain scope pulls in every subdomain / service / endpoint whose own
-// root_domain column equals it; an ip/cidr scope pulls in assets whose ip OR
-// IP-literal host falls inside the net. $1 is the task id. Unlike contextCoverageCTE
-// it carries neither the fact-anchor union nor the tested set — it is pure "in
-// declared scope", independent of what has already been touched. Used by the
-// agent's list_assets so a query returns the task's relevant assets, not the
-// whole shared库.
-const scopeTargetCTE = `
-context_tasks AS (
-  SELECT t.id AS task_id
-  FROM tasks t
-  WHERE t.id=$1 AND t.deleted_at IS NULL
-  UNION ALL
-  SELECT source.id
-  FROM task_relations relation
-  JOIN tasks source ON source.id=relation.source_task_id AND source.deleted_at IS NULL
-  WHERE relation.task_id=$1
+// taskAssetTargetCTE limits inventory reads to assets associated with the live
+// task. A declared scope adds a filter. An empty scope keeps the association
+// boundary. Source tasks and graph anchors are outside this inventory boundary.
+const taskAssetTargetCTE = `
+declared_scope AS (
+  SELECT * FROM task_scope WHERE task_id=$1
 ),
 target AS (
-  SELECT DISTINCT a.id
+  SELECT a.id
   FROM assets a
-  JOIN task_scope ts ON (` + taskScopeAssetMatchPredicate + `
-  )
-  JOIN context_tasks ctx ON ctx.task_id=ts.task_id
+  WHERE $1=ANY(a.task_ids)
+    AND EXISTS (SELECT 1 FROM tasks WHERE id=$1 AND deleted_at IS NULL)
+    AND (NOT EXISTS (SELECT 1 FROM declared_scope)
+         OR EXISTS (SELECT 1 FROM declared_scope ts WHERE (` + taskScopeAssetMatchPredicate + `)))
 )`
 
 // ListTaskScopeWithSources returns the current task's scope followed by the

@@ -1,6 +1,8 @@
 package db
 
 import (
+	"context"
+	"database/sql"
 	"fmt"
 	"strconv"
 	"strings"
@@ -273,8 +275,9 @@ var fullTextCols = []string{
 }
 
 type whereBuilder struct {
-	args []any
-	base int // placeholders are numbered base+1, base+2, …; 0 = the usual $1, $2, …
+	scopeTaskID int64
+	args        []any
+	base        int // placeholders are numbered base+1, base+2, …; 0 = the usual $1, $2, …
 }
 
 func (b *whereBuilder) next(v any) string {
@@ -334,6 +337,9 @@ func (b *whereBuilder) buildLeaf(e Expr) (string, error) {
 		n, err := strconv.ParseInt(e.Value, 10, 64)
 		if err != nil {
 			return "", fmt.Errorf("task_id 需要整数值: %s", e.Value)
+		}
+		if b.scopeTaskID > 0 && b.scopeTaskID != n {
+			return "", fmt.Errorf("task_id 必须是当前任务")
 		}
 		switch e.Op {
 		case "=", "==":
@@ -583,61 +589,20 @@ func (s *AssetStore) QueryDSL(dsl, typ string, taskID int64, limit, offset int) 
 	return assets, nil
 }
 
-// QueryDSLInScope is QueryDSL restricted to assets that BELONG to taskID's (and its
-// direct source tasks') declared scope — membership, not literal value: a
-// root_domain scope returns every subdomain / service / endpoint under it. This is
-// the agent-facing list_assets path, so an agent queries the task's relevant assets
-// instead of the whole shared库. taskID<=0 (non-task contexts: Auto / pentest / chat)
-// has no scope to honor and falls back to the plain global QueryDSL. Rows carry the
-// same per-task source metadata as QueryByTask.
+// QueryDSLInScope applies the live task's asset association and declared scope
+// to the DSL and type filters. taskID<=0 retains the non-task lookup.
 func (s *AssetStore) QueryDSLInScope(dsl, typ string, taskID int64, limit, offset int) ([]*Asset, error) {
 	if taskID <= 0 {
 		return s.QueryDSL(dsl, typ, 0, limit, offset)
 	}
-	if limit <= 0 {
-		limit = 50
-	}
-	if offset < 0 {
-		offset = 0
-	}
-	node, err := ParseDSL(dsl)
-	if err != nil {
-		return nil, err
-	}
-	// $1 is reserved for taskID (scopeTargetCTE); DSL placeholders start at $2.
-	where, dslArgs, err := buildDSLWhereBase(node, 1)
-	if err != nil {
-		return nil, err
-	}
-	args := []any{taskID}
-	args = append(args, dslArgs...)
-	if typ != "" {
-		args = append(args, typ)
-		where += fmt.Sprintf(" AND type = $%d", len(args))
-	}
-	where += " AND id IN (SELECT id FROM target)"
-	args = append(args, limit, offset)
-	q := `WITH ` + scopeTargetCTE + ` ` + assetSelectCols + " WHERE " + where +
-		fmt.Sprintf(" ORDER BY last_seen DESC, id DESC LIMIT $%d OFFSET $%d", len(args)-1, len(args))
-	rows, err := s.db.Query(q, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	assets, err := scanAssets(rows)
-	if err != nil {
-		return nil, err
-	}
-	if err := s.hydrateTaskAssetSources(taskID, assets); err != nil {
-		return nil, err
-	}
-	return assets, nil
+	page, err := s.queryTaskAssetPage(s.opCtx(), taskID, AssetListQuery{
+		DSL: dsl, Type: typ, Limit: limit, Offset: offset,
+	}, false)
+	return page.Assets, err
 }
 
-// GetByIDsInScope is GetByIDs restricted to ids that BELONG to taskID's (and its
-// direct source tasks') declared scope, so an agent cannot reach out-of-scope
-// assets by id. taskID<=0 (non-task contexts) falls back to the global GetByIDs.
-// Out-of-scope ids are silently dropped from the result (not an error).
+// GetByIDsInScope applies the same task visibility as QueryDSLInScope and
+// silently drops IDs outside it. taskID<=0 retains the non-task lookup.
 func (s *AssetStore) GetByIDsInScope(taskID int64, ids []int64) ([]*Asset, error) {
 	if len(ids) > MaxAssetLookupIDs {
 		return nil, fmt.Errorf("ids 数量过多（最多 %d 个）", MaxAssetLookupIDs)
@@ -648,27 +613,133 @@ func (s *AssetStore) GetByIDsInScope(taskID int64, ids []int64) ([]*Asset, error
 	if len(ids) == 0 {
 		return nil, nil
 	}
-	args := make([]any, 0, len(ids)+1)
-	args = append(args, taskID) // $1 reserved for scopeTargetCTE
-	placeholders := make([]string, len(ids))
-	for i, id := range ids {
-		placeholders[i] = fmt.Sprintf("$%d", i+2)
-		args = append(args, id)
+	page, err := s.queryTaskAssetPage(s.opCtx(), taskID, AssetListQuery{IDs: ids}, false)
+	return page.Assets, err
+}
+
+// AssetListQuery selects assets by IDs, or by a paginated DSL and type filter.
+type AssetListQuery struct {
+	IDs    []int64
+	DSL    string
+	Type   string
+	Limit  int
+	Offset int
+}
+
+type AssetListPage struct {
+	Assets         []*Asset
+	EmptyReason    string
+	AvailableTypes map[string]int
+}
+
+// ListTaskAssets returns an empty-page diagnosis from the same snapshot as the
+// requested page. Its type counts describe only the task's visible inventory.
+func (s *AssetStore) ListTaskAssets(ctx context.Context, taskID int64, query AssetListQuery) (AssetListPage, error) {
+	if taskID <= 0 {
+		return AssetListPage{}, fmt.Errorf("资产查询需要有效的任务 ID")
 	}
-	q := `WITH ` + scopeTargetCTE + ` ` + assetSelectCols +
-		" WHERE id IN (" + strings.Join(placeholders, ",") + ")" +
-		" AND id IN (SELECT id FROM target) ORDER BY last_seen DESC, id DESC"
-	rows, err := s.db.Query(q, args...)
+	return s.queryTaskAssetPage(ctx, taskID, query, true)
+}
+
+func (s *AssetStore) queryTaskAssetPage(ctx context.Context, taskID int64, filter AssetListQuery, diagnose bool) (AssetListPage, error) {
+	args := []any{taskID}
+	var where string
+	if len(filter.IDs) > 0 {
+		if len(filter.IDs) > MaxAssetLookupIDs {
+			return AssetListPage{}, fmt.Errorf("ids 数量过多（最多 %d 个）", MaxAssetLookupIDs)
+		}
+		where = "id = ANY($2::bigint[])"
+		args = append(args, filter.IDs)
+		filter.Limit, filter.Offset = len(filter.IDs), 0
+	} else {
+		node, err := ParseDSL(filter.DSL)
+		if err != nil {
+			return AssetListPage{}, err
+		}
+		where = "TRUE"
+		if node != nil {
+			builder := &whereBuilder{base: 1, scopeTaskID: taskID}
+			where, err = builder.build(node)
+			if err != nil {
+				return AssetListPage{}, err
+			}
+			args = append(args, builder.args...)
+		}
+		if filter.Type != "" {
+			args = append(args, filter.Type)
+			where = fmt.Sprintf("(%s) AND type = $%d", where, len(args))
+		}
+		if filter.Limit <= 0 {
+			filter.Limit = 50
+		}
+		filter.Offset = max(filter.Offset, 0)
+	}
+	var tx *sql.Tx
+	query := s.db.QueryContext
+	if diagnose {
+		var err error
+		tx, err = s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
+		if err != nil {
+			return AssetListPage{}, err
+		}
+		defer tx.Rollback()
+		query = tx.QueryContext
+	}
+	from := " WHERE id IN (SELECT id FROM target) AND (" + where + ")"
+	pageArgs := append(args, filter.Limit, filter.Offset)
+	rows, err := query(ctx, "WITH "+taskAssetTargetCTE+" "+assetSelectCols+from+
+		fmt.Sprintf(" ORDER BY last_seen DESC, id DESC LIMIT $%d OFFSET $%d", len(args)+1, len(args)+2), pageArgs...)
 	if err != nil {
-		return nil, err
+		return AssetListPage{}, err
 	}
-	defer rows.Close()
 	assets, err := scanAssets(rows)
+	rows.Close()
 	if err != nil {
-		return nil, err
+		return AssetListPage{}, err
+	}
+	page := AssetListPage{Assets: assets}
+	if tx != nil {
+		if len(assets) == 0 {
+			page, err = diagnoseEmptyTaskAssetPage(ctx, tx, taskID, from, args, filter.Offset)
+			if err != nil {
+				return AssetListPage{}, err
+			}
+		}
+		if err := tx.Commit(); err != nil {
+			return AssetListPage{}, err
+		}
+	}
+	for _, asset := range assets {
+		asset.TaskIDs = []int64{taskID}
 	}
 	if err := s.hydrateTaskAssetSources(taskID, assets); err != nil {
-		return nil, err
+		return AssetListPage{}, err
 	}
-	return assets, nil
+	return page, nil
+}
+
+func diagnoseEmptyTaskAssetPage(ctx context.Context, tx *sql.Tx, taskID int64, from string, args []any, offset int) (AssetListPage, error) {
+	if offset > 0 {
+		var hasMatch bool
+		if err := tx.QueryRowContext(ctx, "WITH "+taskAssetTargetCTE+" SELECT EXISTS (SELECT 1 FROM assets"+from+")", args...).Scan(&hasMatch); err != nil {
+			return AssetListPage{}, err
+		}
+		if hasMatch {
+			return AssetListPage{EmptyReason: "page_empty"}, nil
+		}
+	}
+	rows, err := tx.QueryContext(ctx, "WITH "+taskAssetTargetCTE+
+		" SELECT type, count(*) FROM assets WHERE id IN (SELECT id FROM target) GROUP BY type", taskID)
+	if err != nil {
+		return AssetListPage{}, err
+	}
+	defer rows.Close()
+	counts, err := scanTypeCounts(rows)
+	if err != nil {
+		return AssetListPage{}, err
+	}
+	if len(counts) == 0 {
+		return AssetListPage{}, nil
+	}
+	return AssetListPage{EmptyReason: "no_match", AvailableTypes: counts}, nil
 }

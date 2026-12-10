@@ -4,6 +4,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/Autumn-27/artex/agent"
@@ -74,7 +75,7 @@ func TestLegacyDefaultHashesFrozenBeforeEdits(t *testing.T) {
 		}
 
 		if !stage1AModifiedTools[key] {
-			if !slices.Contains(descHashes, curDescHash) {
+			if key != "list_assets" && !slices.Contains(descHashes, curDescHash) {
 				t.Errorf("unmodified tool %q desc hash %s missing from legacyDefaultToolHashes", key, curDescHash)
 			}
 			if !slices.Contains(schemaHashes, curSchemaHash) {
@@ -97,4 +98,54 @@ func TestLegacyDefaultHashesFrozenBeforeEdits(t *testing.T) {
 		}
 	}
 	assertHexSHA256List(t, "legacyDefaultPromptHashes", "reporter", legacyDefaultPromptHashes["reporter"])
+}
+
+func TestLegacyDefaultHashesUpgradeListAssetsFromStage1(t *testing.T) {
+	for _, seed := range agent.BuiltinToolSeeds() {
+		if seed.Key != "list_assets" {
+			continue
+		}
+		old := strings.Replace(seed.Desc,
+			"任务内仅查询已关联本任务的资产，有声明范围时再按本任务范围限制。",
+			"只返回【本任务及直接关联任务】测试范围内的资产。", 1)
+		if old == seed.Desc || db.CanonicalTextSHA256(old) != stage3AListAssetsPreviousDescHash {
+			t.Fatal("list_assets fixture differs from pre-Stage-3A default")
+		}
+		schema, err := json.Marshal(seed.Schema)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if hash, ok := db.CanonicalJSONSHA256(schema); !ok || hash != stage3AListAssetsPreviousSchemaHash {
+			t.Fatal("list_assets schema differs from pre-Stage-3A default")
+		}
+
+		for _, tc := range []struct{ name, before, after string }{
+			{"default", old, seed.Desc},
+			{"custom", "custom list assets", "custom list assets"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				pg := openSQLiteCatalogDB(t)
+				if err := pg.SetSetting("tool_schema_refresh_v8_stage1_cas", "true"); err != nil {
+					t.Fatal(err)
+				}
+				if err := pg.SeedTool(seed.Key, tc.before, schema, json.RawMessage(`["worker"]`)); err != nil {
+					t.Fatal(err)
+				}
+				srv := &Server{m: &Manager{pg: pg}}
+				srv.refreshBuiltinToolSchemas()
+				tool, err := pg.GetTool(seed.Key)
+				if err != nil || tool == nil {
+					t.Fatalf("GetTool(list_assets): %v", err)
+				}
+				if tool.Description != tc.after || !slices.Equal(tool.Agents, []string{"worker"}) {
+					t.Fatalf("unexpected migrated list_assets: description=%q, agents=%v", tool.Description, tool.Agents)
+				}
+				if value, _, err := pg.GetSetting("tool_list_assets_scope_stage3_cas"); err != nil || value != "true" {
+					t.Fatalf("Stage 3 migration flag = %q, err=%v", value, err)
+				}
+			})
+		}
+		return
+	}
+	t.Fatal("list_assets missing from builtin catalog")
 }

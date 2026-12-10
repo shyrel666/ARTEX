@@ -32,7 +32,7 @@ func callReadJSON(t *testing.T, tool actool.CoreTool, input string) any {
 	return out
 }
 
-func TestGraphOverviewExpandsAssociatedCompanyScope(t *testing.T) {
+func TestGraphOverviewCountsAssociatedCompanyScope(t *testing.T) {
 	d := testDB(t)
 	t.Cleanup(func() { checkBlackboardCleanup(t, d.Close()) })
 
@@ -92,26 +92,26 @@ func TestGraphOverviewExpandsAssociatedCompanyScope(t *testing.T) {
 	if !ok {
 		t.Fatalf("coverage missing: %#v", overview["coverage"])
 	}
-	scopeRows, ok := coverage["scope"].([]map[string]any)
-	if !ok || len(scopeRows) != 1 {
-		t.Fatalf("task scope missing: %#v", coverage["scope"])
+	if coverage["denominator"] != 1 || coverage["tested"] != 0 {
+		t.Fatalf("company asset coverage missing: %#v", coverage)
 	}
-	companyScope, ok := scopeRows[0]["company_scope"].([]map[string]any)
-	if !ok || len(companyScope) != len(inputs) {
-		t.Fatalf("company scope not expanded: %#v", scopeRows[0])
+	scopeRows, err := assets.ListTaskScope(task.ID)
+	if err != nil || len(scopeRows) != 1 || scopeRows[0].Kind != "company" ||
+		scopeRows[0].CompanyID == nil || *scopeRows[0].CompanyID != companyID {
+		t.Fatalf("task company scope=%+v err=%v", scopeRows, err)
+	}
+	companyScope, err := companies.GetScope(companyID)
+	if err != nil || len(companyScope) != len(inputs) {
+		t.Fatalf("company scope=%+v err=%v", companyScope, err)
 	}
 	kinds := make(map[string]string, len(companyScope))
 	for _, rule := range companyScope {
-		kinds[fmt.Sprint(rule["kind"])] = fmt.Sprint(rule["value"])
+		kinds[rule.Kind] = rule.Raw
 	}
 	for _, input := range inputs {
 		if kinds[input.Kind] != input.Value {
 			t.Errorf("scope %s=%q want %q", input.Kind, kinds[input.Kind], input.Value)
 		}
-	}
-	keywords, ok := scopeRows[0]["company_keywords"].([]string)
-	if !ok || len(keywords) != 1 || keywords[0] != keyword {
-		t.Fatalf("company keywords missing: %#v", scopeRows[0]["company_keywords"])
 	}
 	if hc, _ := coverage["host_count"].(int); hc < 1 {
 		t.Fatalf("company asset host not counted in agent context: %#v", coverage["host_count"])

@@ -8,6 +8,13 @@ package server
 // historical hashes only, so existing databases running unedited older defaults are
 // safely recognized and upgraded while user-customized prose is never clobbered.
 
+// Pre-Stage-3A HEAD (6f9e4f27) still has the original list_assets description
+// and schema. Keep those same canonical hashes in the migration chain.
+const (
+	stage3AListAssetsPreviousDescHash   = "cf302317a50c3f326e7eaefcd0d7f038bac04424d84cf3deeeb602198aa11aff"
+	stage3AListAssetsPreviousSchemaHash = "2bf157a188a490e31ac4d281813b9663b942c7e96d9db247fb87e96ebbd7db71"
+)
+
 var legacyDefaultToolHashes = map[string][]string{
 	"add_company_scope":         {"c460db4b5834fb3c22d27937a2b87902cd9eaf4246e53e7e44a4081c5d6243f0"},
 	"add_hint":                  {"629c6494669d5d5b53b951c70c949833dc1a885e91c85469caa6a9527b9ca61e"},
@@ -30,7 +37,7 @@ var legacyDefaultToolHashes = map[string][]string{
 	"graph_overview":            {"541280dbe0192fe121e79d956d9bc41553fa2b317a344cf635ee602aa196ada3"},
 	"insert_assets":             {"c377ce43215f3b6b573b21e301b27180e62a0cc2a480f7b41d54f61692167dbd"},
 	"kill_work":                 {"34036c67e6fa85c1abe66fb5983e390c97acc525b499d6cad20e907877002db9"},
-	"list_assets":               {"cf302317a50c3f326e7eaefcd0d7f038bac04424d84cf3deeeb602198aa11aff"},
+	"list_assets":               {stage3AListAssetsPreviousDescHash},
 	"list_companies":            {"100d9924f89e3c50313af8296dafbc16d802733995f32f09cb24709276d2d9a3"},
 	"list_facts":                {"367be32e153ea77e11ab5d4fdc25b8e2a1a7b733cc8e4bbe20df592c322283e0"},
 	"list_findings":             {"1e25104858ba614987dee500ff60d67e1fe837910f38ea750d9e2d2e8312bc15"},
@@ -85,7 +92,7 @@ var legacyDefaultToolSchemaHashes = map[string][]string{
 	"graph_overview":            {"efddc7bd8bbcef73a14eb1ace1ffdaec81e518ef1e13c1e9271d0b8acb694a49"},
 	"insert_assets":             {"8af3162953a7fecccadaa4591aeada0a7378e365f869977819f7baa49da352a8"},
 	"kill_work":                 {"5b3c16008cf2f3b78d7ba2b858ecfaf0ed3623108f9e7de80a5c284c876eedff"},
-	"list_assets":               {"2bf157a188a490e31ac4d281813b9663b942c7e96d9db247fb87e96ebbd7db71"},
+	"list_assets":               {stage3AListAssetsPreviousSchemaHash},
 	"list_companies":            {"989193dca6a1b0098cf897b6a0dd1461927981c03a383287c52f2a49cdcd80f4"},
 	"list_facts":                {"fd95769c695eb8bbd5412720e745503c7412314865f99e6117e441536b194aed"},
 	"list_findings":             {"efddc7bd8bbcef73a14eb1ace1ffdaec81e518ef1e13c1e9271d0b8acb694a49"},
