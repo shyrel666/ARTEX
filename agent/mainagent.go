@@ -126,6 +126,11 @@ func mainAgentSystemCtx(ctx context.Context, goal, dataDir, workDir string) stri
 // text / result) so the main-agent session shows its work — exactly like the
 // worker/planner sessions — not just the final answer.
 func (m *MainAgent) Chat(ctx context.Context, taskID int64, mainSeg int, as *db.AssetStore, ts *db.ExplorationStore, goal, message string, hooks harness.HookRunner, emit func(db.Activity), notify, resume func(), notifyGoal, notifyHint func([]string)) (string, error) {
+	sessionID := fmt.Sprintf("exp%d-main", explorationID(ts))
+	if mainSeg > 0 {
+		sessionID = fmt.Sprintf("exp%d-main-s%d", explorationID(ts), mainSeg)
+	}
+	ctx = transcript.WithSessionID(ctx, sessionID)
 	if m.hooks != nil {
 		ctx = WithHooks(ctx, m.hooks)
 	}
@@ -155,6 +160,9 @@ func (m *MainAgent) Chat(ctx context.Context, taskID int64, mainSeg int, as *db.
 	ctx = WithRunInfo(ctx, RunInfo{TaskID: taskID, ExplorationID: explorationID(ts)})
 	tools, def, cleanup := AugmentTools(ctx, "mainagent", base)
 	defer cleanup()
+	if !m.strictScope {
+		tools = appendGuardedWebFetch(tools, m.proxyAddr, m.proxyCACert)
+	}
 	// 本任务的工作目录 <workDir>/tasks/<taskID>，先建好。
 	mainDir := ensureRunDir(m.workDir, taskID, 0)
 	ctx = intercept.WithReviewWorkingDirectory(ctx, mainDir)
@@ -174,7 +182,7 @@ func (m *MainAgent) Chat(ctx context.Context, taskID int64, mainSeg int, as *db.
 		UnlockSet:       def.Unlock,
 		PermissionMode:  permission.ModeBypass,
 		Hooks:           hooks,
-		EnableWebFetch:  !m.strictScope, // 严格模式下禁用 WebFetch
+		EnableWebFetch:  false, // 非严格模式已显式构造 WebFetch 并入 opts.Tools 受 guardedTool 接管
 		WebFetchProxy:   m.proxyAddr,
 		WebFetchCACert:  m.proxyCACert,
 		// 联网搜索(可选)；严格模式下默认关闭。
@@ -204,18 +212,13 @@ func (m *MainAgent) Chat(ctx context.Context, taskID int64, mainSeg int, as *db.
 		opts.Transcript = m.tx
 		// Segment 0 keeps the legacy "exp%d-main" name so existing transcripts still
 		// load; each new session (seg>=1) gets its own file for a clean context.
-		opts.SessionID = fmt.Sprintf("exp%d-main", ts.ID())
-		if mainSeg > 0 {
-			opts.SessionID = fmt.Sprintf("exp%d-main-s%d", ts.ID(), mainSeg)
-		}
+		opts.SessionID = sessionID
 	}
 	// 实验功能:开启后由 noa 接管上下文压缩(归档集中在 <workDir>/noa/<SessionID> 下,持久)。
 	// session id 与 transcript 同规则(分段感知),使归档与恢复对齐。
-	noaSession := fmt.Sprintf("exp%d-main", ts.ID())
-	if mainSeg > 0 {
-		noaSession = fmt.Sprintf("exp%d-main-s%d", ts.ID(), mainSeg)
-	}
+	noaSession := sessionID
 	enableNoa(&opts, m.noaEnabledFn, m.workDir, noaSession, noaWarn(noaSession))
+	applyBatchCompactor(&opts)
 	ctx = attachSideCapture(ctx, &opts)
 	ctx = intercept.WithToolSchemas(ctx, opts.Tools)
 	s, tracker := newTrackedSession(opts)

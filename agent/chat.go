@@ -110,6 +110,7 @@ type chatVars struct{ DataDir, Now string }
 // tool_use / tool_result / text / result), tagged with the agent key as the
 // worker lane.
 func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message string, maxTurns int, maxDuration time.Duration, webSearch bool, emit func(db.Activity)) (string, error) {
+	ctx = transcript.WithSessionID(ctx, sessionID)
 	if c.hooks != nil {
 		ctx = WithHooks(ctx, c.hooks)
 	}
@@ -132,6 +133,7 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 	ctx = WithRunInfo(ctx, RunInfo{SessionID: sessionID})
 	tools, def, cleanup := AugmentTools(ctx, agentKey, base)
 	defer cleanup()
+	tools = appendGuardedWebFetch(tools, c.proxyAddr, c.proxyCACert)
 
 	system, boundary := deferredSystem(chatSystemCtx(ctx, agentKey, c.workDir, sessionWorkDir), def)
 	opts := agentcore.Options{
@@ -142,7 +144,7 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 		DeferredTools:   def.Deferred,
 		UnlockSet:       def.Unlock,
 		PermissionMode:  permission.ModeBypass,
-		EnableWebFetch:  true, // 走记录代理留痕；载入代理 CA 验证 MITM 重签的 HTTPS 证书
+		EnableWebFetch:  false, // 已显式构造 WebFetch 并入 opts.Tools 受 guardedTool 接管
 		WebFetchProxy:   c.proxyAddr,
 		WebFetchCACert:  c.proxyCACert,
 		// 联网搜索(可选)。ddgs 无需 key；brave-free 需 BraveKey；tavily 需 TavilyKey。
@@ -179,6 +181,7 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 	}
 	// 实验功能:开启后由 noa 接管上下文压缩(归档集中在 <workDir>/noa/<SessionID> 下,持久)。
 	enableNoa(&opts, c.noaEnabledFn, c.workDir, "chat-"+sessionID, noaWarn("chat-"+sessionID))
+	applyBatchCompactor(&opts)
 	ctx = attachSideCapture(ctx, &opts)
 	ctx = intercept.WithToolSchemas(ctx, opts.Tools)
 	s, tracker := newTrackedSession(opts)

@@ -14,7 +14,11 @@ import (
 	"time"
 
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/llmrec"
+	"github.com/Autumn-27/norma/agentcore"
+	"github.com/Autumn-27/norma/compaction"
 	"github.com/Autumn-27/norma/llm"
+	"github.com/Autumn-27/norma/permission"
 )
 
 type digestTestProvider func(context.Context) error
@@ -685,4 +689,326 @@ func TestDigestCompatibleHandlesActiveAndSupersededDigests(t *testing.T) {
 			t.Fatal("accepted partially decoded member IDs")
 		}
 	})
+}
+
+func makeBatchToolExchange(id, name, inputJSON, output string) []llm.Message {
+	return []llm.Message{
+		{
+			Role: llm.RoleAssistant,
+			Content: []llm.ContentBlock{{
+				Type:  llm.BlockToolUse,
+				ID:    id,
+				Name:  name,
+				Input: json.RawMessage(inputJSON),
+			}},
+		},
+		{
+			Role: llm.RoleUser,
+			Content: []llm.ContentBlock{
+				llm.ToolResultText(id, output, false),
+			},
+		},
+	}
+}
+
+func snapshotMessagesJSON(t *testing.T, msgs []llm.Message) string {
+	t.Helper()
+	b, err := json.Marshal(msgs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
+func TestBatchCompactorHysteresis24KZeroPrematureSlidingWindow(t *testing.T) {
+	summaryCalls := 0
+	bc := newArtexBatchCompactorWithSummarizer(compaction.Config{ContextWindow: 200000}, func(ctx context.Context, _ []llm.Message) (string, error) {
+		summaryCalls++
+		return "<summary>should not summarize below autoThreshold</summary>", nil
+	})
+
+	// Seed conversation with non-compactable context (~90K tokens = 360,000 chars) so
+	// total tokens sit around ~125K (> 60% of 200K = 115,200 microThreshold where
+	// norma's native sliding-window MicroCompact would otherwise fire every turn!).
+	msgs := []llm.Message{
+		llm.UserText(strings.Repeat("B", 360000)),
+	}
+
+	// Add 3 older compactable tool calls (~6,000 tokens = 24,000 chars each -> 18,000 pending tokens < 24,000)
+	// plus keepRecent=4 recent tool calls (~2,000 tokens = 8,000 chars each).
+	spilledPath := `D:\Pycharm Project\ARTEX\work\tasks\1\i5\cmd-output\output-170000-1.txt`
+	msgs = append(msgs, makeBatchToolExchange(
+		"old_1", "Bash", `{"command":"nmap -sV 10.10.10.5"}`,
+		strings.Repeat("N", 24000)+"\n\n... <persisted-output>[Output too large: full 65000 bytes / 900 lines.Full output saved to  "+spilledPath+" </persisted-output>",
+	)...)
+	msgs = append(msgs, makeBatchToolExchange(
+		"old_2", "traffic_get", `{"id":"tr_88","section":"resp","offset":0}`,
+		strings.Repeat("T", 24000),
+	)...)
+	msgs = append(msgs, makeBatchToolExchange(
+		"old_3", "ExecuteExtraTool", `{"tool_name":"mcp__jadx__decompile","params":{"cls":"a.b.C"}}`,
+		strings.Repeat("J", 24000),
+	)...)
+	for i := 1; i <= batchKeepRecent; i++ {
+		msgs = append(msgs, makeBatchToolExchange(
+			fmt.Sprintf("recent_%d", i),
+			"node_detail",
+			fmt.Sprintf(`{"id":%d}`, 100+i),
+			strings.Repeat("R", 8000),
+		)...)
+	}
+
+	// Pending pool outside keepRecent=4 is ~18,000 tokens (< 24,000), while total
+	// context (~154K scaled / lastInputTokens=125,000) is well above 60% (115,200).
+	// Pre() MUST perform 0 mutations (inner sliding-window MicroCompact must NOT run).
+	beforeSnap := snapshotMessagesJSON(t, msgs)
+	outBelow := bc.Pre(t.Context(), msgs, 125000)
+	if afterSnap := snapshotMessagesJSON(t, outBelow); afterSnap != beforeSnap {
+		t.Fatalf("Pre() mutated history while pending pool < 24K tokens (even at 125K > 60%% window)")
+	}
+	if summaryCalls != 0 {
+		t.Fatalf("unexpected summary calls = %d", summaryCalls)
+	}
+
+	// Push 3 more compactable tool calls into the tail so recent_1..recent_3 (6,000 tokens)
+	// slide into the older pool alongside old_1..old_3 (18,000 tokens) => >= 24,000 pending tokens!
+	msgs = append(msgs, makeBatchToolExchange(
+		"recent_5", "get_worker_trace", `{"intent_id":42,"query":"eyJ"}`, strings.Repeat("W", 20000),
+	)...)
+	msgs = append(msgs, makeBatchToolExchange(
+		"recent_6", "list_findings", `{"severity":"high"}`, strings.Repeat("F", 20000),
+	)...)
+	msgs = append(msgs, makeBatchToolExchange(
+		"recent_7", "list_assets", `{"type":"endpoint","domain":"example.com"}`, strings.Repeat("A", 8000),
+	)...)
+
+	outCleared := bc.Pre(t.Context(), msgs, 135000)
+	// Verify all 6 older compactable results were batch-archived in ONE pass,
+	// preserving <persisted-output> path (with spaces!) and key input handles,
+	// while the 4 most recent (recent_4..recent_7) remain 100% untouched.
+	archivedByID := map[string]string{}
+	for _, m := range outCleared {
+		for _, b := range m.Content {
+			if b.Type == llm.BlockToolResult {
+				archivedByID[b.ToolUseID] = blocksText(b.Content)
+			}
+		}
+	}
+	for _, oldID := range []string{"old_1", "old_2", "old_3", "recent_1", "recent_2", "recent_3"} {
+		txt := archivedByID[oldID]
+		if !strings.HasPrefix(txt, batchArchivedPrefix) {
+			t.Fatalf("%s expected batch archive handle, got prefix: %.120q", oldID, txt)
+		}
+		if strings.Contains(txt, "\n") {
+			t.Fatalf("%s archive handle must be strictly 1 line, got:\n%s", oldID, txt)
+		}
+	}
+	if !strings.Contains(archivedByID["old_1"], spilledPath) || !strings.Contains(archivedByID["old_1"], "nmap -sV 10.10.10.5") {
+		t.Fatalf("old_1 handle lost persisted-output path or command key arg: %s", archivedByID["old_1"])
+	}
+	if !strings.Contains(archivedByID["old_2"], `"tr_88"`) || !strings.Contains(archivedByID["old_2"], `"resp"`) {
+		t.Fatalf("old_2 traffic_get handle lost key input args: %s", archivedByID["old_2"])
+	}
+	if !strings.Contains(archivedByID["old_3"], `"mcp__jadx__decompile"`) {
+		t.Fatalf("old_3 ExecuteExtraTool handle lost tool_name: %s", archivedByID["old_3"])
+	}
+	for _, keptID := range []string{"recent_4", "recent_5", "recent_6", "recent_7"} {
+		if strings.HasPrefix(archivedByID[keptID], batchArchivedPrefix) || strings.Contains(archivedByID[keptID], "cleared") {
+			t.Fatalf("kept recent result %s must remain intact, got: %.120q", keptID, archivedByID[keptID])
+		}
+	}
+
+	// Next turn with no new 24K buildup -> 0 further rewrites (idempotent stability).
+	snapAfterBatch := snapshotMessagesJSON(t, outCleared)
+	outNext := bc.Pre(t.Context(), outCleared, 95000)
+	if snapshotMessagesJSON(t, outNext) != snapAfterBatch {
+		t.Fatal("subsequent turn below 24K pending pool must perform 0 rewrites")
+	}
+}
+
+type mockReactiveCompactionProvider struct {
+	calls          int
+	summaryReasons []string
+	failFirst413   bool
+}
+
+func (p *mockReactiveCompactionProvider) Stream(ctx context.Context, req llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
+	return func(yield func(llm.StreamEvent, error) bool) {
+		msg, stop, usage, err := p.Complete(ctx, req)
+		if err != nil {
+			yield(llm.StreamEvent{}, err)
+			return
+		}
+		yield(llm.StreamEvent{Type: llm.SEMessageStart, Usage: llm.Usage{InputTokens: usage.InputTokens}}, nil)
+		yield(llm.StreamEvent{Type: llm.SETextDelta, Text: msg.Text()}, nil)
+		yield(llm.StreamEvent{Type: llm.SEMessageDelta, StopReason: stop, Usage: llm.Usage{OutputTokens: usage.OutputTokens}}, nil)
+		yield(llm.StreamEvent{Type: llm.SEMessageStop}, nil)
+	}
+}
+
+func (p *mockReactiveCompactionProvider) Complete(ctx context.Context, req llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
+	p.calls++
+	if req.Thinking == "disabled" {
+		p.summaryReasons = append(p.summaryReasons, llmrec.CallReasonFrom(ctx))
+		return llm.Message{
+			Role:    llm.RoleAssistant,
+			Content: []llm.ContentBlock{llm.TextBlock("<analysis>ok</analysis><summary>condensed context preserving findings</summary>")},
+		}, "end_turn", llm.Usage{InputTokens: 500, OutputTokens: 60}, nil
+	}
+	if p.failFirst413 {
+		p.failFirst413 = false
+		return llm.Message{}, "", llm.Usage{}, errors.New("anthropic: status 413: prompt is too long: 210000 tokens > 200000 maximum")
+	}
+	return llm.Message{
+		Role:    llm.RoleAssistant,
+		Content: []llm.ContentBlock{llm.TextBlock("recovered after compaction")},
+	}, "end_turn", llm.Usage{InputTokens: 1200, OutputTokens: 20}, nil
+}
+
+func TestBatchCompactorDelegatesAutoCompactReactive413AndReinjectSkills(t *testing.T) {
+	// 1. Proactive AutoCompact when total tokens remain >= autoThreshold, verifying
+	// compact_boundary insertion, reinjectSkills verbatim preservation, and call_reason="auto_compact_summary".
+	provAuto := &mockReactiveCompactionProvider{}
+	bcAuto := newArtexBatchCompactor(compaction.Config{ContextWindow: 32000, MaxOutputTokens: 4000, KeepRecent: 4}, provAuto, 4000, true)
+
+	skillMsg := llm.SkillInvocationMessage("app-static-audit", "/skills/app-static-audit", "MANDATORY SOP: run triage_package.py first")
+	var msgs []llm.Message
+	msgs = append(msgs, llm.UserText("audit target apk"))
+	msgs = append(msgs, skillMsg)
+	for i := 0; i < 10; i++ {
+		msgs = append(msgs,
+			llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock(fmt.Sprintf("step %d: %s", i, strings.Repeat("X", 9000)))}},
+			llm.UserText(fmt.Sprintf("continue %d: %s", i, strings.Repeat("Y", 3000))),
+		)
+	}
+
+	compacted := bcAuto.Pre(t.Context(), msgs, 0)
+	bIdx := llm.LastBoundaryIndex(compacted)
+	if bIdx < 0 {
+		t.Fatal("expected AutoCompact to insert a compact_boundary when above autoThreshold")
+	}
+	meta, ok := llm.ParseBoundaryMeta(compacted[bIdx])
+	if !ok || meta.Trigger != "auto" {
+		t.Fatalf("boundary meta = %+v (ok=%v), want trigger=auto", meta, ok)
+	}
+	if !slices.Contains(meta.ActiveSkills, "app-static-audit") {
+		t.Fatalf("expected app-static-audit in ActiveSkills, got %+v", meta.ActiveSkills)
+	}
+	apiMsgs := llm.MessagesForAPI(compacted)
+	foundReinjectedSkill := false
+	for _, m := range apiMsgs {
+		if strings.Contains(m.Text(), "MANDATORY SOP: run triage_package.py first") {
+			foundReinjectedSkill = true
+			break
+		}
+	}
+	if !foundReinjectedSkill {
+		t.Fatal("reinjectSkills failed to preserve invoked skill after AutoCompact boundary")
+	}
+	if len(provAuto.summaryReasons) != 1 || provAuto.summaryReasons[0] != "auto_compact_summary" {
+		t.Fatalf("AutoCompact summary call_reason = %v, want [auto_compact_summary]", provAuto.summaryReasons)
+	}
+
+	// 2. Reactive 413 recovery inside a real agentcore.Session loop!
+	prov413 := &mockReactiveCompactionProvider{failFirst413: true}
+	opts := agentcore.Options{
+		Provider:               prov413,
+		SystemPrompt:           []string{"test reactive 413"},
+		PermissionMode:         permission.ModeBypass,
+		DisableBackgroundTasks: true,
+		NonStreaming:           true,
+		Compaction:             compactionConfig(200000),
+	}
+	applyBatchCompactor(&opts)
+	if opts.Compaction != nil {
+		t.Fatal("applyBatchCompactor must set opts.Compaction = nil")
+	}
+	if _, ok := opts.Compactor.(*artexBatchCompactor); !ok {
+		t.Fatalf("opts.Compactor = %T, want *artexBatchCompactor", opts.Compactor)
+	}
+
+	sess := agentcore.NewSession(opts)
+	defer sess.Close()
+	prov413.failFirst413 = false
+	for i := 0; i < 6; i++ {
+		for _, err := range sess.Prompt(t.Context(), fmt.Sprintf("preload turn %d %s", i, strings.Repeat("P", 400))) {
+			if err != nil {
+				t.Fatalf("preload %d: %v", i, err)
+			}
+		}
+	}
+	prov413.failFirst413 = true
+	var finalText string
+	for ev, err := range sess.Prompt(t.Context(), "trigger 413 reactive recovery") {
+		if err != nil {
+			t.Fatalf("413 reactive prompt failed: %v", err)
+		}
+		if ev.Terminal != nil {
+			finalText = ev.Terminal.Text
+		}
+	}
+	if finalText != "recovered after compaction" {
+		t.Fatalf("finalText = %q, want 'recovered after compaction'", finalText)
+	}
+	rIdx := llm.LastBoundaryIndex(sess.Messages())
+	if rIdx < 0 {
+		t.Fatal("expected Reactive 413 recovery to insert a compact_boundary")
+	}
+	rMeta, _ := llm.ParseBoundaryMeta(sess.Messages()[rIdx])
+	if rMeta.Trigger != "reactive" {
+		t.Fatalf("reactive boundary trigger = %q, want reactive", rMeta.Trigger)
+	}
+	if len(prov413.summaryReasons) == 0 || prov413.summaryReasons[len(prov413.summaryReasons)-1] != "auto_compact_summary" {
+		t.Fatalf("Reactive summary call_reason = %v, want auto_compact_summary", prov413.summaryReasons)
+	}
+}
+
+func TestBatchCompactorCoexistsWithEnableNoa(t *testing.T) {
+	workDir := t.TempDir()
+	prov := &mockReactiveCompactionProvider{}
+
+	// Case 1: noa disabled -> artexBatchCompactor installed, opts.Compaction cleared, 0 agentcore warnings.
+	var warnsOff []string
+	optsOff := agentcore.Options{
+		Provider:               prov,
+		Compaction:             compactionConfig(128000),
+		DisableBackgroundTasks: true,
+		OnWarn:                 func(msg string) { warnsOff = append(warnsOff, msg) },
+	}
+	applyWorkerSystemPromptAndNoa(&optsOff, "static worker role", DeferredInfo{}, "dynamic intent", func() bool { return false }, workDir, "exp1-worker-i1")
+	if optsOff.Compaction != nil {
+		t.Fatal("noa disabled: opts.Compaction must be nil after applyBatchCompactor")
+	}
+	if _, ok := optsOff.Compactor.(*artexBatchCompactor); !ok {
+		t.Fatalf("noa disabled: opts.Compactor = %T, want *artexBatchCompactor", optsOff.Compactor)
+	}
+	sOff := agentcore.NewSession(optsOff)
+	_ = sOff.Close()
+	if len(warnsOff) != 0 {
+		t.Fatalf("noa disabled produced unexpected warnings: %v", warnsOff)
+	}
+
+	// Case 2: noa enabled -> enableNoa owns opts.Compactor, applyBatchCompactor does not override it, 0 warnings.
+	var warnsOn []string
+	optsOn := agentcore.Options{
+		Provider:               prov,
+		Compaction:             compactionConfig(128000),
+		DisableBackgroundTasks: true,
+		OnWarn:                 func(msg string) { warnsOn = append(warnsOn, msg) },
+	}
+	applyWorkerSystemPromptAndNoa(&optsOn, "static worker role", DeferredInfo{}, "dynamic intent", func() bool { return true }, workDir, "exp1-worker-i2")
+	if optsOn.Compaction != nil {
+		t.Fatal("noa enabled: opts.Compaction must be nil")
+	}
+	if optsOn.Compactor == nil {
+		t.Fatal("noa enabled: opts.Compactor must be non-nil")
+	}
+	if _, isBatch := optsOn.Compactor.(*artexBatchCompactor); isBatch {
+		t.Fatal("noa enabled: artexBatchCompactor must NOT override noa's Compactor")
+	}
+	sOn := agentcore.NewSession(optsOn)
+	_ = sOn.Close()
+	if len(warnsOn) != 0 {
+		t.Fatalf("noa enabled produced unexpected warnings: %v", warnsOn)
+	}
 }

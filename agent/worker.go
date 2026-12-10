@@ -410,6 +410,7 @@ func applyWorkerSystemPromptAndNoa(
 	staticSys, _ := deferredSystem(staticRole, def)
 	opts.SystemPrompt = staticSys
 	enableNoa(opts, noaEnabledFn, workDir, noaSession, noaWarn(noaSession))
+	applyBatchCompactor(opts)
 	staticBoundary := len(opts.SystemPrompt) + len(opts.AppendSystemPrompt)
 	if trimmed := strings.TrimSpace(dynamicTail); trimmed != "" {
 		opts.AppendSystemPrompt = append(opts.AppendSystemPrompt, trimmed)
@@ -439,6 +440,8 @@ func (w *Worker) ExecuteWithMessage(ctx context.Context, name string, taskID int
 }
 
 func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.AssetStore, ts *db.ExplorationStore, intent *db.Node, hooks harness.HookRunner, emit func(db.Activity), enr EnrichTrigger, notifyFinding func(int64, string), requestID, message string) (harness.TerminalReason, WriteCounts, error) {
+	sessionID := WorkerSessionID(explorationID(ts), intent.ID)
+	ctx = transcript.WithSessionID(ctx, sessionID)
 	if w.hooks != nil {
 		ctx = WithHooks(ctx, w.hooks)
 	}
@@ -471,6 +474,9 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	ctx = WithRunInfo(ctx, RunInfo{TaskID: taskID, ExplorationID: explorationID(ts), IntentID: intent.ID})
 	tools, def, cleanup := AugmentTools(ctx, "worker", base)
 	defer cleanup()
+	if !w.strictScope {
+		tools = appendGuardedWebFetch(tools, w.proxyAddr, w.proxyCACert)
+	}
 
 	// 意图是 worker 的【唯一职责、贯穿整个 run 的不变量】→ 连同启动指令、意图锚定的目标资产
 	// 原始数据一起放进 system prompt：system 每次 run 都重新拼一遍、绝不会被 compaction 压掉，
@@ -528,8 +534,9 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		DeferredTools:  def.Deferred,
 		UnlockSet:      def.Unlock,
 		PermissionMode: permission.ModeBypass,
-		// WebFetch 走记录代理，其 HTTP 与 curl 一样被留痕；严格模式下禁用以阻断 proxyconnect 直连回退。
-		EnableWebFetch: !w.strictScope,
+		// WebFetch 走记录代理，其 HTTP 与 curl 一样被留痕；非严格模式下显式构造并入 opts.Tools
+		// 统一经 guardedTool / smartCapture 接管（严格模式下禁用以阻断 proxyconnect 直连回退）。
+		EnableWebFetch: false,
 		WebFetchProxy:  w.proxyAddr,
 		WebFetchCACert: w.proxyCACert,
 		// 联网搜索(可选)；严格模式下默认关闭。
@@ -566,7 +573,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	}
 	if w.tx != nil { // persist raw LLM conversation; one file per worked intent
 		opts.Transcript = w.tx
-		opts.SessionID = WorkerSessionID(ts.ID(), intent.ID)
+		opts.SessionID = sessionID
 	}
 	intentID := intent.ID
 	emitWrap := func(r db.Activity) {
@@ -583,7 +590,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	}
 
 	// 先挂载静态 SystemPrompt 并执行 enableNoa，再后置锁定 DynamicBoundary、追加动态意图段。
-	noaSession := WorkerSessionID(ts.ID(), intent.ID)
+	noaSession := sessionID
 	applyWorkerSystemPromptAndNoa(&opts, staticRole, def, dynBody.String(), w.noaEnabledFn, w.workDir, noaSession)
 	ctx = attachSideCapture(ctx, &opts)
 	ctx = intercept.WithToolSchemas(ctx, opts.Tools)

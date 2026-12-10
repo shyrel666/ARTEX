@@ -268,6 +268,7 @@ func (c Config) NewProvider() (llm.Provider, error) {
 	if err != nil {
 		return nil, err
 	}
+	client.Transport = newCacheTransport(client.Transport, c.Format, c.BaseURL, c.Model)
 	lc := llm.Config{
 		Format:     c.Format,
 		BaseURL:    c.BaseURL,

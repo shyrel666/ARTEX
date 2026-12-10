@@ -74,7 +74,24 @@ func AugmentTools(ctx context.Context, agentKey string, base []actool.CoreTool) 
 // be recovered by the caller that started the run — it takes the whole process
 // down, and on restart the agent replays the same call and crashes again. Applied
 // last, so it covers every tool the agent can reach: domain, SDK, MCP and skill.
-func guardPanic(t actool.CoreTool) actool.CoreTool { return &guardedTool{CoreTool: t} }
+func guardPanic(t actool.CoreTool) actool.CoreTool {
+	if _, ok := t.(*guardedTool); ok {
+		return t
+	}
+	return &guardedTool{CoreTool: t}
+}
+
+func appendGuardedWebFetch(tools []actool.CoreTool, proxy, caCert string) []actool.CoreTool {
+	for _, t := range tools {
+		if t != nil && t.Name() == "WebFetch" {
+			return tools
+		}
+	}
+	return append(tools, guardPanic(actool.NewWebFetch(actool.WebFetchConfig{
+		Proxy:  proxy,
+		CACert: caCert,
+	})))
+}
 
 type guardedTool struct{ actool.CoreTool }
 
@@ -89,5 +106,10 @@ func (g *guardedTool) Call(ctx context.Context, in json.RawMessage, tc *actool.T
 			res, err = actool.Errorf(fmt.Sprintf("工具 %s 内部错误：%v（本次调用已失败，可换个参数或改用别的工具）", g.Name(), r)), nil
 		}
 	}()
-	return g.CoreTool.Call(ctx, in, tc)
+	innerTC := prepareSmartCaptureToolContext(tc)
+	res, err = g.CoreTool.Call(ctx, in, innerTC)
+	if err != nil {
+		return res, err
+	}
+	return smartCaptureResult(tc, res), nil
 }
