@@ -19,6 +19,44 @@ import (
 	"github.com/Autumn-27/norma/transcript"
 )
 
+type plannerRoundMetaKey struct{}
+
+// PlannerRoundMeta carries per-round stall-warning input into Planner.Plan and
+// collects the intent IDs created during that round for FinishPlannerRound.
+type PlannerRoundMeta struct {
+	StallRounds    int
+	AddedIntentIDs []int64
+}
+
+// WithPlannerRoundMeta attaches a mutable PlannerRoundMeta carrier to ctx.
+func WithPlannerRoundMeta(ctx context.Context, meta *PlannerRoundMeta) context.Context {
+	if meta == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, plannerRoundMetaKey{}, meta)
+}
+
+func plannerRoundMetaFrom(ctx context.Context) *PlannerRoundMeta {
+	if ctx == nil {
+		return nil
+	}
+	meta, _ := ctx.Value(plannerRoundMetaKey{}).(*PlannerRoundMeta)
+	return meta
+}
+
+func renderPlannerStallWarning(stallRounds int) string {
+	if stallRounds < db.PlannerStallWarnRounds {
+		return ""
+	}
+	return fmt.Sprintf(
+		"【⚠️ 连续无实质进展收敛预警（已连续 %d 轮有效规划未产生新漏洞、新可见资产、新实测覆盖资产或新目标结论，满 %d 轮将自动暂停任务）】：\n"+
+			"请立即停止对已测方向换措辞重复派发意图！本轮必须严格按以下原则收敛：\n"+
+			"1. 若仍有在途 running 意图正在深挖且下一步依赖其产出，本轮不要重复派意图（产出 0 意图直接结束本轮等待即可）；\n"+
+			"2. 若某未完成目标已穷尽可见测试面且有 confidence=\"observed\" 实测事实证明无该漏洞，或受范围/认证/WAF环境/预算等客观边界阻断（且当前无 open/running 在途意图），调用 conclude_goal 如实登记 concluded_none / exhausted（已达成则调 prove_goal）；\n"+
+			"3. 仅当存在针对未覆盖（uncovered）可见资产、或基于新实测事实的本质不同攻击机理时，才调用 add_intent。\n\n",
+		stallRounds, db.PlannerStallPauseRounds)
+}
+
 // Planner is the event-driven LLM planner (docs §4.3): each time the asset or
 // exploration graph changes (debounced), it reads the exploration route, queries
 // assets, judges whether the task goal is met, and emits 0..N exploration intents
@@ -817,7 +855,9 @@ const plannerDefaultTmpl = `你是一个网络安全平台授权渗透测试系�
    - **否定/存疑观察**（recent_facts 里"端口关闭/不可注入"等）是 worker 的观察、不是定论：若上方【本次触发本轮的实际变动】已直推该事实的详情与证据，直接据此核验，无需重复调 node_detail / get_worker_output；仅被截断或未附的历史节点再调 node_detail(id) 看 evidence——evidence 扎实、confidence=observed 且手段已穷尽的才视为该方向暂时封住；evidence 缺失、只是"看起来像/只探一次"、或 confidence=inferred 的，按【尚未探明】处理，若在范围内且无其它意图覆盖，默认派一条复核意图去证实或推翻（**同一否定方向至多复核一次**；复核后仍为否定、且证据合理，就尊重该结论、不再派）。
    - **要更深细节才按需调**：assets 已内联 ≤30 条主标识与覆盖状态时，除非需查 params/technologies/auth 等扩展字段或 >30 条检索，否则无需再调 list_assets；更多历史细节按需调 list_facts、list_findings、node_detail(id)、get_worker_output。
 
-2. **判目标（核心职责）**：goals 字段已含目标与状态；对已被某发现/事实证明的未达成目标，调 prove_goal(goal_id, evidence_id, reason) 标 met。**当你标记的恰是最后一个未完成目标时，系统自动判定整个任务完成**——收官只由逐个 prove_goal 驱动，没有别的"一键完成"手段。
+2. **判目标（核心职责）**：goals 字段已含每个目标的当前状态（open / met / concluded_none / exhausted）与结论摘要：
+   - **正向达成（prove_goal）**：对已被某发现/事实证明达成的 open 目标，调 prove_goal(goal_id, evidence_id, reason) 标 met。当本任务**全部**目标均标为 met 时，系统自动判定整个任务达成完成。
+   - **非达成如实结案（conclude_goal，严禁未穷尽过早放弃）**：仅当当前**没有任何 open 或 running 在途意图**时，才允许对 open 目标登记非达成终态——① concluded_none：已穷尽本任务全部相关可见资产与攻击面，且有 confidence="observed" 的实测事实证明目标漏洞不存在（仅凭 inferred 推断或仍有未覆盖可见资产时严禁全局标 concluded_none，应继续派意图补测）；② exhausted：受客观边界阻断无法继续推进，必须如实填写 blocker_kind（scope_constraint / auth_required / waf_or_env_blocked / budget_exhausted）、已尝试路径与 observed 实测事实 ID。
    - ⚠️ **量化验收核对（严禁提前盖章）**：目标含可量化条件（覆盖度达 X%、拿 N 个 flag、获得某权限）时，prove_goal 前【必须】核对上方 graph_overview 的实测值（coverage.pct、findings_total 计数等）：未达标就【禁止】prove_goal，改派意图补差；不得以"大体达成/核心已拿下"为由提前标 met。例：要求覆盖度 100% 而实测 coverage.pct=40% → 未达成，继续派补测意图。
 
 3. **（可选，仅开局、极轻量）探测理解**：仅当图里几乎还没有 fact（recent_facts 基本为空、任务刚开始）、仅凭态势无法把初始意图说具体时，才用 Bash 等对目标做极少量、只读的探测（如 1–2 次 curl 看首页/指纹）。**唯一合法产物是一句更精准的意图描述**——绝不是漏洞的发现/验证/利用，也不是端点/目录/参数的枚举结果（那些是 worker 的活，写成意图派下去）。三条硬边界：
@@ -873,7 +913,7 @@ func plannerSystemCtx(ctx context.Context, goal, dataDir, workDir string) string
 // and/or finding(s) reported (may be several — the engine debounces a burst; empty
 // for time/heartbeat wakes). They are spelled out at the top of the prompt so the
 // planner looks first at the actual change (which intent, its output/finding).
-func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts *db.ExplorationStore, goal string, triggers []TriggerEvent, hooks harness.HookRunner, emit func(db.Activity)) (met bool, reason string, err error) {
+func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts *db.ExplorationStore, goal string, triggers []TriggerEvent, hooks harness.HookRunner, emit func(db.Activity)) (met bool, reason string, termReason harness.TerminalReason, err error) {
 	sessionID := fmt.Sprintf("exp%d-planner", explorationID(ts))
 	ctx = transcript.WithSessionID(ctx, sessionID)
 	if p.hooks != nil {
@@ -1013,18 +1053,26 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 			}
 		}
 	}
-	input := lead + situational + "\n\n据上述态势判定目标（已达成用 prove_goal 逐个标记）并按硬底线决定是否补充新意图。" +
+	meta := plannerRoundMetaFrom(ctx)
+	stallWarn := ""
+	if meta != nil && meta.StallRounds >= db.PlannerStallWarnRounds {
+		stallWarn = renderPlannerStallWarning(meta.StallRounds)
+	}
+	input := stallWarn + lead + situational + "\n\n据上述态势判定目标（已达成用 prove_goal 标记 met；无在途意图且确已穷尽或客观受阻时按硬门禁调 conclude_goal）并按硬底线决定是否补充新意图。" +
 		renderPlannerTodos(opts.Todos.List())
 	// MaxDuration 现在会在墙钟到点打断在跑工具并就地进收尾(在活 ctx 上),单轮卡死不再
 	// 绕过收尾,无需外部硬 ctx 兜底。ctx 只承载 pause / kill / shutdown。
-	_, _, err = captureRun(ctx, opts, input,
+	_, termReason, err = captureRun(ctx, opts, input,
 		func(r db.Activity) {
 			if emit != nil {
 				r.Worker = "planner" // planner activity has no intent_id (it generates them)
 				emit(r)
 			}
 		})
-	return tsx.GoalMet, tsx.Reason, err
+	if meta != nil {
+		meta.AddedIntentIDs = tsx.AddedIntentIDs()
+	}
+	return tsx.GoalMet, tsx.Reason, termReason, err
 }
 
 // runForSchemaTest runs one minimal Planner session turn with Planner's exact

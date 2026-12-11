@@ -5,14 +5,18 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"iter"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/norma/llm"
 )
 
 func newAdmissionTestServer(m *Manager, available func(*Task) bool) *Server {
@@ -822,5 +826,213 @@ func TestPauseTaskToolUsesOrchestratorCancellationCause(t *testing.T) {
 	}
 	if code, _, _, ok := agent.AbortReason(execCtx); !ok || code != "paused_by_orchestrator" {
 		t.Fatalf("pause_task cancellation code=%q ok=%v, want paused_by_orchestrator", code, ok)
+	}
+}
+
+func TestPlannerStallAutoPauseFailedDBCompensationResumeAndReload(t *testing.T) {
+	useIsolatedServerSchema(t)
+	m := openRouteTestManager(t)
+	s := newRouteTestServer(t, m)
+	defer s.Close()
+
+	task, err := m.CreateTask("stall breaker lifecycle", "goal", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	taskIDInt := mustTaskID(t, task.ID)
+	if _, err := task.Store.AddGoal(map[string]any{"text": "goal"}, "human"); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Drive 6 consecutive no-progress Planner rounds -> PendingPause=true at round 6!
+	for r := int64(1); r <= 6; r++ {
+		prog, ferr := m.FinishTaskPlannerRound(t.Context(), task, r, db.PlannerRoundCommit{})
+		if ferr != nil {
+			t.Fatalf("round %d FinishTaskPlannerRound: %v", r, ferr)
+		}
+		if r == 3 && !prog.ShouldWarn {
+			t.Fatalf("round 3 expected ShouldWarn=true, got %+v", prog)
+		}
+		if (r == 6) != prog.PendingPause {
+			t.Fatalf("round %d PendingPause=%v, want %v", r, prog.PendingPause, r == 6)
+		}
+	}
+	if !task.lifecycleSnapshot().PendingPause || s.engine.taskExecutionAllowed(task) {
+		t.Fatalf("taskExecutionAllowed must immediately close once PendingPause=true: %+v", task.lifecycleSnapshot())
+	}
+
+	// 2. Simulate transient DB failure in ApplyTaskPause:
+	// applyTaskControlWithCause(..., AbortPlannerStalled) MUST keep s.engine.IsPaused(task.ID)==true
+	// and MUST NOT call s.engine.Resume(task)!
+	m.applyTaskPauseHook = func(string) error {
+		return fmt.Errorf("simulated transient database error during ApplyTaskPause")
+	}
+	execCtx := s.engine.execContextFor(t.Context(), task.ID)
+	if _, err := s.applyTaskControlWithCause(task, "pause", agent.AbortPlannerStalled); err == nil {
+		t.Fatal("expected simulated ApplyTaskPause failure")
+	}
+	if !s.engine.IsPaused(task.ID) {
+		t.Fatal("failed ApplyTaskPause with pending_pause=true wrongly resumed Engine pause barrier!")
+	}
+	if code, _, _, ok := agent.AbortReason(execCtx); !ok || code != "planner_stalled" {
+		t.Fatalf("expected planner_stalled cancellation cause on in-flight context, got (%q, %v)", code, ok)
+	}
+
+	// 3. Clear transient DB hook and retry -> converges paused=true, pending_pause=false!
+	m.applyTaskPauseHook = nil
+	s.engine.stallPauseRetryBackoff = 10 * time.Millisecond
+	s.engine.persistStalledPauseWithRetry(t.Context(), task)
+
+	storedPaused, err := m.pg.GetTask(taskIDInt)
+	if err != nil || storedPaused == nil || !storedPaused.Paused || storedPaused.PendingPause {
+		t.Fatalf("converged paused row = %+v, err=%v", storedPaused, err)
+	}
+
+	// 4. Human Resume via admitPausedTask -> clears pending_pause, resets no_progress_rounds=0, refreshes baseline!
+	if queued, err := s.admitPausedTask(task); err != nil || queued {
+		t.Fatalf("admitPausedTask: queued=%v err=%v", queued, err)
+	}
+	storedResumed, err := m.pg.GetTask(taskIDInt)
+	if err != nil || storedResumed == nil || storedResumed.Paused || storedResumed.PendingPause || storedResumed.NoProgressRounds != 0 {
+		t.Fatalf("resumed row did not clear stall counters: %+v, err=%v", storedResumed, err)
+	}
+	if s.engine.IsPaused(task.ID) {
+		t.Fatal("Engine remained paused after human Resume")
+	}
+
+	// 5. Simulate crash right after FinishPlannerRound set pending_pause=true (before paused=true committed):
+	// restoreTaskRuntimes on restart MUST install AbortPlannerStalled pause barrier and converge paused=true!
+	s.Close()
+	if _, err := m.pg.Exec(`UPDATE tasks SET paused=false, pending_pause=true, no_progress_rounds=6 WHERE id=$1`, taskIDInt); err != nil {
+		t.Fatal(err)
+	}
+
+	restartedM, err := NewManager(m.dir, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { checkCleanup(t, "close restarted manager", restartedM.Close()) })
+	s2 := newRouteTestServer(t, restartedM)
+	defer s2.Close()
+	s2.restoreTaskRuntimes()
+
+	reloadedTask, ok := restartedM.Task(task.ID)
+	if !ok || reloadedTask == nil {
+		t.Fatalf("reloaded task %s missing", task.ID)
+	}
+	if !s2.engine.IsPaused(task.ID) || !reloadedTask.lifecycleSnapshot().Paused || reloadedTask.lifecycleSnapshot().PendingPause {
+		t.Fatalf("restart did not converge pending_pause into paused barrier: enginePaused=%v lifecycle=%+v",
+			s2.engine.IsPaused(task.ID), reloadedTask.lifecycleSnapshot())
+	}
+	storedAfterReload, err := restartedM.pg.GetTask(taskIDInt)
+	if err != nil || storedAfterReload == nil || !storedAfterReload.Paused || storedAfterReload.PendingPause {
+		t.Fatalf("DB row after restart recovery = %+v, err=%v", storedAfterReload, err)
+	}
+}
+
+type stallingLoopPlannerProvider struct {
+	mu          sync.Mutex
+	userPrompts []string
+}
+
+func (p *stallingLoopPlannerProvider) Stream(context.Context, llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
+	return func(func(llm.StreamEvent, error) bool) {}
+}
+
+func (p *stallingLoopPlannerProvider) Complete(_ context.Context, req llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
+	var parts []string
+	for _, m := range req.Messages {
+		if m.Role == llm.RoleUser {
+			for _, b := range m.Content {
+				if b.Type == llm.BlockText {
+					parts = append(parts, b.Text)
+				}
+			}
+		}
+	}
+	p.mu.Lock()
+	p.userPrompts = append(p.userPrompts, strings.Join(parts, "\n"))
+	p.mu.Unlock()
+	return llm.Message{
+		Role:    llm.RoleAssistant,
+		Content: []llm.ContentBlock{llm.TextBlock("本轮未生成有效新进展。")},
+	}, "end_turn", llm.Usage{InputTokens: 20, OutputTokens: 8}, nil
+}
+
+func TestEnginePlannerLoopThreeRoundWarnAndSixRoundAutoPause(t *testing.T) {
+	useIsolatedServerSchema(t)
+	m := openRouteTestManager(t)
+	s := newRouteTestServer(t, m)
+	defer s.Close()
+
+	oldResolve, oldAugment := agent.ToolResolve, agent.ToolAugment
+	t.Cleanup(func() {
+		agent.ToolResolve, agent.ToolAugment = oldResolve, oldAugment
+	})
+	agent.ToolResolve = nil
+	agent.ToolAugment = nil
+
+	s.engine.debounce = 5 * time.Millisecond
+	task, err := m.CreateTask("live loop stall", "goal", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := task.Store.AddGoal(map[string]any{"text": "goal"}, "human"); err != nil {
+		t.Fatal(err)
+	}
+
+	prov := &stallingLoopPlannerProvider{}
+	pl := agent.NewPlanner(prov, "claude-loop-stall", t.TempDir(), nil, 128000, 2)
+	pl.SetNonStreaming(func() bool { return true })
+	wk := agent.NewWorker(prov, "claude-worker-idle", t.TempDir(), nil, 128000, 2)
+	s.engine.SetAuthoritativeAgentResolver(func(tk *Task) (*agent.Planner, *agent.Worker) {
+		if tk != nil && tk.ID == task.ID {
+			return pl, wk
+		}
+		return nil, nil
+	})
+
+	s.engine.Run(s.ctx, task)
+
+	// Drive notifications until the task auto-pauses after 6 effective no-progress rounds.
+	deadline := time.Now().Add(8 * time.Second)
+	for time.Now().Before(deadline) {
+		if task.lifecycleSnapshot().Paused && s.engine.IsPaused(task.ID) {
+			break
+		}
+		task.Notify()
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	if !task.lifecycleSnapshot().Paused || !s.engine.IsPaused(task.ID) {
+		t.Fatalf("expected task to auto-pause after 6 stalled rounds: lifecycle=%+v enginePaused=%v",
+			task.lifecycleSnapshot(), s.engine.IsPaused(task.ID))
+	}
+
+	prov.mu.Lock()
+	prompts := append([]string(nil), prov.userPrompts...)
+	prov.mu.Unlock()
+	if len(prompts) != 6 {
+		t.Fatalf("expected exactly 6 planner rounds before auto-pause, got %d", len(prompts))
+	}
+	for i := 0; i < 3; i++ {
+		if strings.Contains(prompts[i], "连续无实质进展收敛预警") {
+			t.Fatalf("round %d should NOT have stall warning yet", i+1)
+		}
+	}
+	for i := 3; i < 6; i++ {
+		if !strings.Contains(prompts[i], "连续无实质进展收敛预警") {
+			t.Fatalf("round %d missing 3-round stall convergence warning", i+1)
+		}
+	}
+
+	// Extra Notify while paused must NOT trigger a 7th Planner LLM call!
+	task.Notify()
+	time.Sleep(40 * time.Millisecond)
+	prov.mu.Lock()
+	afterCount := len(prov.userPrompts)
+	prov.mu.Unlock()
+	if afterCount != 6 {
+		t.Fatalf("paused task still ran Planner round after stall pause: %d calls", afterCount)
 	}
 }

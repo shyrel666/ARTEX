@@ -153,7 +153,7 @@ INSERT INTO tasks(id, exploration_id, description, goal, status) VALUES (10, 1, 
 		},
 	}
 
-	_, _, err = pl.Plan(t.Context(), 10, nil, ts, "获取 payment.target.local RCE", triggers, nil, nil)
+	_, _, _, err = pl.Plan(t.Context(), 10, nil, ts, "获取 payment.target.local RCE", triggers, nil, nil)
 	if err != nil {
 		t.Fatalf("Planner.Plan failed: %v", err)
 	}
@@ -344,7 +344,7 @@ INSERT INTO tasks(id, exploration_id, description, goal, status) VALUES (10, 1, 
 	pl := NewPlanner(prov, "claude-planner-s3", t.TempDir(), nil, 128000, 2)
 	pl.SetNonStreaming(func() bool { return true })
 
-	if _, _, err := pl.Plan(t.Context(), 10, nil, ts, "goal", nil, nil, nil); err != nil {
+	if _, _, _, err := pl.Plan(t.Context(), 10, nil, ts, "goal", nil, nil, nil); err != nil {
 		t.Fatalf("Planner.Plan heartbeat failed: %v", err)
 	}
 	userMsg := allUserMessagesText(prov.requests[0])
@@ -399,5 +399,238 @@ func TestSummarizeNewTaskAssetsIsolatesCrossTaskIDs(t *testing.T) {
 	total, byType := SummarizeNewTaskAssets(taskA.ID, as, []int64{epA1, epA2, subA, foreignEpB, epA1})
 	if total != 3 || byType["endpoint"] != 2 || byType["subdomain"] != 1 {
 		t.Fatalf("SummarizeNewTaskAssets(taskA) = (%d, %v), want (3, endpoint:2 subdomain:1)", total, byType)
+	}
+}
+
+func TestConcludeGoalThreeHardGatesAndMixedProveGoalSemantics(t *testing.T) {
+	d := testDB(t)
+	t.Cleanup(func() { _ = d.Close() })
+
+	tk, err := d.CreateTask("s3-4a-gates", "验证 conclude_goal 三道硬门禁", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = d.DeleteTask(tk.ID) })
+
+	as := d.Assets()
+	es := d.Exploration(tk.ExplorationID)
+	marker := fmt.Sprintf("gate%d", time.Now().UnixNano())
+	ssoURL := fmt.Sprintf("https://sso.%s.invalid/login", marker)
+	apiURL := fmt.Sprintf("https://api.%s.invalid/pay", marker)
+
+	ssoID, err := as.UpsertEndpoint(db.UpsertEndpointReq{URL: ssoURL, Method: "POST", TaskID: tk.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	apiID, err := as.UpsertEndpoint(db.UpsertEndpointReq{URL: apiURL, Method: "POST", TaskID: tk.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = d.Exec(`DELETE FROM assets WHERE root_domain=$1 OR id IN ($2,$3)`, marker+".invalid", ssoID, apiID)
+	})
+
+	globalGoalID, err := es.AddGoal(map[string]any{"text": "挖掘目标系统所有高危注入与越权漏洞"}, "human")
+	if err != nil {
+		t.Fatal(err)
+	}
+	scopedGoalID, err := es.AddGoal(map[string]any{"text": fmt.Sprintf("检测 %s 登录口是否存在 SQL 注入", ssoURL)}, "human")
+	if err != nil {
+		t.Fatal(err)
+	}
+	blockedGoalID, err := es.AddGoal(map[string]any{"text": "突破内网管理后台认证"}, "human")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	originID, _ := es.OriginFactID()
+	_ = es.Anchor(originID, ssoID)
+	_ = es.Anchor(originID, apiID)
+
+	inferredFactID, err := es.AddNode(db.KindFact, map[string]any{
+		"summary":    "初步猜测无注入",
+		"confidence": "inferred",
+	}, 0, "confirmed", "work#1", []int64{ssoID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	observedSsoFactID, err := es.AddNode(db.KindFact, map[string]any{
+		"summary":    "登录口全部参数经布尔/时间/报错 payload 实测无注入",
+		"confidence": "observed",
+	}, 0, "confirmed", "work#1", []int64{ssoID})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	tools := NewToolSet(es, "planner")
+	tools.SetTaskID(tk.ID)
+	tools.SetAssetStore(as, as.Companies())
+	callConclude := func(payload map[string]any) (string, bool) {
+		t.Helper()
+		raw, _ := json.Marshal(payload)
+		res, err := tools.concludeGoal().Call(t.Context(), raw, nil)
+		if err != nil {
+			t.Fatalf("conclude_goal unexpected Go err: %v", err)
+		}
+		return res.Flatten(), res.IsError
+	}
+
+	// Gate 1: Reject while an open or running intent exists!
+	activeIntentID, err := es.AddIntent(map[string]any{"summary": "在跑探测"}, 5, []int64{apiID}, "planner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if msg, isErr := callConclude(map[string]any{
+		"goal_id":      scopedGoalID,
+		"state":        "concluded_none",
+		"evidence_ids": []int64{observedSsoFactID},
+		"reason":       "试图抢先结案",
+	}); !isErr || !strings.Contains(msg, "硬门禁 1") {
+		t.Fatalf("Gate 1 failed to block conclude_goal with open intent: isErr=%v msg=%s", isErr, msg)
+	}
+	_ = es.SetIntentState(activeIntentID, "done")
+
+	// Gate 2a: Reject origin fact and inferred-only fact!
+	for _, badEv := range []int64{originID, inferredFactID} {
+		if msg, isErr := callConclude(map[string]any{
+			"goal_id":         scopedGoalID,
+			"state":           "concluded_none",
+			"evidence_ids":    []int64{badEv},
+			"scope_asset_ids": []int64{ssoID},
+			"reason":          "仅凭猜测结案",
+		}); !isErr || !strings.Contains(msg, "硬门禁 2") {
+			t.Fatalf("Gate 2a failed to block bad evidence #%d: isErr=%v msg=%s", badEv, isErr, msg)
+		}
+	}
+
+	// Gate 2b: apiID (plus derived root/subdomains) are still uncovered!
+	// Unscoped global goal MUST be rejected both without scope_asset_ids AND when cheating with scope_asset_ids=[ssoID]!
+	if msg, isErr := callConclude(map[string]any{
+		"goal_id":      globalGoalID,
+		"state":        "concluded_none",
+		"evidence_ids": []int64{observedSsoFactID},
+		"reason":       "未测完 api 就想全局结案",
+	}); !isErr || !strings.Contains(msg, "uncovered") {
+		t.Fatalf("Gate 2b failed to block global concluded_none with uncovered assets: isErr=%v msg=%s", isErr, msg)
+	}
+	if msg, isErr := callConclude(map[string]any{
+		"goal_id":         globalGoalID,
+		"state":           "concluded_none",
+		"evidence_ids":    []int64{observedSsoFactID},
+		"scope_asset_ids": []int64{ssoID},
+		"reason":          "企图借局部资产欺骗全局目标门禁",
+	}); !isErr || !strings.Contains(msg, "未限定在资产") {
+		t.Fatalf("Gate 2b failed to block mismatched scope_asset_ids on global goal: isErr=%v msg=%s", isErr, msg)
+	}
+
+	// Genuine target-scoped goal (scopedGoalID mentions ssoURL, and ssoID is covered) -> ALLOWED!
+	if msg, isErr := callConclude(map[string]any{
+		"goal_id":         scopedGoalID,
+		"state":           "concluded_none",
+		"evidence_ids":    []int64{observedSsoFactID},
+		"scope_asset_ids": []int64{ssoID},
+		"scope_basis":     "该目标仅针对 sso 登录口",
+		"reason":          "sso 登录口全参数已实测覆盖排除 SQLi",
+	}); isErr {
+		t.Fatalf("target-scoped concluded_none should succeed, got error: %s", msg)
+	}
+
+	// Gate 3: exhausted requires valid blocker_kind + observed fact!
+	if msg, isErr := callConclude(map[string]any{
+		"goal_id":      blockedGoalID,
+		"state":        "exhausted",
+		"evidence_ids": []int64{observedSsoFactID},
+		"reason":       "缺少 blocker_kind",
+	}); !isErr || !strings.Contains(msg, "硬门禁 3") {
+		t.Fatalf("Gate 3 failed to block missing blocker_kind: isErr=%v msg=%s", isErr, msg)
+	}
+	if msg, isErr := callConclude(map[string]any{
+		"goal_id":      blockedGoalID,
+		"state":        "exhausted",
+		"blocker_kind": "auth_required",
+		"evidence_ids": []int64{observedSsoFactID},
+		"reason":       "管理后台强制双因素硬件 Key 认证，无凭据无法继续深入",
+	}); isErr {
+		t.Fatalf("valid exhausted conclude_goal failed: %s", msg)
+	}
+	if tools.GoalMet {
+		t.Fatal("conclude_goal must never set GoalMet=true")
+	}
+
+	// Now prove globalGoalID via prove_goal: since scopedGoalID=concluded_none & blockedGoalID=exhausted,
+	// AllConcluded=true but AllMet=false -> ToolSet.GoalMet MUST stay false!
+	findingID, err := es.AddNode(db.KindFinding, map[string]any{
+		"summary":   "api/pay 越权支付",
+		"vulnclass": "idor",
+		"severity":  "high",
+	}, 0, "confirmed", "work#2", []int64{apiID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	proveRaw, _ := json.Marshal(map[string]any{
+		"goal_id":     globalGoalID,
+		"evidence_id": findingID,
+		"reason":      "已检出高危越权漏洞",
+	})
+	proveRes, err := tools.proveGoal().Call(t.Context(), proveRaw, nil)
+	if err != nil || proveRes.IsError {
+		t.Fatalf("prove_goal failed: %s (%v)", proveRes.Flatten(), err)
+	}
+	if tools.GoalMet {
+		t.Fatalf("mixed goal completion (met + concluded_none + exhausted) must NOT set GoalMet=true (got msg=%s)", proveRes.Flatten())
+	}
+}
+
+func TestPlannerStallWarningInjectedAfterThreeRoundsWithoutMutatingSystemPrompt(t *testing.T) {
+	oldResolve, oldAugment, oldPolicy := ToolResolve, ToolAugment, FindingTrafficBindingEnabled
+	t.Cleanup(func() {
+		ToolResolve, ToolAugment, FindingTrafficBindingEnabled = oldResolve, oldAugment, oldPolicy
+	})
+	ToolResolve = nil
+	ToolAugment = nil
+	FindingTrafficBindingEnabled = nil
+
+	pg := openExplorationSQLiteFixture(t)
+	if _, err := pg.Exec(`
+INSERT INTO explorations(id, description, goal) VALUES (1, 'Stall warn test', 'goal');
+INSERT INTO tasks(id, exploration_id, description, goal, status) VALUES (10, 1, 'Stall warn test', 'goal', 'running');`); err != nil {
+		t.Fatal(err)
+	}
+	ts := pg.Exploration(1)
+	_, _ = ts.AddGoal(map[string]any{"text": "goal"}, "user")
+
+	prov := &scriptedPlannerProvider{
+		onTurn: func(_ int, _ llm.CompletionRequest) (llm.Message, string) {
+			return llm.Message{
+				Role:    llm.RoleAssistant,
+				Content: []llm.ContentBlock{llm.TextBlock("收到收敛提示。")},
+			}, "end_turn"
+		},
+	}
+	pl := NewPlanner(prov, "claude-planner-s3b", t.TempDir(), nil, 128000, 2)
+	pl.SetNonStreaming(func() bool { return true })
+
+	// Round with StallRounds=2 (<3): NO stall warning.
+	meta2 := &PlannerRoundMeta{StallRounds: 2}
+	if _, _, _, err := pl.Plan(WithPlannerRoundMeta(t.Context(), meta2), 10, nil, ts, "goal", nil, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	// Round with StallRounds=3 (>=3): stall warning injected in User Input, System prompt byte-identical!
+	meta3 := &PlannerRoundMeta{StallRounds: 3}
+	if _, _, _, err := pl.Plan(WithPlannerRoundMeta(t.Context(), meta3), 10, nil, ts, "goal", nil, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	req2, req3 := prov.requests[0], prov.requests[1]
+	sys2, _ := json.Marshal(req2.System)
+	sys3, _ := json.Marshal(req3.System)
+	if string(sys2) != string(sys3) {
+		t.Fatal("stall warning mutated static System prompt and broke Prompt Cache prefix!")
+	}
+	if strings.Contains(allUserMessagesText(req2), "连续无实质进展收敛预警") {
+		t.Fatal("stall warning injected prematurely at StallRounds=2")
+	}
+	if !strings.Contains(allUserMessagesText(req3), "连续无实质进展收敛预警") {
+		t.Fatalf("stall warning missing at StallRounds=3:\n%s", allUserMessagesText(req3))
 	}
 }

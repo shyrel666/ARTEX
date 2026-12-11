@@ -1,8 +1,12 @@
 package db
 
 import (
+	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"testing"
+	"time"
 )
 
 func TestExplorationFlow(t *testing.T) {
@@ -293,4 +297,321 @@ func TestNodesPageQueryMatchesID(t *testing.T) {
 	} else if total != 0 || len(nodes) != 0 {
 		t.Fatalf("non-existent id: total=%d nodes=%+v, want empty", total, nodes)
 	}
+}
+
+func TestGoalConcludeVersionCASReopenAndLegacyAbandonedCompletion(t *testing.T) {
+	d, err := Open(testDSN(t))
+	if err != nil {
+		t.Skipf("postgres unavailable (%v) — skipping", err)
+	}
+	defer d.Close()
+
+	expID, err := d.CreateExploration("stage3b-goals", "验证目标终态 CAS 与重开")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Exec(`DELETE FROM explorations WHERE id=$1`, expID)
+	es := d.Exploration(expID)
+
+	g1, err := es.AddGoal(map[string]any{"text": "拿后台管理员权限", "vulnclass": "authz"}, "human")
+	if err != nil {
+		t.Fatal(err)
+	}
+	g2, err := es.AddGoal(map[string]any{"text": "检测支付接口 SQLi", "vulnclass": "sqli"}, "human")
+	if err != nil {
+		t.Fatal(err)
+	}
+	g3, err := es.AddGoal(map[string]any{"text": "突破内网跳板机", "vulnclass": "rce"}, "human")
+	if err != nil {
+		t.Fatal(err)
+	}
+	gLegacy, err := es.AddGoal(map[string]any{"text": "旧版废弃目标"}, "human")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := es.SetNodeState(gLegacy, GoalStateAbandoned); err != nil {
+		t.Fatal(err)
+	}
+
+	obsFact, err := es.AddNode(KindFact, map[string]any{
+		"summary":    "全参数实测无 SQL 注入回显或延时",
+		"confidence": "observed",
+	}, 0, "confirmed", "work#1", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	findingID, err := es.AddNode(KindFinding, map[string]any{
+		"summary":   "管理员未授权访问",
+		"vulnclass": "authz",
+		"severity":  "high",
+	}, 0, "confirmed", "work#2", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Conclude g1 as met, g2 as concluded_none, g3 as exhausted (with blocker_kind).
+	g1Node, err := es.GetNode(g1)
+	if err != nil || g1Node == nil {
+		t.Fatalf("GetNode(g1): %v", err)
+	}
+	staleVer := g1Node.ContentVersion + 99
+	if _, err := es.ConcludeGoal(context.Background(), g1, GoalConclusion{
+		State:           GoalStateMet,
+		ExpectedVersion: &staleVer,
+		EvidenceIDs:     []int64{findingID},
+	}); !errors.Is(err, ErrGoalVersionChanged) {
+		t.Fatalf("expected ErrGoalVersionChanged on stale version, got %v", err)
+	}
+
+	curVer1 := g1Node.ContentVersion
+	tr1, err := es.ConcludeGoal(context.Background(), g1, GoalConclusion{
+		State:           GoalStateMet,
+		ExpectedVersion: &curVer1,
+		EvidenceIDs:     []int64{findingID},
+		Reason:          "发现未授权管理员接口",
+		Actor:           "planner",
+	})
+	if err != nil || tr1.NewState != GoalStateMet || tr1.Completion.AllConcluded {
+		t.Fatalf("ConcludeGoal(g1 met): tr=%+v err=%v", tr1, err)
+	}
+	// Double conclude on non-open goal must fail with ErrGoalNotOpen.
+	if _, err := es.ConcludeGoal(context.Background(), g1, GoalConclusion{
+		State:       GoalStateConcludedNone,
+		EvidenceIDs: []int64{obsFact},
+	}); !errors.Is(err, ErrGoalNotOpen) {
+		t.Fatalf("expected ErrGoalNotOpen on already-met goal, got %v", err)
+	}
+
+	tr2, err := es.ConcludeGoal(context.Background(), g2, GoalConclusion{
+		State:       GoalStateConcludedNone,
+		EvidenceIDs: []int64{obsFact},
+		Reason:      "全参数布尔/时间盲注均实测排除",
+		Actor:       "planner",
+	})
+	if err != nil || tr2.NewState != GoalStateConcludedNone {
+		t.Fatalf("ConcludeGoal(g2 concluded_none): tr=%+v err=%v", tr2, err)
+	}
+
+	// Exhausted without valid blocker_kind must fail.
+	if _, err := es.ConcludeGoal(context.Background(), g3, GoalConclusion{
+		State:       GoalStateExhausted,
+		EvidenceIDs: []int64{obsFact},
+		BlockerKind: "invalid_kind",
+	}); err == nil {
+		t.Fatal("expected invalid blocker_kind to fail")
+	}
+	tr3, err := es.ConcludeGoal(context.Background(), g3, GoalConclusion{
+		State:       GoalStateExhausted,
+		EvidenceIDs: []int64{obsFact},
+		BlockerKind: GoalBlockerWAFOrEnvBlocked,
+		Reason:      "云 WAF 封禁全部出网与载荷",
+		Actor:       "planner",
+	})
+	if err != nil {
+		t.Fatalf("ConcludeGoal(g3 exhausted): %v", err)
+	}
+
+	// 2. GoalCompletion must recognize met + concluded_none + exhausted + legacy abandoned:
+	// AllConcluded=true, AllMet=false, HasNonMetFinal=true, Open=0.
+	comp := tr3.Completion
+	if comp.Total != 4 || comp.Open != 0 || comp.Met != 1 || comp.ConcludedNone != 1 || comp.Exhausted != 1 || comp.Abandoned != 1 {
+		t.Fatalf("unexpected GoalCompletion counts: %+v", comp)
+	}
+	if !comp.AllConcluded || comp.AllMet || !comp.HasNonMetFinal {
+		t.Fatalf("unexpected GoalCompletion flags: %+v", comp)
+	}
+	if hasOpen, err := es.HasOpenGoal(); err != nil || hasOpen {
+		t.Fatalf("HasOpenGoal=%v err=%v, want false", hasOpen, err)
+	}
+
+	// 3. UpdateGoalPayloadWithState: no-op edit keeps concluded_none; material edit reopens to open,
+	// increments content_version, clears proves edge, and archives conclusion_history.
+	g2Before, _ := es.GetNode(g2)
+	changed, reopened, err := es.UpdateGoalPayloadWithState(context.Background(), g2, "  检测支付接口 SQLi ", "sqli")
+	if err != nil || changed || reopened {
+		t.Fatalf("no-op UpdateGoalPayloadWithState=(%v,%v,%v), want (false,false,nil)", changed, reopened, err)
+	}
+
+	changed, reopened, err = es.UpdateGoalPayloadWithState(context.Background(), g2, "检测结算与退款接口 SQLi/NoSQLi", "sqli")
+	if err != nil || !changed || !reopened {
+		t.Fatalf("material UpdateGoalPayloadWithState=(%v,%v,%v), want (true,true,nil)", changed, reopened, err)
+	}
+	g2After, err := es.GetNode(g2)
+	if err != nil || g2After == nil {
+		t.Fatalf("GetNode(g2 after reopen): %v", err)
+	}
+	if g2After.State != GoalStateOpen || g2After.ContentVersion <= g2Before.ContentVersion {
+		t.Fatalf("reopened goal state=%s ver=%d (before=%d)", g2After.State, g2After.ContentVersion, g2Before.ContentVersion)
+	}
+	var pAfter map[string]any
+	if err := json.Unmarshal(g2After.Payload, &pAfter); err != nil {
+		t.Fatal(err)
+	}
+	if _, stillHasActiveConc := pAfter["conclusion"]; stillHasActiveConc {
+		t.Fatalf("reopened goal should archive active conclusion: %+v", pAfter)
+	}
+	hist, ok := pAfter["conclusion_history"].([]any)
+	if !ok || len(hist) != 1 {
+		t.Fatalf("expected 1 archived conclusion_history entry, got %+v", pAfter["conclusion_history"])
+	}
+	if hasOpen, err := es.HasOpenGoal(); err != nil || !hasOpen {
+		t.Fatalf("HasOpenGoal after reopen=%v err=%v, want true", hasOpen, err)
+	}
+}
+
+func TestFinishPlannerRoundDeadlockFreeFingerprintsAndExemptions(t *testing.T) {
+	d, err := Open(testDSN(t))
+	if err != nil {
+		t.Skipf("postgres unavailable (%v) — skipping", err)
+	}
+	defer d.Close()
+
+	task, err := d.CreateTask("stage3b-stall", "单端点 GraphQL 深挖", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.DeleteTask(task.ID)
+
+	as := d.Assets()
+	es := d.Exploration(task.ExplorationID)
+	marker := fmt.Sprintf("s3b%d", time.Now().UnixNano())
+	epID, err := as.UpsertEndpoint(UpsertEndpointReq{
+		URL:    fmt.Sprintf("https://%s.invalid/graphql", marker),
+		Method: "POST",
+		TaskID: task.ID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Exec(`DELETE FROM assets WHERE domain=$1 OR id=$2`, marker+".invalid", epID)
+
+	goalID, err := es.AddGoal(map[string]any{"text": "获取 GraphQL 后台敏感数据"}, "human")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Anchor OriginFactID (state='origin') -> MUST NOT count as non-origin covered asset!
+	originID, err := es.OriginFactID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := es.Anchor(originID, epID); err != nil {
+		t.Fatal(err)
+	}
+
+	// Round 1: initial intent dispatched, 0 non-origin covered assets -> NoProgressRounds=1.
+	i1, err := es.AddIntent(map[string]any{"summary": "探测 /graphql 内省"}, 10, []int64{epID}, "planner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := es.ClaimIntent(i1, "work#1"); err != nil || !ok {
+		t.Fatalf("ClaimIntent(i1): %v %v", ok, err)
+	}
+	p1, err := d.FinishPlannerRound(context.Background(), task.ID, 1, PlannerRoundCommit{AddedIntentIDs: []int64{i1}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p1.Fingerprint.NonOriginCoveredAssetsCount != 0 || p1.NoProgressRounds != 1 {
+		t.Fatalf("round 1 unexpected progress (origin fact must be excluded): %+v", p1)
+	}
+
+	// Round 2 (Exemption A — waiting_inflight): 0 new intents while i1 is still 'running' -> NoProgressRounds stays 1!
+	p2, err := d.FinishPlannerRound(context.Background(), task.ID, 2, PlannerRoundCommit{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p2.Outcome != PlannerOutcomeWaitingInflight || p2.NoProgressRounds != 1 {
+		t.Fatalf("round 2 Exemption A failed: %+v", p2)
+	}
+
+	// Worker finishes i1 and writes an observed fact anchored to epID -> Round 3 sees NonOriginCoveredAssetsCount 0->1 -> resets NoProgressRounds=0!
+	if err := es.SetIntentState(i1, "done"); err != nil {
+		t.Fatal(err)
+	}
+	f1, err := es.AddNode(KindFact, map[string]any{
+		"summary":    "内省开启，发现 userQuery resolver",
+		"confidence": "observed",
+	}, 0, "confirmed", "work#1", []int64{epID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = es.Link(i1, RelYields, f1)
+
+	i2, err := es.AddIntent(map[string]any{"summary": "测试 userQuery 注入"}, 8, []int64{epID}, "planner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = es.Link(f1, RelDerivedFrom, i2)
+	p3, err := d.FinishPlannerRound(context.Background(), task.ID, 3, PlannerRoundCommit{AddedIntentIDs: []int64{i2}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p3.Outcome != PlannerOutcomeAdvanced || p3.NoProgressRounds != 0 || p3.Fingerprint.NonOriginCoveredAssetsCount != 1 {
+		t.Fatalf("round 3 macro coverage advance failed: %+v", p3)
+	}
+
+	// Rounds 4, 5, 6 (Exemption B — single-endpoint causal deepening <= 3 hops + exhausted continuation):
+	// epID is already covered (NonOriginCoveredAssetsCount stays 1), but each round chains from a new observed fact
+	// or continues an exhausted intent that yielded a new fact!
+	prevIntent := i2
+	for hop := 1; hop <= 3; hop++ {
+		roundNo := int64(3 + hop)
+		endState := "done"
+		conf := "observed"
+		if hop == 3 {
+			// Hop 3 tests budget-interrupted ('exhausted') intent continuation!
+			endState = "exhausted"
+			conf = "inferred"
+		}
+		if err := es.SetIntentState(prevIntent, endState); err != nil {
+			t.Fatal(err)
+		}
+		fNew, err := es.AddNode(KindFact, map[string]any{
+			"summary":    fmt.Sprintf("GraphQL 深挖第 %d 跳新线索", hop),
+			"confidence": conf,
+		}, 0, "confirmed", "work#1", []int64{epID})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = es.Link(prevIntent, RelYields, fNew)
+
+		iNext, err := es.AddIntent(map[string]any{"summary": fmt.Sprintf("继续深挖第 %d 跳", hop+1)}, 8, []int64{epID}, "planner")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = es.Link(fNew, RelDerivedFrom, iNext)
+
+		pr, err := d.FinishPlannerRound(context.Background(), task.ID, roundNo, PlannerRoundCommit{AddedIntentIDs: []int64{iNext}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if pr.Outcome != PlannerOutcomeExemptCausal || pr.NoProgressRounds != 0 {
+			t.Fatalf("hop %d (round %d) Exemption B failed: %+v", hop, roundNo, pr)
+		}
+		prevIntent = iNext
+	}
+	_ = es.SetIntentState(prevIntent, "done")
+
+	// Hop 4 (> MaxCausalDeepeningHops=3) + subsequent stalled rounds -> increments 1..6 (3=warn, 6=pending_pause)!
+	for stall := 1; stall <= 6; stall++ {
+		roundNo := int64(6 + stall)
+		fExtra, _ := es.AddNode(KindFact, map[string]any{"summary": "超限空转观察", "confidence": "observed"}, 0, "confirmed", "work#1", []int64{epID})
+		iStall, _ := es.AddIntent(map[string]any{"summary": fmt.Sprintf("换措辞重派 #%d", stall)}, 5, []int64{epID}, "planner")
+		_ = es.Link(fExtra, RelDerivedFrom, iStall)
+		_ = es.SetIntentState(iStall, "done")
+
+		pr, err := d.FinishPlannerRound(context.Background(), task.ID, roundNo, PlannerRoundCommit{AddedIntentIDs: []int64{iStall}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if pr.Outcome != PlannerOutcomeNoProgress || pr.NoProgressRounds != stall {
+			t.Fatalf("stall %d expected no_progress=%d, got %+v", stall, stall, pr)
+		}
+		if (stall >= 3) != pr.ShouldWarn {
+			t.Fatalf("stall %d ShouldWarn=%v, want %v", stall, pr.ShouldWarn, stall >= 3)
+		}
+		if (stall >= 6) != pr.PendingPause {
+			t.Fatalf("stall %d PendingPause=%v, want %v", stall, pr.PendingPause, stall >= 6)
+		}
+	}
+	_ = goalID
 }

@@ -14,9 +14,16 @@ package server
 const (
 	stage3AListAssetsPreS3DescHash      = "cf302317a50c3f326e7eaefcd0d7f038bac04424d84cf3deeeb602198aa11aff"
 	stage3AListAssetsEf1b2d9bDescHash   = "c47876b329028e50657ac1e5afb5331be5042a3f6d3f30ffe74b504dddeac57e"
+	stage3AListAssetsDescHash           = "d7909ac4e03b5aa9aeed280dbe6d823acaa03136a8f44e9ff049e1322479207c"
 	stage3AListAssetsPreviousSchemaHash = "2bf157a188a490e31ac4d281813b9663b942c7e96d9db247fb87e96ebbd7db71"
 	stage1GraphOverviewDescHash         = "29586252816ed08e8d864bc04254d77ff4a1dc0d5024e5dbb543f3acc8f02d83"
+	stage3AGraphOverviewDescHash        = "f90b3c9de75d58ad20ebce026eb0b0dba4173b05db0cdcb7c2564a37084d7f72"
 	stage1PlannerPromptHash             = "e8a92394641f482180958456b8449e84f20ae602c2e1844d11a69a6a0ef36ab7"
+	stage3APlannerPromptHash            = "c711cd02bcd1b7bb20eafc4fc41e37ef4b5672a4c7c19a33fbdf7285b4dfb5a0"
+	stage3BPreListGoalsDescHash         = "8badb45c95ec41fd8208f127cf91db19072b586ce25f82893abe5f320aedd433"
+	stage3BPreProveGoalDescHash         = "8a40e6de058ad1d43cb9a666b045beeb868f8ad0a04320e76edba6d80fbfad66"
+	stage3BConcludeGoalDescHash         = "63c9bd6fc5f87ea4993ba4f88f04ca28cc786148f06409dd49621f9a7e263c70"
+	stage3BConcludeGoalSchemaHash       = "9c46adca615854fa1aca38e2d5a603059a9060cd6db97f2d19fe1a9df70425d0"
 )
 
 var legacyDefaultToolHashes = map[string][]string{
@@ -26,6 +33,7 @@ var legacyDefaultToolHashes = map[string][]string{
 	"add_task_hint":             {"4eb1f206d86556f2ccc0a394e5058250a602848a109f217cbd00bd3338b72b7e"},
 	"add_task_scope":            {"23caa9d2e944fac4bd7f329bd5de45344a0633ed9f554759c4be753e5c9cc9a3"},
 	"bind_finding_traffic":      {"e3ca4e11bf4064efe57ae573a90c73d7e9e8abf5185ae0c108c1984ae4d879af"},
+	"conclude_goal":             {stage3BConcludeGoalDescHash},
 	"create_custom_tool":        {"7bfdeabe156fc42becdab03079dab0f7d4d4aead08b0f782f537533121485a28"},
 	"create_mcp":                {"e71f9d4f5647c8c57d7c0fbe1b86795060e3c31c76fd1d58122061d907b52595"},
 	"create_skill":              {"40a5e60ab56cebb9f574dc9fb3bb6f2b418c8d8baa452ff441fbf32c1aa82d2e"},
@@ -41,6 +49,7 @@ var legacyDefaultToolHashes = map[string][]string{
 	"graph_overview": {
 		"541280dbe0192fe121e79d956d9bc41553fa2b317a344cf635ee602aa196ada3",
 		stage1GraphOverviewDescHash,
+		stage3AGraphOverviewDescHash,
 	},
 	"insert_assets": {
 		"c377ce43215f3b6b573b21e301b27180e62a0cc2a480f7b41d54f61692167dbd",
@@ -50,11 +59,12 @@ var legacyDefaultToolHashes = map[string][]string{
 	"list_assets": {
 		stage3AListAssetsPreS3DescHash,
 		stage3AListAssetsEf1b2d9bDescHash,
+		stage3AListAssetsDescHash,
 	},
 	"list_companies":            {"100d9924f89e3c50313af8296dafbc16d802733995f32f09cb24709276d2d9a3"},
 	"list_facts":                {"367be32e153ea77e11ab5d4fdc25b8e2a1a7b733cc8e4bbe20df592c322283e0"},
 	"list_findings":             {"1e25104858ba614987dee500ff60d67e1fe837910f38ea750d9e2d2e8312bc15"},
-	"list_goals":                {"8badb45c95ec41fd8208f127cf91db19072b586ce25f82893abe5f320aedd433"},
+	"list_goals":                {stage3BPreListGoalsDescHash},
 	"list_llm_profiles":         {"e4c1aac1216302ab483281f660ae6d528f6aa69fb76605d93fa8b27083aa98ef"},
 	"list_task_findings":        {"989043941aa39a3eff03f1f9d8088c392301a16dfe113d465301f08f7ac55ac0"},
 	"list_task_worker_traces":   {"db57bc2c72a4b4e53a9b625fd1158b117521c4104f7d4a7c244b299fb7f15c04"},
@@ -62,7 +72,7 @@ var legacyDefaultToolHashes = map[string][]string{
 	"list_untested_assets":      {"751b0466c5ae59415d9c4a375ea4fc271f7b558f08342c8616d2579b3ee8e0d5"},
 	"node_detail":               {"15b983a6465d518528df5f0042ca1fbfde7d6f6a7e9a8072656c34b982426417"},
 	"pause_task":                {"d37d81dbb74321da470ca15e9b2cc6a04f85538f4b1611ef7e05f7f2e11bf6b1"},
-	"prove_goal":                {"8a40e6de058ad1d43cb9a666b045beeb868f8ad0a04320e76edba6d80fbfad66"},
+	"prove_goal":                {stage3BPreProveGoalDescHash},
 	"record_fact": {
 		"8b9446c8c11a2cd45f6f5c45bb541a732c399415a718b44b69479e4619078593",
 		"8b15c392cc5c011c36d0ca26cbf1c91fcd6a2e5171746094a7176ecc8436d14a",
@@ -99,6 +109,7 @@ var legacyDefaultToolSchemaHashes = map[string][]string{
 		"c6e20fef4f661a056dbcfae8017faa878acb05afcdc0c6645ab89d921ad0dbb1",
 		"734a10cd79221cc8ce4e65ba78a74198136c9b6833fd89ff9389ca752dc23415",
 	},
+	"conclude_goal":             {stage3BConcludeGoalSchemaHash},
 	"create_custom_tool":        {"133e4656acfc4bfcbb2c7af39f1799062b526f526088a07debd88275b5a96f55"},
 	"create_mcp":                {"5126eae05c31f6318b8eecb66ba85e6126a110d7365afb5dc6365f3a8f25686a"},
 	"create_skill":              {"79ca2cee65e01d9fe85af95733cf5d1c2801559e76be555b942a37f9d8389360"},
@@ -164,6 +175,7 @@ var legacyDefaultPromptHashes = map[string][]string{
 	"planner": {
 		"14e163f4a44da9fee20a214048a607adc3659b2025275569eb512532ca8c15d5",
 		stage1PlannerPromptHash,
+		stage3APlannerPromptHash,
 	},
 	"reporter":  {"8ba98208f6c5f2ccb103c88ef13239c4264733400c0e3dfec96d3a3572d78d39"},
 	"worker":    {"80fbb1c610dd57e266c20b9145793339eee540b809f6db8f5336261b45879f08"},

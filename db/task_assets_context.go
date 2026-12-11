@@ -3,6 +3,7 @@ package db
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"net/url"
 	"sort"
@@ -471,4 +472,162 @@ func truncateSingleLineRunes(s string, maxRunes int) string {
 		return "…"
 	}
 	return string(runes[:maxRunes-1]) + "…"
+}
+
+// ScopedAssetCoverageItem holds one visible asset's coverage status and matching
+// identifiers used by conclude_goal's target-scope verification gate.
+type ScopedAssetCoverageItem struct {
+	ID          int64
+	Type        string
+	Label       string
+	Covered     bool
+	MatchTokens []string
+}
+
+// VisibleAssetCoverageSnapshot summarizes non-origin fact coverage across all
+// visible assets of taskID in a single RepeatableRead read-only snapshot.
+type VisibleAssetCoverageSnapshot struct {
+	CoverageEnabled  bool
+	TotalVisible     int
+	CoveredVisible   int
+	UncoveredVisible int
+	ScopedAssets     []ScopedAssetCoverageItem
+	AllScopedVisible bool
+	AllScopedCovered bool
+}
+
+// InspectVisibleAssetCoverage evaluates how many visible assets of taskID remain
+// uncovered (excluding state='origin' root anchors) and optionally checks whether
+// every asset in scopeAssetIDs is visible and covered.
+func (s *AssetStore) InspectVisibleAssetCoverage(ctx context.Context, taskID int64, scopeAssetIDs []int64) (VisibleAssetCoverageSnapshot, error) {
+	if taskID <= 0 {
+		return VisibleAssetCoverageSnapshot{}, fmt.Errorf("覆盖度检查需要有效的任务 ID")
+	}
+	if ctx == nil {
+		ctx = s.opCtx()
+	}
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
+	if err != nil {
+		return VisibleAssetCoverageSnapshot{}, err
+	}
+	defer tx.Rollback()
+
+	var covEnabled bool
+	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(coverage_enabled, true) FROM tasks WHERE id=$1 AND deleted_at IS NULL`, taskID).Scan(&covEnabled); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return VisibleAssetCoverageSnapshot{}, tx.Commit()
+		}
+		return VisibleAssetCoverageSnapshot{}, err
+	}
+	if !covEnabled {
+		return VisibleAssetCoverageSnapshot{CoverageEnabled: false}, tx.Commit()
+	}
+
+	var totalVis, coveredVis int
+	if err := tx.QueryRowContext(ctx, `WITH `+taskAssetTargetCTE+`,
+covered AS (
+  SELECT DISTINCT ea.asset_id
+  FROM exploration_anchors ea
+  JOIN exploration_nodes en ON en.id = ea.node_id
+       AND en.kind = 'fact' AND en.state <> 'origin' AND en.state <> 'dismissed'
+  JOIN context_tasks ctx ON ctx.exploration_id = en.exploration_id
+  WHERE ea.asset_id IN (SELECT id FROM target)
+)
+SELECT (SELECT COUNT(*) FROM target), (SELECT COUNT(*) FROM covered)`, taskID).Scan(&totalVis, &coveredVis); err != nil {
+		return VisibleAssetCoverageSnapshot{}, err
+	}
+
+	snap := VisibleAssetCoverageSnapshot{
+		CoverageEnabled:  true,
+		TotalVisible:     totalVis,
+		CoveredVisible:   coveredVis,
+		UncoveredVisible: max(totalVis-coveredVis, 0),
+	}
+
+	var cleanIDs []int64
+	seen := map[int64]bool{}
+	for _, id := range scopeAssetIDs {
+		if id > 0 && !seen[id] {
+			seen[id] = true
+			cleanIDs = append(cleanIDs, id)
+		}
+	}
+	if len(cleanIDs) > 0 {
+		rows, err := tx.QueryContext(ctx, `WITH `+taskAssetTargetCTE+`,
+covered AS (
+  SELECT DISTINCT ea.asset_id
+  FROM exploration_anchors ea
+  JOIN exploration_nodes en ON en.id = ea.node_id
+       AND en.kind = 'fact' AND en.state <> 'origin' AND en.state <> 'dismissed'
+  JOIN context_tasks ctx ON ctx.exploration_id = en.exploration_id
+  WHERE ea.asset_id = ANY($2::bigint[])
+)
+SELECT a.id, a.type,
+       COALESCE(a.method, ''), COALESCE(a.url, ''), COALESCE(a.domain, ''),
+       COALESCE(a.ip, ''), COALESCE(a.port, 0), COALESCE(a.service_name, ''),
+       COALESCE(a.app_name, ''), COALESCE(a.root_domain, ''),
+       EXISTS(SELECT 1 FROM covered c WHERE c.asset_id = a.id)
+FROM assets a
+WHERE a.id = ANY($2::bigint[]) AND a.id IN (SELECT id FROM target)
+ORDER BY a.id ASC`, taskID, cleanIDs)
+		if err != nil {
+			return VisibleAssetCoverageSnapshot{}, err
+		}
+		allCov := true
+		for rows.Next() {
+			var (
+				id                              int64
+				typ, method, rawURL, domain, ip string
+				port                            int
+				serviceName, appName, rootDom   string
+				isCov                           bool
+			)
+			if err := rows.Scan(&id, &typ, &method, &rawURL, &domain, &ip, &port, &serviceName, &appName, &rootDom, &isCov); err != nil {
+				rows.Close()
+				return VisibleAssetCoverageSnapshot{}, err
+			}
+			if !isCov {
+				allCov = false
+			}
+			var tokens []string
+			addTok := func(v string) {
+				v = strings.ToLower(strings.TrimSpace(v))
+				if len(v) >= 2 {
+					tokens = append(tokens, v)
+				}
+			}
+			addTok(rawURL)
+			addTok(domain)
+			addTok(ip)
+			addTok(appName)
+			if rawURL != "" {
+				if parsed, perr := url.Parse(rawURL); perr == nil {
+					addTok(parsed.Host)
+					addTok(parsed.Hostname())
+					if p := strings.TrimSpace(parsed.Path); p != "" && p != "/" {
+						addTok(p)
+					}
+				}
+			}
+			snap.ScopedAssets = append(snap.ScopedAssets, ScopedAssetCoverageItem{
+				ID:          id,
+				Type:        typ,
+				Label:       formatAssetOverviewLabel(typ, method, rawURL, domain, ip, port, serviceName, appName, rootDom),
+				Covered:     isCov,
+				MatchTokens: tokens,
+			})
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return VisibleAssetCoverageSnapshot{}, err
+		}
+		rows.Close()
+		snap.AllScopedVisible = len(snap.ScopedAssets) == len(cleanIDs)
+		snap.AllScopedCovered = snap.AllScopedVisible && allCov
+	}
+
+	if err := tx.Commit(); err != nil {
+		return VisibleAssetCoverageSnapshot{}, err
+	}
+	return snap, nil
 }

@@ -53,6 +53,10 @@ type Task struct {
 	CoverageEnabled bool `json:"coverage_enabled"`
 	// StrictScope 启用任务级严格范围门禁代理（默认 false，保持向后兼容）。
 	StrictScope bool `json:"strict_scope"`
+	// Stage 3B (S3-4b): persistent planner stall-breaker state.
+	PlannerRoundSeq  int64 `json:"planner_round_seq,omitempty"`
+	NoProgressRounds int   `json:"no_progress_rounds,omitempty"`
+	PendingPause     bool  `json:"pending_pause,omitempty"`
 }
 
 // TaskDeleteResult reports optional related-data cleanup performed in the same
@@ -386,11 +390,11 @@ func insertTaskLLMProfiles(tx *sql.Tx, taskID int64, profileIDs []int64) error {
 
 const taskCols = `id, COALESCE(name,''), category_id,
 COALESCE((SELECT category.name FROM task_categories category WHERE category.id=tasks.category_id),''),
-description, goal, exploration_id, status, paused, queued, queued_at, COALESCE(queue_mode,''), llm_profile_id, active_llm_profile_id, COALESCE(parent_ref,''), pinned_at, created_at, completed_at, COALESCE(timeout_seconds,0), COALESCE(plan_heartbeat_seconds,300), COALESCE(coverage_enabled,true), COALESCE(strict_scope,false), first_run_at, deadline_at`
+description, goal, exploration_id, status, paused, queued, queued_at, COALESCE(queue_mode,''), llm_profile_id, active_llm_profile_id, COALESCE(parent_ref,''), pinned_at, created_at, completed_at, COALESCE(timeout_seconds,0), COALESCE(plan_heartbeat_seconds,300), COALESCE(coverage_enabled,true), COALESCE(strict_scope,false), first_run_at, deadline_at, COALESCE(planner_round_seq,0), COALESCE(no_progress_rounds,0), COALESCE(pending_pause,false)`
 
 func scanTask(sc interface{ Scan(...any) error }) (*Task, error) {
 	var t Task
-	if err := sc.Scan(&t.ID, &t.Name, &t.CategoryID, &t.CategoryName, &t.Description, &t.Goal, &t.ExplorationID, &t.Status, &t.Paused, &t.Queued, &t.QueuedAt, &t.QueueMode, &t.LLMProfileID, &t.ActiveLLMProfileID, &t.ParentRef, &t.PinnedAt, &t.CreatedAt, &t.CompletedAt, &t.TimeoutSeconds, &t.PlanHeartbeatSeconds, &t.CoverageEnabled, &t.StrictScope, &t.FirstRunAt, &t.DeadlineAt); err != nil {
+	if err := sc.Scan(&t.ID, &t.Name, &t.CategoryID, &t.CategoryName, &t.Description, &t.Goal, &t.ExplorationID, &t.Status, &t.Paused, &t.Queued, &t.QueuedAt, &t.QueueMode, &t.LLMProfileID, &t.ActiveLLMProfileID, &t.ParentRef, &t.PinnedAt, &t.CreatedAt, &t.CompletedAt, &t.TimeoutSeconds, &t.PlanHeartbeatSeconds, &t.CoverageEnabled, &t.StrictScope, &t.FirstRunAt, &t.DeadlineAt, &t.PlannerRoundSeq, &t.NoProgressRounds, &t.PendingPause); err != nil {
 		return nil, err
 	}
 	t.Pinned = t.PinnedAt != nil
@@ -551,6 +555,71 @@ func (d *DB) SetTerminalStatusGuarded(id int64, status string) (won bool, err er
 // CompleteActiveTask commits a normal completion only after bootstrap and while the task is active.
 func (d *DB) CompleteActiveTask(ctx context.Context, id int64) (bool, error) {
 	return d.setTerminalStatusGuarded(ctx, id, "done", true)
+}
+
+// CompleteActiveTaskWhenDrained commits status='done' only when the task is active
+// (not paused, not pending_pause, not queued, not terminal) AND inside the same
+// tasks FOR UPDATE transaction there are neither open goals nor open/running intents.
+// Used for mixed/non-met goal completions (concluded_none / exhausted) and goalless
+// convergence so concurrent goal additions/edits or active workers never race completion.
+func (d *DB) CompleteActiveTaskWhenDrained(ctx context.Context, id int64) (bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	tx, err := d.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+
+	var expID int64
+	err = tx.QueryRowContext(ctx, `
+SELECT exploration_id FROM tasks
+ WHERE id = $1 AND deleted_at IS NULL
+   AND status IN ('created','running')
+   AND archived_at IS NULL
+   AND NOT paused AND NOT COALESCE(pending_pause, false)
+   AND NOT queued AND queue_mode IS DISTINCT FROM 'bootstrap'
+ FOR UPDATE`, id).Scan(&expID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+
+	var lockedExp int64
+	if err := tx.QueryRowContext(ctx, `SELECT id FROM explorations WHERE id = $1 FOR KEY SHARE`, expID).Scan(&lockedExp); err != nil {
+		return false, err
+	}
+
+	var hasOpenGoalOrActiveIntent bool
+	if err := tx.QueryRowContext(ctx, `
+SELECT EXISTS(
+  SELECT 1 FROM exploration_nodes
+   WHERE exploration_id = $1
+     AND ((kind = 'goal' AND state = 'open')
+          OR (kind = 'intent' AND state IN ('open','running')))
+)`, expID).Scan(&hasOpenGoalOrActiveIntent); err != nil {
+		return false, err
+	}
+	if hasOpenGoalOrActiveIntent {
+		return false, nil
+	}
+
+	res, err := tx.ExecContext(ctx, `
+UPDATE tasks
+   SET status = 'done',
+       completed_at = COALESCE(completed_at, now())
+ WHERE id = $1 AND status IN ('created','running')`, id)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil || n == 0 {
+		return false, err
+	}
+	return true, tx.Commit()
 }
 
 func (d *DB) setTerminalStatusGuarded(ctx context.Context, id int64, status string, activeOnly bool) (bool, error) {
@@ -716,4 +785,380 @@ DELETE FROM assets a USING deletable d WHERE a.id=d.id`, id, expID)
 		return result, err
 	}
 	return result, tx.Commit()
+}
+
+// =====================================================================
+// Stage 3B (S3-4b): Deadlock-free single-point Planner progress settlement
+// =====================================================================
+
+const (
+	PlannerStallWarnRounds  = 3
+	PlannerStallPauseRounds = 6
+	MaxCausalDeepeningHops  = 3
+)
+
+// PlannerProgressFingerprint is the monotonic read-only progress baseline stored
+// in tasks.planner_progress_fp and updated exclusively at FinishPlannerRound
+// (and refreshed under tasks FOR UPDATE on Resume).
+type PlannerProgressFingerprint struct {
+	FindingsCount               int64 `json:"findings_count"`
+	VisibleAssetsCount          int64 `json:"visible_assets_count"`
+	ConcludedGoalsCount         int64 `json:"concluded_goals_count"`
+	NonOriginCoveredAssetsCount int64 `json:"non_origin_covered_assets_count"`
+	CausalChainProgressMaxID    int64 `json:"causal_chain_progress_max_id"`
+	LastMaxFactID               int64 `json:"last_max_fact_id"`
+	CausalHops                  int   `json:"causal_hops"`
+}
+
+// PlannerRoundCommit carries the intents emitted during one completed Planner round.
+type PlannerRoundCommit struct {
+	AddedIntentIDs []int64
+}
+
+// PlannerRoundOutcome classifies how FinishPlannerRound settled the round.
+type PlannerRoundOutcome string
+
+const (
+	PlannerOutcomeAdvanced        PlannerRoundOutcome = "advanced"
+	PlannerOutcomeWaitingInflight PlannerRoundOutcome = "waiting_inflight"
+	PlannerOutcomeExemptCausal    PlannerRoundOutcome = "exempt_causal_chain"
+	PlannerOutcomeNoProgress      PlannerRoundOutcome = "no_progress"
+	PlannerOutcomeSkipped         PlannerRoundOutcome = "skipped"
+)
+
+// PlannerProgress is the committed result of FinishPlannerRound.
+type PlannerProgress struct {
+	RoundSeq         int64                      `json:"round_seq"`
+	Outcome          PlannerRoundOutcome        `json:"outcome"`
+	NoProgressRounds int                        `json:"no_progress_rounds"`
+	ShouldWarn       bool                       `json:"should_warn"`
+	PendingPause     bool                       `json:"pending_pause"`
+	Fingerprint      PlannerProgressFingerprint `json:"fingerprint"`
+}
+
+// ReadTaskPlannerState reads the persisted stall-breaker state of taskID without locks.
+func (d *DB) ReadTaskPlannerState(ctx context.Context, taskID int64) (roundSeq int64, noProgressRounds int, pendingPause bool, err error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	err = d.QueryRowContext(ctx, `
+SELECT COALESCE(planner_round_seq, 0),
+       COALESCE(no_progress_rounds, 0),
+       COALESCE(pending_pause, false)
+  FROM tasks
+ WHERE id = $1 AND deleted_at IS NULL`, taskID).Scan(&roundSeq, &noProgressRounds, &pendingPause)
+	return
+}
+
+// SnapshotPlannerBaselineTx computes a fresh PlannerProgressFingerprint inside tx
+// (caller MUST already hold tasks FOR UPDATE to obey global lock ordering).
+func (d *DB) SnapshotPlannerBaselineTx(ctx context.Context, tx *sql.Tx, taskID, expID int64) (PlannerProgressFingerprint, error) {
+	macro, _, curMaxFactID, err := computePlannerMacroSnapshotTx(ctx, tx, taskID, expID)
+	if err != nil {
+		return PlannerProgressFingerprint{}, err
+	}
+	macro.LastMaxFactID = curMaxFactID
+	macro.CausalChainProgressMaxID = curMaxFactID
+	macro.CausalHops = 0
+	return macro, nil
+}
+
+func computePlannerMacroSnapshotTx(ctx context.Context, tx *sql.Tx, taskID, expID int64) (fp PlannerProgressFingerprint, runningIntents int, maxFactID int64, err error) {
+	if err = tx.QueryRowContext(ctx, `
+SELECT GREATEST(
+  (SELECT COUNT(*) FROM findings WHERE task_id = $1),
+  (SELECT COUNT(*) FROM exploration_nodes WHERE exploration_id = $2 AND kind = 'finding' AND state = 'confirmed')
+)`, taskID, expID).Scan(&fp.FindingsCount); err != nil {
+		return
+	}
+
+	if err = tx.QueryRowContext(ctx, `WITH `+taskAssetTargetCTE+`,
+covered AS (
+  SELECT DISTINCT ea.asset_id
+  FROM exploration_anchors ea
+  JOIN exploration_nodes en ON en.id = ea.node_id
+  WHERE ea.asset_id IN (SELECT id FROM target)
+    AND en.exploration_id = $2
+    AND (
+      (en.kind = 'fact' AND en.state <> 'origin' AND en.state <> 'dismissed'
+       AND COALESCE(en.payload->>'confidence', 'observed') = 'observed')
+      OR (en.kind = 'finding' AND en.state = 'confirmed')
+    )
+)
+SELECT (SELECT COUNT(*) FROM target), (SELECT COUNT(*) FROM covered)`, taskID, expID).
+		Scan(&fp.VisibleAssetsCount, &fp.NonOriginCoveredAssetsCount); err != nil {
+		return
+	}
+
+	if err = tx.QueryRowContext(ctx, `
+SELECT
+  COALESCE(SUM(CASE WHEN kind = 'goal' AND state IN ('met','concluded_none','exhausted','abandoned') THEN 1 ELSE 0 END), 0),
+  COALESCE(SUM(CASE WHEN kind = 'intent' AND state = 'running' THEN 1 ELSE 0 END), 0),
+  COALESCE(MAX(CASE WHEN kind = 'fact' AND state <> 'origin' AND state <> 'dismissed' THEN id ELSE 0 END), 0)
+FROM exploration_nodes
+WHERE exploration_id = $1`, expID).
+		Scan(&fp.ConcludedGoalsCount, &runningIntents, &maxFactID); err != nil {
+		return
+	}
+	return
+}
+
+func checkCausalOrExhaustedContinuationTx(ctx context.Context, tx *sql.Tx, expID, prevMaxFactID int64, addedIntentIDs []int64) (newCausalMaxID int64, ok bool, err error) {
+	if len(addedIntentIDs) == 0 {
+		return 0, false, nil
+	}
+	// Sub-case B1: newly created intent explicitly derived_from a newly committed
+	// observed non-origin fact (id > prevMaxFactID).
+	var causalFactMax int64
+	if err := tx.QueryRowContext(ctx, `
+SELECT COALESCE(MAX(f.id), 0)
+  FROM exploration_edges e
+  JOIN exploration_nodes f ON f.id = e.src_id AND f.exploration_id = e.exploration_id
+ WHERE e.exploration_id = $1
+   AND e.rel = 'derived_from'
+   AND e.dst_id = ANY($2::bigint[])
+   AND f.kind = 'fact'
+   AND f.state <> 'origin' AND f.state <> 'dismissed'
+   AND COALESCE(f.payload->>'confidence', 'observed') = 'observed'
+   AND f.id > $3`, expID, addedIntentIDs, prevMaxFactID).Scan(&causalFactMax); err != nil {
+		return 0, false, err
+	}
+
+	// Sub-case B2: newly created intent continues a budget-interrupted ('exhausted')
+	// intent that yielded at least one new non-origin fact (id > prevMaxFactID),
+	// linked via derived_from (on the fact or the exhausted intent) or targeting the
+	// same anchored asset.
+	var exhaustedFactMax int64
+	if err := tx.QueryRowContext(ctx, `
+SELECT COALESCE(MAX(f.id), 0)
+  FROM exploration_nodes ie
+  JOIN exploration_edges ey ON ey.exploration_id = ie.exploration_id
+       AND ey.src_id = ie.id AND ey.rel = 'yields'
+  JOIN exploration_nodes f ON f.id = ey.dst_id AND f.exploration_id = ie.exploration_id
+ WHERE ie.exploration_id = $1
+   AND ie.kind = 'intent' AND ie.state = 'exhausted'
+   AND f.kind = 'fact' AND f.state <> 'origin' AND f.state <> 'dismissed'
+   AND f.id > $3
+   AND (
+     EXISTS (
+       SELECT 1 FROM exploration_edges ed
+        WHERE ed.exploration_id = $1
+          AND ed.rel = 'derived_from'
+          AND ed.dst_id = ANY($2::bigint[])
+          AND (ed.src_id = f.id OR ed.src_id = ie.id)
+     )
+     OR EXISTS (
+       SELECT 1
+         FROM exploration_anchors ea_old
+         JOIN exploration_anchors ea_new ON ea_new.asset_id = ea_old.asset_id
+        WHERE ea_old.node_id = ie.id
+          AND ea_new.node_id = ANY($2::bigint[])
+     )
+   )`, expID, addedIntentIDs, prevMaxFactID).Scan(&exhaustedFactMax); err != nil {
+		return 0, false, err
+	}
+
+	best := max(causalFactMax, exhaustedFactMax)
+	if best > prevMaxFactID {
+		return best, true, nil
+	}
+	return 0, false, nil
+}
+
+// FinishPlannerRound settles one completed (ReasonCompleted, err==nil) Planner
+// round under the canonical tasks FOR UPDATE lock order using read-only SQL
+// snapshot aggregation—never touching business write transactions.
+func (d *DB) FinishPlannerRound(ctx context.Context, taskID, roundID int64, result PlannerRoundCommit) (PlannerProgress, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	tx, err := d.BeginTx(ctx, nil)
+	if err != nil {
+		return PlannerProgress{}, err
+	}
+	defer tx.Rollback()
+
+	var (
+		expID        int64
+		status       string
+		paused       bool
+		curRoundSeq  int64
+		rawFP        []byte
+		curNoProg    int
+		pendingPause bool
+	)
+	err = tx.QueryRowContext(ctx, `
+SELECT exploration_id, status, paused,
+       COALESCE(planner_round_seq, 0),
+       planner_progress_fp,
+       COALESCE(no_progress_rounds, 0),
+       COALESCE(pending_pause, false)
+  FROM tasks
+ WHERE id = $1 AND deleted_at IS NULL
+ FOR UPDATE`, taskID).Scan(&expID, &status, &paused, &curRoundSeq, &rawFP, &curNoProg, &pendingPause)
+	if errors.Is(err, sql.ErrNoRows) {
+		return PlannerProgress{Outcome: PlannerOutcomeSkipped}, sql.ErrNoRows
+	}
+	if err != nil {
+		return PlannerProgress{}, err
+	}
+
+	var prevFP PlannerProgressFingerprint
+	hasBaseline := len(rawFP) > 0 && string(rawFP) != "null"
+	if hasBaseline {
+		_ = json.Unmarshal(rawFP, &prevFP)
+	}
+
+	// Never mutate a terminal task or a user-paused task.
+	if IsTerminal(status) || (paused && !pendingPause) {
+		return PlannerProgress{
+			RoundSeq:         curRoundSeq,
+			Outcome:          PlannerOutcomeSkipped,
+			NoProgressRounds: curNoProg,
+			ShouldWarn:       curNoProg >= PlannerStallWarnRounds,
+			PendingPause:     pendingPause,
+			Fingerprint:      prevFP,
+		}, nil
+	}
+	// Idempotent guard if caller replays an already-settled roundID.
+	if roundID > 0 && roundID <= curRoundSeq {
+		return PlannerProgress{
+			RoundSeq:         curRoundSeq,
+			Outcome:          PlannerOutcomeSkipped,
+			NoProgressRounds: curNoProg,
+			ShouldWarn:       curNoProg >= PlannerStallWarnRounds,
+			PendingPause:     pendingPause,
+			Fingerprint:      prevFP,
+		}, nil
+	}
+
+	nextRoundSeq := curRoundSeq + 1
+	if roundID > nextRoundSeq {
+		nextRoundSeq = roundID
+	}
+
+	var cleanAdded []int64
+	seenAdded := map[int64]bool{}
+	for _, id := range result.AddedIntentIDs {
+		if id > 0 && !seenAdded[id] {
+			seenAdded[id] = true
+			cleanAdded = append(cleanAdded, id)
+		}
+	}
+
+	curMacro, runningIntents, curMaxFactID, err := computePlannerMacroSnapshotTx(ctx, tx, taskID, expID)
+	if err != nil {
+		return PlannerProgress{}, err
+	}
+
+	var macroAdvanced bool
+	if !hasBaseline {
+		macroAdvanced = curMacro.FindingsCount > 0 ||
+			curMacro.ConcludedGoalsCount > 0 ||
+			curMacro.NonOriginCoveredAssetsCount > 0
+	} else {
+		macroAdvanced = curMacro.FindingsCount > prevFP.FindingsCount ||
+			curMacro.VisibleAssetsCount > prevFP.VisibleAssetsCount ||
+			curMacro.ConcludedGoalsCount > prevFP.ConcludedGoalsCount ||
+			curMacro.NonOriginCoveredAssetsCount > prevFP.NonOriginCoveredAssetsCount
+	}
+
+	var (
+		outcome    PlannerRoundOutcome
+		nextNoProg int
+		nextFP     PlannerProgressFingerprint
+	)
+
+	switch {
+	case macroAdvanced:
+		outcome = PlannerOutcomeAdvanced
+		nextNoProg = 0
+		nextFP = PlannerProgressFingerprint{
+			FindingsCount:               max(curMacro.FindingsCount, prevFP.FindingsCount),
+			VisibleAssetsCount:          max(curMacro.VisibleAssetsCount, prevFP.VisibleAssetsCount),
+			ConcludedGoalsCount:         max(curMacro.ConcludedGoalsCount, prevFP.ConcludedGoalsCount),
+			NonOriginCoveredAssetsCount: max(curMacro.NonOriginCoveredAssetsCount, prevFP.NonOriginCoveredAssetsCount),
+			CausalChainProgressMaxID:    max(prevFP.CausalChainProgressMaxID, curMaxFactID),
+			LastMaxFactID:               max(curMaxFactID, prevFP.LastMaxFactID),
+			CausalHops:                  0,
+		}
+
+	case len(cleanAdded) == 0 && runningIntents > 0:
+		// Exemption A: Planner emitted 0 new intents while waiting on in-flight running workers.
+		outcome = PlannerOutcomeWaitingInflight
+		nextNoProg = curNoProg
+		nextFP = PlannerProgressFingerprint{
+			FindingsCount:               max(curMacro.FindingsCount, prevFP.FindingsCount),
+			VisibleAssetsCount:          max(curMacro.VisibleAssetsCount, prevFP.VisibleAssetsCount),
+			ConcludedGoalsCount:         max(curMacro.ConcludedGoalsCount, prevFP.ConcludedGoalsCount),
+			NonOriginCoveredAssetsCount: max(curMacro.NonOriginCoveredAssetsCount, prevFP.NonOriginCoveredAssetsCount),
+			CausalChainProgressMaxID:    prevFP.CausalChainProgressMaxID,
+			LastMaxFactID:               prevFP.LastMaxFactID,
+			CausalHops:                  prevFP.CausalHops,
+		}
+
+	default:
+		exempted := false
+		if len(cleanAdded) > 0 && prevFP.CausalHops < MaxCausalDeepeningHops {
+			causalMaxID, ok, cerr := checkCausalOrExhaustedContinuationTx(ctx, tx, expID, prevFP.LastMaxFactID, cleanAdded)
+			if cerr != nil {
+				return PlannerProgress{}, cerr
+			}
+			if ok && causalMaxID > prevFP.CausalChainProgressMaxID {
+				exempted = true
+				outcome = PlannerOutcomeExemptCausal
+				nextNoProg = curNoProg
+				nextFP = PlannerProgressFingerprint{
+					FindingsCount:               max(curMacro.FindingsCount, prevFP.FindingsCount),
+					VisibleAssetsCount:          max(curMacro.VisibleAssetsCount, prevFP.VisibleAssetsCount),
+					ConcludedGoalsCount:         max(curMacro.ConcludedGoalsCount, prevFP.ConcludedGoalsCount),
+					NonOriginCoveredAssetsCount: max(curMacro.NonOriginCoveredAssetsCount, prevFP.NonOriginCoveredAssetsCount),
+					CausalChainProgressMaxID:    causalMaxID,
+					LastMaxFactID:               max(curMaxFactID, causalMaxID),
+					CausalHops:                  prevFP.CausalHops + 1,
+				}
+			}
+		}
+		if !exempted {
+			outcome = PlannerOutcomeNoProgress
+			nextNoProg = curNoProg + 1
+			nextFP = PlannerProgressFingerprint{
+				FindingsCount:               max(curMacro.FindingsCount, prevFP.FindingsCount),
+				VisibleAssetsCount:          max(curMacro.VisibleAssetsCount, prevFP.VisibleAssetsCount),
+				ConcludedGoalsCount:         max(curMacro.ConcludedGoalsCount, prevFP.ConcludedGoalsCount),
+				NonOriginCoveredAssetsCount: max(curMacro.NonOriginCoveredAssetsCount, prevFP.NonOriginCoveredAssetsCount),
+				CausalChainProgressMaxID:    prevFP.CausalChainProgressMaxID,
+				LastMaxFactID:               max(curMaxFactID, prevFP.LastMaxFactID),
+				CausalHops:                  prevFP.CausalHops,
+			}
+		}
+	}
+
+	nextPendingPause := pendingPause || nextNoProg >= PlannerStallPauseRounds
+	encodedFP, err := json.Marshal(nextFP)
+	if err != nil {
+		return PlannerProgress{}, err
+	}
+
+	if _, err := tx.ExecContext(ctx, `
+UPDATE tasks
+   SET planner_round_seq = $2,
+       planner_progress_fp = $3::jsonb,
+       no_progress_rounds = $4,
+       pending_pause = $5
+ WHERE id = $1`, taskID, nextRoundSeq, string(encodedFP), nextNoProg, nextPendingPause); err != nil {
+		return PlannerProgress{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return PlannerProgress{}, err
+	}
+
+	return PlannerProgress{
+		RoundSeq:         nextRoundSeq,
+		Outcome:          outcome,
+		NoProgressRounds: nextNoProg,
+		ShouldWarn:       nextNoProg >= PlannerStallWarnRounds,
+		PendingPause:     nextPendingPause,
+		Fingerprint:      nextFP,
+	}, nil
 }

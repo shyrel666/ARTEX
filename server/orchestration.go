@@ -710,6 +710,7 @@ func (s *Server) seedOrchestrationTools() {
 	s.refreshBuiltinToolSchemas()
 	s.seedAutoDefaultBindings()
 	s.seedPlannerDefaultBindings()
+	s.seedConcludeGoalBindings()
 	s.seedPlannerListAssetsBinding()
 	s.seedCompanyScopeRebind()
 	s.seedWorkerReadToolsUnbind() // list_facts/list_companies/list_worker_traces 从 worker 默认解绑(一次性)
@@ -741,10 +742,12 @@ func (s *Server) refreshBuiltinToolSchemas() {
 	const stage1Flag = "tool_schema_refresh_v8_stage1_cas"
 	const assetScopeFlag = "tool_list_assets_scope_stage3_cas"
 	const stage3AFlag = "tool_schema_refresh_v9_stage3a_cas"
+	const stage3BFlag = "tool_schema_refresh_v10_stage3b_cas"
 	stage1, _, _ := s.m.pg.GetSetting(stage1Flag)
 	assetScope, _, _ := s.m.pg.GetSetting(assetScopeFlag)
 	stage3A, _, _ := s.m.pg.GetSetting(stage3AFlag)
-	if stage1 == "true" && assetScope == "true" && stage3A == "true" {
+	stage3B, _, _ := s.m.pg.GetSetting(stage3BFlag)
+	if stage1 == "true" && assetScope == "true" && stage3A == "true" && stage3B == "true" {
 		return
 	}
 	failed := false
@@ -767,7 +770,7 @@ func (s *Server) refreshBuiltinToolSchemas() {
 		}
 	}
 	for _, sd := range agent.BuiltinToolSeeds() {
-		if stage1 != "true" || stage3A != "true" || sd.Key == "list_assets" {
+		if stage1 != "true" || stage3A != "true" || stage3B != "true" || sd.Key == "list_assets" {
 			refreshOne(sd.Key, sd.Desc, sd.Schema)
 		}
 	}
@@ -782,6 +785,9 @@ func (s *Server) refreshBuiltinToolSchemas() {
 	}
 	if stage3A != "true" {
 		_ = s.m.pg.SetSetting(stage3AFlag, "true")
+	}
+	if stage3B != "true" {
+		_ = s.m.pg.SetSetting(stage3BFlag, "true")
 	}
 	log.Printf("[tools] 已通过 CAS 校验刷新内置工具目录描述与 Schema(保留用户自定义)")
 }
@@ -847,7 +853,7 @@ func (s *Server) reseedMainAgentPrompt() {
 }
 
 func (s *Server) reseedPlannerPrompt() {
-	s.reseedBuiltinPromptCAS("planner", "planner_prompt_stage3a_push_assets_v4", "图谱资产内联摘要+有界证据直推说明")
+	s.reseedBuiltinPromptCAS("planner", "planner_prompt_stage3b_conclude_stall_v5", "目标非达成终态硬门禁+连续无进展停滞收敛说明")
 }
 
 func (s *Server) reseedWorkerPrompt() {
@@ -975,6 +981,23 @@ func (s *Server) seedPlannerDefaultBindings() {
 	if err := s.m.pg.AddAgentToToolBinding("planner", []string{"report_finding"}); err != nil {
 		log.Printf("[planner] report_finding 默认绑定失败: %v", err)
 		return
+	}
+	_ = s.m.pg.SetSetting(flag, "true")
+}
+
+// seedConcludeGoalBindings adds "planner" and "mainagent" to conclude_goal's binding
+// ONCE (guarded by settings flag planner_conclude_goal_v1) so existing databases
+// backfill the default binding without overriding a later manual UI unbind.
+func (s *Server) seedConcludeGoalBindings() {
+	const flag = "planner_conclude_goal_v1"
+	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
+		return
+	}
+	for _, agentKey := range []string{"planner", "mainagent"} {
+		if err := s.m.pg.AddAgentToToolBinding(agentKey, []string{"conclude_goal"}); err != nil {
+			log.Printf("[%s] conclude_goal 默认绑定失败: %v", agentKey, err)
+			return
+		}
 	}
 	_ = s.m.pg.SetSetting(flag, "true")
 }

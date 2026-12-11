@@ -245,3 +245,20 @@ func TestBootstrapAdmissionClearsQueuedPauseBarrier(t *testing.T) {
 		t.Fatal("bootstrap admission left the queued task behind the pause barrier")
 	}
 }
+
+func TestPlannerStalledCauseReturnsRunningIntentToFrontierAndBlocksExecution(t *testing.T) {
+	if !taskExecutionPaused(agent.AbortPlannerStalled) {
+		t.Fatal("AbortPlannerStalled must be classified as taskExecutionPaused so running intents return to open")
+	}
+	e := NewEngine(nil)
+	ctx := e.execContextFor(context.Background(), "t-stall")
+	e.Pause("t-stall", agent.AbortPlannerStalled)
+	if code, _, _, ok := agent.AbortReason(ctx); !ok || code != "planner_stalled" {
+		t.Fatalf("AbortReason = (%q, %v), want planner_stalled", code, ok)
+	}
+	task := &Task{ID: "t-stall", Status: "running", PendingPause: true, notify: make(chan struct{}, 1)}
+	e.paused.Delete(task.ID)
+	if e.taskExecutionAllowed(task) {
+		t.Fatal("taskExecutionAllowed must block execution while PendingPause is true")
+	}
+}

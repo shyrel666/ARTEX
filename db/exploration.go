@@ -87,8 +87,9 @@ type Node struct {
 	State         string          `json:"state"`
 	Origin        string          `json:"origin,omitempty"`
 	Owner         string          `json:"owner,omitempty"`
-	BlockedReason string          `json:"blocked_reason,omitempty"`
-	DeleteReason  string          `json:"delete_reason,omitempty"` // 仅意图假删除(state='deleted')时非空
+	BlockedReason  string          `json:"blocked_reason,omitempty"`
+	DeleteReason   string          `json:"delete_reason,omitempty"` // 仅意图假删除(state='deleted')时非空
+	ContentVersion int             `json:"content_version,omitempty"`
 	Anchors       []int64         `json:"anchors,omitempty"`
 	CreatedAt     time.Time       `json:"created_at"`
 	SourceTaskID  int64           `json:"source_task_id,omitempty"`
@@ -354,33 +355,298 @@ func (s *ExplorationStore) SetNodeState(id int64, state string) error {
 	return err
 }
 
-// MarkGoalProven records the proof and updates goal state in one transaction.
-func (s *ExplorationStore) MarkGoalProven(goal, evidence int64) error {
-	tx, err := s.db.Begin()
-	if err != nil {
-		return err
+const (
+	GoalStateOpen          = "open"
+	GoalStateMet           = "met"
+	GoalStateConcludedNone = "concluded_none"
+	GoalStateExhausted     = "exhausted"
+	GoalStateAbandoned     = "abandoned" // legacy non-met terminal state (read-compatible)
+)
+
+const (
+	GoalBlockerScopeConstraint = "scope_constraint"
+	GoalBlockerAuthRequired    = "auth_required"
+	GoalBlockerWAFOrEnvBlocked = "waf_or_env_blocked"
+	GoalBlockerBudgetExhausted = "budget_exhausted"
+)
+
+var (
+	ErrGoalNotFound       = errors.New("goal not found")
+	ErrGoalNotOpen        = errors.New("goal is not open")
+	ErrGoalVersionChanged = errors.New("goal content_version changed")
+)
+
+// ValidGoalBlockerKind reports whether k is one of the 4 structured blocker
+// categories required for GoalStateExhausted.
+func ValidGoalBlockerKind(k string) bool {
+	switch strings.TrimSpace(k) {
+	case GoalBlockerScopeConstraint, GoalBlockerAuthRequired, GoalBlockerWAFOrEnvBlocked, GoalBlockerBudgetExhausted:
+		return true
+	default:
+		return false
 	}
-	defer tx.Rollback()
-	if err := s.lockExplorationForGraphWrite(context.Background(), tx); err != nil {
-		return err
+}
+
+// IsGoalConcludedState reports whether a goal node state is a terminal outcome
+// (met, concluded_none, exhausted, or legacy abandoned).
+func IsGoalConcludedState(state string) bool {
+	switch state {
+	case GoalStateMet, GoalStateConcludedNone, GoalStateExhausted, GoalStateAbandoned:
+		return true
+	default:
+		return false
+	}
+}
+
+// GoalConclusion describes a transactional goal terminal transition (met,
+// concluded_none, or exhausted) along with its supporting evidence IDs.
+type GoalConclusion struct {
+	State           string
+	ExpectedVersion *int
+	EvidenceIDs     []int64
+	Reason          string
+	BlockerKind     string
+	ScopeBasis      string
+	ScopeAssetIDs   []int64
+	Actor           string
+}
+
+// GoalCompletion aggregates all goal nodes belonging to one exploration.
+type GoalCompletion struct {
+	Total          int  `json:"total"`
+	Open           int  `json:"open"`
+	Met            int  `json:"met"`
+	ConcludedNone  int  `json:"concluded_none"`
+	Exhausted      int  `json:"exhausted"`
+	Abandoned      int  `json:"abandoned"`
+	AllMet         bool `json:"all_met"`
+	AllConcluded   bool `json:"all_concluded"`
+	HasNonMetFinal bool `json:"has_non_met_final"`
+}
+
+// GoalTransition is returned by ConcludeGoal after committing the goal state,
+// payload conclusion metadata, proof edges, and post-commit GoalCompletion snapshot.
+type GoalTransition struct {
+	GoalID         int64
+	PrevState      string
+	NewState       string
+	ContentVersion int
+	Completion     GoalCompletion
+}
+
+func isSQLiteDriver(d *sql.DB) bool {
+	if d == nil {
+		return false
+	}
+	return strings.Contains(strings.ToLower(fmt.Sprintf("%T", d.Driver())), "sqlite")
+}
+
+// GoalCompletion computes the current aggregate terminal status of all goals in
+// this exploration (treating legacy 'abandoned' as a non-met concluded state).
+func (s *ExplorationStore) GoalCompletion(ctx context.Context) (GoalCompletion, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return goalCompletionQuery(ctx, s.db, s.expID)
+}
+
+func goalCompletionQuery(ctx context.Context, q interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}, expID int64) (GoalCompletion, error) {
+	var c GoalCompletion
+	err := q.QueryRowContext(ctx, `SELECT
+		COUNT(*),
+		COALESCE(SUM(CASE WHEN state='open' THEN 1 ELSE 0 END), 0),
+		COALESCE(SUM(CASE WHEN state='met' THEN 1 ELSE 0 END), 0),
+		COALESCE(SUM(CASE WHEN state='concluded_none' THEN 1 ELSE 0 END), 0),
+		COALESCE(SUM(CASE WHEN state='exhausted' THEN 1 ELSE 0 END), 0),
+		COALESCE(SUM(CASE WHEN state='abandoned' THEN 1 ELSE 0 END), 0)
+	FROM exploration_nodes
+	WHERE exploration_id=$1 AND kind='goal'`, expID).Scan(
+		&c.Total, &c.Open, &c.Met, &c.ConcludedNone, &c.Exhausted, &c.Abandoned,
+	)
+	if err != nil {
+		return GoalCompletion{}, err
+	}
+	c.AllMet = c.Total > 0 && c.Met == c.Total
+	c.AllConcluded = c.Total > 0 && c.Open == 0
+	c.HasNonMetFinal = (c.ConcludedNone + c.Exhausted + c.Abandoned) > 0
+	return c, nil
+}
+
+// ConcludeGoal atomically validates that goalID belongs to this exploration, is
+// currently 'open', and matches ExpectedVersion (when non-nil), then transitions
+// it to met / concluded_none / exhausted, records conclusion metadata + proof
+// edges, and returns the updated GoalCompletion inside the same transaction.
+func (s *ExplorationStore) ConcludeGoal(ctx context.Context, goalID int64, conclusion GoalConclusion) (GoalTransition, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	targetState := strings.TrimSpace(conclusion.State)
+	switch targetState {
+	case GoalStateMet, GoalStateConcludedNone:
+	case GoalStateExhausted:
+		if !ValidGoalBlockerKind(conclusion.BlockerKind) {
+			return GoalTransition{}, fmt.Errorf("exhausted 目标必须提供合法的 blocker_kind")
+		}
+	default:
+		return GoalTransition{}, fmt.Errorf("不支持的目标终态 %q", targetState)
 	}
 
-	result, err := tx.Exec(`UPDATE exploration_nodes SET state='met', blocked_reason=NULL,
-		content_version=content_version+1 WHERE id=$1 AND exploration_id=$2 AND kind='goal'`, goal, s.expID)
-	if err != nil {
-		return err
+	evIDs := make([]int64, 0, len(conclusion.EvidenceIDs))
+	seenEv := make(map[int64]bool, len(conclusion.EvidenceIDs))
+	for _, id := range conclusion.EvidenceIDs {
+		if id > 0 && !seenEv[id] {
+			seenEv[id] = true
+			evIDs = append(evIDs, id)
+		}
 	}
-	if n, err := result.RowsAffected(); err != nil {
-		return err
+	if len(evIDs) == 0 {
+		return GoalTransition{}, fmt.Errorf("目标结案必须关联至少 1 条证据节点")
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return GoalTransition{}, err
+	}
+	defer tx.Rollback()
+
+	sqliteMode := isSQLiteDriver(s.db.DB)
+	if !sqliteMode {
+		if err := s.lockExplorationForGraphWrite(ctx, tx); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return GoalTransition{}, ErrGoalNotFound
+			}
+			return GoalTransition{}, err
+		}
+	}
+
+	selectGoalSQL := `SELECT state, content_version, payload FROM exploration_nodes WHERE id=$1 AND exploration_id=$2 AND kind='goal'`
+	if !sqliteMode {
+		selectGoalSQL += ` FOR UPDATE`
+	}
+	var (
+		curState   string
+		curVersion int
+		rawPayload []byte
+	)
+	if err := tx.QueryRowContext(ctx, selectGoalSQL, goalID, s.expID).Scan(&curState, &curVersion, &rawPayload); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return GoalTransition{}, ErrGoalNotFound
+		}
+		return GoalTransition{}, err
+	}
+	if curState != GoalStateOpen {
+		return GoalTransition{}, fmt.Errorf("%w: current state is %s", ErrGoalNotOpen, curState)
+	}
+	if conclusion.ExpectedVersion != nil && curVersion != *conclusion.ExpectedVersion {
+		return GoalTransition{}, fmt.Errorf("%w: expected %d, current %d", ErrGoalVersionChanged, *conclusion.ExpectedVersion, curVersion)
+	}
+
+	payload := map[string]any{}
+	if len(rawPayload) > 0 {
+		_ = json.Unmarshal(rawPayload, &payload)
+	}
+	if payload == nil {
+		payload = map[string]any{}
+	}
+	concMeta := map[string]any{
+		"state":        targetState,
+		"evidence_ids": evIDs,
+		"concluded_at": time.Now().UTC().Format(time.RFC3339),
+	}
+	if r := strings.TrimSpace(conclusion.Reason); r != "" {
+		concMeta["reason"] = r
+	}
+	if bk := strings.TrimSpace(conclusion.BlockerKind); bk != "" {
+		concMeta["blocker_kind"] = bk
+	}
+	if sb := strings.TrimSpace(conclusion.ScopeBasis); sb != "" {
+		concMeta["scope_basis"] = sb
+	}
+	if len(conclusion.ScopeAssetIDs) > 0 {
+		concMeta["scope_asset_ids"] = conclusion.ScopeAssetIDs
+	}
+	if act := strings.TrimSpace(conclusion.Actor); act != "" {
+		concMeta["actor"] = act
+	}
+	payload["conclusion"] = concMeta
+	encodedPayload, err := json.Marshal(payload)
+	if err != nil {
+		return GoalTransition{}, err
+	}
+
+	var blockedReason any
+	if targetState == GoalStateExhausted {
+		blockedReason = strings.TrimSpace(conclusion.BlockerKind)
+	}
+	res, err := tx.ExecContext(ctx, `UPDATE exploration_nodes
+		SET state=$1, payload=$2, blocked_reason=$3, content_version=content_version+1, completed_at=CURRENT_TIMESTAMP
+		WHERE id=$4 AND exploration_id=$5 AND kind='goal' AND state='open' AND content_version=$6`,
+		targetState, string(encodedPayload), blockedReason, goalID, s.expID, curVersion)
+	if err != nil {
+		return GoalTransition{}, err
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return GoalTransition{}, err
 	} else if n == 0 {
+		return GoalTransition{}, ErrGoalVersionChanged
+	}
+
+	for _, evID := range evIDs {
+		var exists bool
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM exploration_nodes WHERE id=$1)`, evID).Scan(&exists); err != nil {
+			return GoalTransition{}, err
+		}
+		if exists {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO exploration_edges(exploration_id, src_id, rel, dst_id)
+				VALUES ($1,$2,$3,$4) ON CONFLICT (exploration_id, src_id, rel, dst_id) DO NOTHING`,
+				s.expID, evID, RelProves, goalID); err != nil {
+				return GoalTransition{}, err
+			}
+		}
+	}
+
+	comp, err := goalCompletionQuery(ctx, tx, s.expID)
+	if err != nil {
+		return GoalTransition{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return GoalTransition{}, err
+	}
+	return GoalTransition{
+		GoalID:         goalID,
+		PrevState:      curState,
+		NewState:       targetState,
+		ContentVersion: curVersion + 1,
+		Completion:     comp,
+	}, nil
+}
+
+// MarkGoalProven records the proof and updates goal state via the unified
+// ConcludeGoal transaction (remaining idempotent when an already-met goal has an
+// additional proof edge attached by legacy callers).
+func (s *ExplorationStore) MarkGoalProven(goal, evidence int64) error {
+	_, err := s.ConcludeGoal(context.Background(), goal, GoalConclusion{
+		State:       GoalStateMet,
+		EvidenceIDs: []int64{evidence},
+	})
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, ErrGoalNotFound) {
 		return sql.ErrNoRows
 	}
-	if _, err := tx.Exec(`INSERT INTO exploration_edges(exploration_id, src_id, rel, dst_id)
-		VALUES ($1,$2,$3,$4) ON CONFLICT (exploration_id, src_id, rel, dst_id) DO NOTHING`,
-		s.expID, evidence, RelProves, goal); err != nil {
-		return err
+	if errors.Is(err, ErrGoalNotOpen) {
+		node, gerr := s.GetNode(goal)
+		if gerr == nil && node != nil && node.Kind == KindGoal && node.State == GoalStateMet {
+			_, lerr := s.db.Exec(`INSERT INTO exploration_edges(exploration_id, src_id, rel, dst_id)
+				VALUES ($1,$2,$3,$4) ON CONFLICT (exploration_id, src_id, rel, dst_id) DO NOTHING`,
+				s.expID, evidence, RelProves, goal)
+			return lerr
+		}
 	}
-	return tx.Commit()
+	return err
 }
 
 // Lock the exploration before its graph rows to serialize with cascading deletion.
@@ -401,22 +667,123 @@ func (s *ExplorationStore) lockIntentCleanupTask(ctx context.Context, tx *sql.Tx
 }
 
 // UpdateGoalPayload rewrites a goal node's payload text (and optional vulnclass);
-// scoped to kind='goal' so it can never mutate an intent/fact by id. Returns an
-// error if no such goal exists in this exploration.
+// scoped to kind='goal' so it can never mutate an intent/fact by id. When text or
+// vulnclass materially changes on a non-open goal, it atomically resets state='open',
+// increments content_version, clears stale proof edges, and archives the prior
+// conclusion in payload.conclusion_history.
 func (s *ExplorationStore) UpdateGoalPayload(id int64, text, vulnclass string) error {
-	payload := map[string]any{"text": text}
-	if vulnclass != "" {
-		payload["vulnclass"] = vulnclass
+	_, _, err := s.UpdateGoalPayloadWithState(context.Background(), id, text, vulnclass)
+	return err
+}
+
+// UpdateGoalPayloadWithState performs UpdateGoalPayload and reports whether the
+// goal definition materially changed and whether a terminal goal was reopened to 'open'.
+func (s *ExplorationStore) UpdateGoalPayloadWithState(ctx context.Context, id int64, text, vulnclass string) (changed, reopened bool, err error) {
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	raw, _ := json.Marshal(payload)
-	res, err := s.db.Exec(`UPDATE exploration_nodes SET payload=$1 WHERE id=$2 AND exploration_id=$3 AND kind='goal'`, string(raw), id, s.expID)
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return err
+		return false, false, err
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		return fmt.Errorf("目标不存在")
+	defer tx.Rollback()
+
+	sqliteMode := isSQLiteDriver(s.db.DB)
+	if !sqliteMode {
+		if err := s.lockExplorationForGraphWrite(ctx, tx); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return false, false, fmt.Errorf("目标不存在")
+			}
+			return false, false, err
+		}
 	}
-	return nil
+
+	selectSQL := `SELECT state, payload FROM exploration_nodes WHERE id=$1 AND exploration_id=$2 AND kind='goal'`
+	if !sqliteMode {
+		selectSQL += ` FOR UPDATE`
+	}
+	var (
+		curState   string
+		rawPayload []byte
+	)
+	if err := tx.QueryRowContext(ctx, selectSQL, id, s.expID).Scan(&curState, &rawPayload); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, false, fmt.Errorf("目标不存在")
+		}
+		return false, false, err
+	}
+
+	existing := map[string]any{}
+	if len(rawPayload) > 0 {
+		_ = json.Unmarshal(rawPayload, &existing)
+	}
+	oldText, _ := existing["text"].(string)
+	oldVC, _ := existing["vulnclass"].(string)
+	newText := strings.TrimSpace(text)
+	newVC := strings.TrimSpace(vulnclass)
+	changed = strings.TrimSpace(oldText) != newText || strings.TrimSpace(oldVC) != newVC
+	if !changed {
+		return false, false, tx.Commit()
+	}
+
+	nextPayload := map[string]any{"text": newText}
+	if newVC != "" {
+		nextPayload["vulnclass"] = newVC
+	}
+	var history []any
+	if prevHist, ok := existing["conclusion_history"].([]any); ok {
+		history = append(history, prevHist...)
+	}
+	if curState != GoalStateOpen {
+		reopened = true
+		archived := map[string]any{
+			"state":         curState,
+			"previous_text": strings.TrimSpace(oldText),
+			"reopened_at":   time.Now().UTC().Format(time.RFC3339),
+		}
+		if strings.TrimSpace(oldVC) != "" {
+			archived["previous_vulnclass"] = strings.TrimSpace(oldVC)
+		}
+		if prevConc, ok := existing["conclusion"].(map[string]any); ok {
+			for k, v := range prevConc {
+				if _, exists := archived[k]; !exists {
+					archived[k] = v
+				}
+			}
+		}
+		history = append(history, archived)
+		if len(history) > 20 {
+			history = history[len(history)-20:]
+		}
+	} else if prevConc, ok := existing["conclusion"]; ok {
+		nextPayload["conclusion"] = prevConc
+	}
+	if len(history) > 0 {
+		nextPayload["conclusion_history"] = history
+	}
+	encoded, err := json.Marshal(nextPayload)
+	if err != nil {
+		return false, false, err
+	}
+
+	if reopened {
+		if _, err := tx.ExecContext(ctx, `UPDATE exploration_nodes
+			SET payload=$1, state='open', blocked_reason=NULL, completed_at=NULL, content_version=content_version+1
+			WHERE id=$2 AND exploration_id=$3 AND kind='goal'`, string(encoded), id, s.expID); err != nil {
+			return false, false, err
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM exploration_edges
+			WHERE exploration_id=$1 AND rel=$2 AND dst_id=$3`, s.expID, RelProves, id); err != nil {
+			return false, false, err
+		}
+	} else {
+		if _, err := tx.ExecContext(ctx, `UPDATE exploration_nodes
+			SET payload=$1, content_version=content_version+1
+			WHERE id=$2 AND exploration_id=$3 AND kind='goal'`, string(encoded), id, s.expID); err != nil {
+			return false, false, err
+		}
+	}
+	return true, reopened, tx.Commit()
 }
 
 // DeleteGoal hard-deletes a goal node; scoped to kind='goal' so it can never drop
@@ -1009,9 +1376,13 @@ WHERE exploration_id=$1 AND kind='intent' AND state='open'`, s.expID).Scan(&n)
 
 // GetNode returns one node of this exploration by id (nil, nil if not found).
 func (s *ExplorationStore) GetNode(id int64) (*Node, error) {
-	n, err := scanNode(s.db.QueryRow(`SELECT `+nodeCols+` FROM exploration_nodes WHERE id=$1 AND exploration_id=$2`, id, s.expID))
+	var ver int
+	n, err := scanNode(s.db.QueryRow(`SELECT `+nodeCols+`, COALESCE(content_version, 0) FROM exploration_nodes WHERE id=$1 AND exploration_id=$2`, id, s.expID), &ver)
 	if err == sql.ErrNoRows {
 		return nil, nil
+	}
+	if n != nil {
+		n.ContentVersion = ver
 	}
 	return n, err
 }

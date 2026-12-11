@@ -423,7 +423,7 @@ func TestCacheTransportSessionIDAvailableWithoutTranscriptStore(t *testing.T) {
 	// 2. Planner with tx == nil
 	p := NewPlanner(prov, cfg.Model, workDir, nil, 128000, 1)
 	p.SetNonStreaming(func() bool { return true })
-	if _, _, err := p.Plan(t.Context(), 1, nil, nil, "test goal", nil, nil, nil); err != nil {
+	if _, _, _, err := p.Plan(t.Context(), 1, nil, nil, "test goal", nil, nil, nil); err != nil {
 		t.Fatalf("Planner.Plan(tx=nil): %v", err)
 	}
 

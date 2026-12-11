@@ -217,6 +217,10 @@ func newServer(ctx context.Context, m *Manager, skillDir, dataDir, keyDir string
 		defer s.cfgMu.Unlock()
 		return s.llmOn
 	})
+	s.engine.SetPauseTaskHandler(func(t *Task, cause error) error {
+		_, err := s.applyTaskControlWithCause(t, "pause", cause)
+		return err
+	})
 	// Wire DB-stored prompt templates into the agents (新版方案 §3.3 / §5a). With no
 	// override row, agents keep their built-in defaults — behavior is unchanged.
 	if m.pg != nil {
@@ -357,6 +361,11 @@ func (s *Server) restoreTaskRuntimes() {
 		}
 		if lifecycle.Paused {
 			s.engine.Pause(t.ID, agent.AbortPausedOnReload)
+		} else if lifecycle.PendingPause && !isTerminalStatus(lifecycle.Status) {
+			s.engine.Pause(t.ID, agent.AbortPlannerStalled)
+			if err := m.ApplyTaskPause(t.ID); err != nil {
+				log.Printf("[engine] task %s 重启收敛待执行停滞暂停失败(保留内存暂停屏障): %v", t.ID, err)
+			}
 		}
 		// 任务级超时:为每个未终态、带 timeout 的任务起 deadline 协调器,独立于 planner/worker
 		// loop——非活跃任务重启后也能在到点后被收尾(deadline 已过则立即走收尾时序)。
@@ -374,7 +383,7 @@ func (s *Server) restoreTaskRuntimes() {
 			continue
 		}
 		if lifecycle.QueueMode == "bootstrap" {
-			if !lifecycle.Paused {
+			if !lifecycle.Paused && !lifecycle.PendingPause {
 				s.startTaskBootstrap(t, false)
 			}
 			continue

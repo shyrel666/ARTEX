@@ -156,6 +156,10 @@ type Engine struct {
 	// readiness reports whether a global LLM provider is configured — the signal behind
 	// Ready()/the llm_configured indicator. Wired once at startup; nil → not ready.
 	readiness func() bool
+	// pauseTask delegates task-level persistent pause (e.g. planner_stalled) to
+	// Server.applyTaskControlWithCause; falls back to Manager.ApplyTaskPause if unset.
+	pauseTask              func(t *Task, cause error) error
+	stallPauseRetryBackoff time.Duration
 }
 
 type taskRuntime struct {
@@ -174,6 +178,44 @@ type workExecution struct {
 func (e *Engine) nextPlannerRound(taskID string) int {
 	v, _ := e.plannerRound.LoadOrStore(taskID, new(atomic.Int64))
 	return int(v.(*atomic.Int64).Add(1))
+}
+
+func (e *Engine) SetPauseTaskHandler(fn func(t *Task, cause error) error) {
+	e.pauseTask = fn
+}
+
+func (e *Engine) persistStalledPauseWithRetry(ctx context.Context, t *Task) {
+	if e == nil || t == nil {
+		return
+	}
+	backoff := e.stallPauseRetryBackoff
+	if backoff <= 0 {
+		backoff = 200 * time.Millisecond
+	}
+	for ctx.Err() == nil && !e.closing.Load() && !e.IsDeleting(t.ID) {
+		lc := t.lifecycleSnapshot()
+		if lc.Paused || isTerminalStatus(lc.Status) {
+			return
+		}
+		if !lc.PendingPause && (e.m == nil || !e.m.IsTaskPendingPause(t.ID)) {
+			return
+		}
+		// Ensure memory barrier stays sealed across retries (never Resume on error).
+		e.Pause(t.ID, agent.AbortPlannerStalled)
+		var err error
+		if e.pauseTask != nil {
+			err = e.pauseTask(t, agent.AbortPlannerStalled)
+		} else if e.m != nil {
+			err = e.m.ApplyTaskPause(t.ID)
+		}
+		if err == nil || t.lifecycleSnapshot().Paused {
+			return
+		}
+		log.Printf("[planner] task %s 停滞自动暂停落库失败，保持内存暂停屏障稍后重试: %v", t.ID, err)
+		if sleepCtx(ctx, backoff) {
+			return
+		}
+	}
 }
 
 // Pause stops a task: marks it paused AND cancels any in-flight planner/worker run
@@ -911,7 +953,21 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 		if !e.beginTaskOperation(t.ID) {
 			return
 		}
-		defer e.decInflight(t.ID)
+		inflightHeld := true
+		releaseInflight := func() {
+			if inflightHeld {
+				inflightHeld = false
+				e.decInflight(t.ID)
+			}
+		}
+		defer releaseInflight()
+
+		if t.lifecycleSnapshot().PendingPause || (e.m != nil && e.m.IsTaskPendingPause(t.ID)) {
+			e.Pause(t.ID, agent.AbortPlannerStalled)
+			releaseInflight()
+			e.persistStalledPauseWithRetry(ctx, t)
+			return
+		}
 		if !e.taskExecutionAllowed(t) {
 			return
 		}
@@ -919,23 +975,25 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 		if execCtx.Err() != nil {
 			return
 		}
-		// goalless（人工直投）分支：任务已无 open 目标时 planner 不跑——跑了会重判
+		// goalless / all-concluded 分支：任务已无 open 目标时 planner 不跑——跑了会重判
 		// met→cancelExec 杀掉用户经主 agent 直投的意图。是否结束改由 frontier 决定：
-		// 还有 open/running 意图 → 保持 running、静默等待；意图已全部跑干 → 落 done。
-		// 整段纯 Go、不触发任何 LLM 调用，也不打规划轮 marker。
+		// 还有 open/running 意图 → 保持 running、静默等待；意图已全部跑干且同事务复核无
+		// 新增/重开 open 目标 → 落 done。整段纯 Go、不触发任何 LLM 调用，也不打规划轮 marker。
 		if open, err := t.Store.HasOpenGoal(); err == nil && !open {
-			t.drainTriggers() // 丢弃累积的 done/finding 触发，避免 goalless 长会话里无界增长
+			t.drainTriggers() // 丢弃累积的 done/finding 触发，避免长会话里无界增长
 			if active, err := t.Store.HasActiveIntent(); err == nil && !active {
-				// frontier 抽干且无在跑意图 → 收尾。用 Guarded 版做 CAS，避免踩到并发的
-				// pause/delete/超时收尾的状态转换。
-				if won, err := e.m.CompleteActiveTask(execCtx, t.ID); err != nil {
+				comp, _ := t.Store.GoalCompletion(execCtx)
+				if won, err := e.m.CompleteActiveTaskWhenDrained(execCtx, t.ID); err != nil {
 					log.Printf("[goalless] task %s 收尾落 done 失败: %v", t.ID, err)
 				} else if won {
-					e.emitActivity(t, db.Activity{Worker: "system", Kind: "text",
-						Summary: "目标已全部达成，直投意图已执行完毕，任务结束"})
+					summary := "目标已全部达成，直投意图已执行完毕，任务结束"
+					if comp.HasNonMetFinal {
+						summary = "全部目标已结案，在途意图已执行完毕，任务结束"
+					}
+					e.emitActivity(t, db.Activity{Worker: "system", Kind: "text", Summary: summary})
 				}
 			}
-			return // goalless 分支永不进入 planner.Plan
+			return // 无 open 目标分支永不进入 planner.Plan
 		}
 		e.stampFirstRun(t) // 首次真正规划 → 盖 first_run_at + 算 deadline(仅带 timeout 的任务)
 		e.touch(t.ID)
@@ -943,6 +1001,21 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 		ectx := e.clockCtx(execCtx, t, false) // cancellable by Pause; 带任务 deadline
 		if ectx.Err() != nil || !e.taskExecutionAllowed(t) {
 			return
+		}
+		taskIDInt, _ := strconv.ParseInt(t.ID, 10, 64)
+		var roundSeq int64
+		var stallRounds int
+		if e.m != nil && e.m.pg != nil && taskIDInt > 0 {
+			var pending bool
+			if rseq, nprog, pp, rerr := e.m.pg.ReadTaskPlannerState(ectx, taskIDInt); rerr == nil {
+				roundSeq, stallRounds, pending = rseq, nprog, pp
+			}
+			if pending {
+				e.Pause(t.ID, agent.AbortPlannerStalled)
+				releaseInflight()
+				e.persistStalledPauseWithRetry(ctx, t)
+				return
+			}
 		}
 		log.Printf("[planner] task %s 规划中…(%s 触发)", t.ID, src)
 		// round marker: each Plan() is one planner round; emit a boundary so the
@@ -956,9 +1029,10 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 		if src == "heartbeat" && len(triggers) == 0 {
 			planCtx = llmrec.WithCallReason(planCtx, llmrec.CallReasonPlannerHeartbeat)
 		}
-		taskIDInt, _ := strconv.ParseInt(t.ID, 10, 64)
+		roundMeta := &agent.PlannerRoundMeta{StallRounds: stallRounds}
+		planCtx = agent.WithPlannerRoundMeta(planCtx, roundMeta)
 		e.BeginLLMCall(t.ID)
-		met, reason, err := planner.Plan(planCtx, taskIDInt, e.m.assets, t.Store, t.Goal, triggers, t.Guard.Hooks(), emit)
+		met, reason, termReason, err := planner.Plan(planCtx, taskIDInt, e.m.assets, t.Store, t.Goal, triggers, t.Guard.Hooks(), emit)
 		e.EndLLMCall(t.ID)
 		switch {
 		case ectx.Err() != nil:
@@ -967,19 +1041,50 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 			log.Printf("[planner] task %s 规划出错: %v", t.ID, err)
 		case met:
 			log.Printf("[planner] task %s 判定目标达成: %s", t.ID, reason)
-			// 所有目标达成 → 持久化任务状态为 done（前端 DTO 会优先展示该终态）。
+			// 所有目标均为 met → 持久化任务状态为 done 并立即取消在跑 worker。
 			won, err := e.m.CompleteActiveTask(ectx, t.ID)
 			if err != nil {
 				log.Printf("[planner] task %s 标记完成落库失败: %v", t.ID, err)
 			}
-			// 任务已判完成 → 立刻取消在跑的 worker：它们手头的意图跑出来也没意义了。
-			// 下一轮 worker 循环撞终态门就不再领新意图;被取消的这批走下方"任务已完成"分支
-			// 归为 stopped(而非 blocked)。
 			if won {
 				e.cancelExec(t.ID, agent.AbortGoalMet)
 			}
 		default:
 			log.Printf("[planner] task %s 规划完成", t.ID)
+			// 混合/非达成终态收束（含 concluded_none / exhausted）：不触发 AbortGoalMet，
+			// 仅当无在途意图且同事务确认无 open 目标时才自然落 done。
+			if comp, cerr := t.Store.GoalCompletion(ectx); cerr == nil && comp.AllConcluded {
+				if won, cerr := e.m.CompleteActiveTaskWhenDrained(ectx, t.ID); cerr != nil {
+					log.Printf("[planner] task %s 结案收尾落 done 失败: %v", t.ID, cerr)
+				} else if won {
+					e.emitActivity(t, db.Activity{Worker: "system", Kind: "text",
+						Summary: "全部目标已结案且无在途意图，任务结束"})
+					e.touch(t.ID)
+					return
+				}
+			}
+			// S3-4b：仅正常完成（ReasonCompleted 且无错误）的有效规划轮参与进展指纹结算。
+			if termReason == harness.ReasonCompleted && e.m != nil && taskIDInt > 0 {
+				prog, ferr := e.m.FinishTaskPlannerRound(ectx, t, roundSeq+1, db.PlannerRoundCommit{
+					AddedIntentIDs: roundMeta.AddedIntentIDs,
+				})
+				if ferr != nil {
+					log.Printf("[planner] task %s 结算规划进展失败: %v", t.ID, ferr)
+				} else if prog.PendingPause {
+					// 满 6 轮无进展：先在内存原子置 Pause 封住 taskExecutionAllowed，
+					// 释放本轮 decInflight 后再持久化暂停（失败保持内存暂停屏障并重试）。
+					e.Pause(t.ID, agent.AbortPlannerStalled)
+					e.emitActivity(t, db.Activity{
+						Worker:  "system",
+						Kind:    "text",
+						Summary: fmt.Sprintf("Planner 连续 %d 轮有效规划无实质进展，已触发停滞熔断自动暂停任务", prog.NoProgressRounds),
+					})
+					e.touch(t.ID)
+					releaseInflight()
+					e.persistStalledPauseWithRetry(ctx, t)
+					return
+				}
+			}
 		}
 		e.touch(t.ID)
 	}
@@ -1338,7 +1443,7 @@ func (e *Engine) runDetachedIntent(ctx context.Context, t *Task, intentID int64,
 
 func (e *Engine) taskExecutionAllowed(t *Task) bool {
 	state := t.lifecycleSnapshot()
-	return !e.closing.Load() && !state.Paused && !state.Queued && !isTerminalStatus(state.Status) &&
+	return !e.closing.Load() && !state.Paused && !state.PendingPause && !state.Queued && !isTerminalStatus(state.Status) &&
 		!e.IsPaused(t.ID) && !e.isSettling(t.ID) && !e.IsDeleting(t.ID)
 }
 
@@ -1357,7 +1462,7 @@ func taskExecutionPaused(cause error) bool {
 	}
 	switch abort.Code {
 	case "paused_by_user", "paused_by_orchestrator", "paused_on_reload", "paused_race_guard",
-		"queued_for_admission", "llm_unavailable_queued", "task_deleted":
+		"queued_for_admission", "llm_unavailable_queued", "task_deleted", "planner_stalled":
 		return true
 	default:
 		return false

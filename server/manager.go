@@ -62,6 +62,9 @@ type Task struct {
 	PlanHeartbeatSeconds int                    `json:"plan_heartbeat_seconds"` // planner 心跳触发间隔(秒)
 	CoverageEnabled      bool                   `json:"coverage_enabled"`       // 资产覆盖度功能开关(创建时定,默认开)
 	StrictScope          bool                   `json:"strict_scope"`           // 严格范围门禁开关(默认关)
+	PlannerRoundSeq      int64                  `json:"planner_round_seq,omitempty"`
+	NoProgressRounds     int                    `json:"no_progress_rounds,omitempty"`
+	PendingPause         bool                   `json:"pending_pause,omitempty"`
 	FirstRunAt           int64                  `json:"first_run_at,omitempty"`
 	DeadlineAt           int64                  `json:"deadline_at,omitempty"`
 	Store                *pgdb.ExplorationStore `json:"-"`
@@ -96,11 +99,14 @@ type taskLifecycleState struct {
 	CompletedAt   int64
 	FirstRunAt    int64
 	DeadlineAt    int64
-	SourceTaskIDs []int64
-	CompanyIDs    []int64
-	CategoryID    *int64
-	CategoryName  string
-	StrictScope   bool
+	SourceTaskIDs    []int64
+	CompanyIDs       []int64
+	CategoryID       *int64
+	CategoryName     string
+	StrictScope      bool
+	PlannerRoundSeq  int64
+	NoProgressRounds int
+	PendingPause     bool
 }
 
 func (t *Task) lifecycleSnapshot() taskLifecycleState {
@@ -126,9 +132,12 @@ func (t *Task) lifecycleSnapshotLocked() taskLifecycleState {
 		DeadlineAt:    t.DeadlineAt,
 		SourceTaskIDs: append([]int64(nil), t.SourceTaskIDs...),
 		CompanyIDs:    append([]int64(nil), t.CompanyIDs...),
-		CategoryID:    cloneInt64Ptr(t.CategoryID),
-		CategoryName:  t.CategoryName,
-		StrictScope:   t.StrictScope,
+		CategoryID:       cloneInt64Ptr(t.CategoryID),
+		CategoryName:     t.CategoryName,
+		StrictScope:      t.StrictScope,
+		PlannerRoundSeq:  t.PlannerRoundSeq,
+		NoProgressRounds: t.NoProgressRounds,
+		PendingPause:     t.PendingPause,
 	}
 }
 
@@ -154,6 +163,9 @@ func (t *Task) updateLifecycle(update func(*taskLifecycleState)) {
 	t.CategoryID = cloneInt64Ptr(state.CategoryID)
 	t.CategoryName = state.CategoryName
 	t.StrictScope = state.StrictScope
+	t.PlannerRoundSeq = state.PlannerRoundSeq
+	t.NoProgressRounds = state.NoProgressRounds
+	t.PendingPause = state.PendingPause
 	t.lifecycleMu.Unlock()
 }
 
@@ -267,9 +279,10 @@ type Manager struct {
 	gateMu            sync.Mutex
 	gates             map[int64]*traffic.TaskGate // key = PG task_id（仅严格模式活跃任务）
 	gateTaskMu        map[int64]*sync.Mutex       // per-task serialization for Ensure/Refresh/Close
-	gatePolicyEpoch   uint64                      // incremented under gateMu on global rule / company scope refresh
-	gateVer           atomic.Uint64               // 全局单调策略版本号
-	compilePolicyHook func(taskID int64) (*scope.Policy, error)
+	gatePolicyEpoch    uint64                      // incremented under gateMu on global rule / company scope refresh
+	gateVer            atomic.Uint64               // 全局单调策略版本号
+	compilePolicyHook  func(taskID int64) (*scope.Policy, error)
+	applyTaskPauseHook func(id string) error // optional test hook simulating transient ApplyTaskPause errors
 }
 
 // Settings keys the UI toggles at runtime.
@@ -887,9 +900,12 @@ func taskFromPG(pt *pgdb.Task, store *pgdb.ExplorationStore, ic *intercept.Inter
 		SourceTaskIDs:  append([]int64(nil), pt.SourceTaskIDs...),
 		CompanyIDs:     append([]int64(nil), pt.CompanyIDs...),
 		TimeoutSeconds: pt.TimeoutSeconds, PlanHeartbeatSeconds: pt.PlanHeartbeatSeconds,
-		CoverageEnabled: pt.CoverageEnabled,
-		StrictScope:     pt.StrictScope,
-		FirstRunAt:      unixOrZero(pt.FirstRunAt), DeadlineAt: unixOrZero(pt.DeadlineAt),
+		CoverageEnabled:  pt.CoverageEnabled,
+		StrictScope:      pt.StrictScope,
+		PlannerRoundSeq:  pt.PlannerRoundSeq,
+		NoProgressRounds: pt.NoProgressRounds,
+		PendingPause:     pt.PendingPause,
+		FirstRunAt:       unixOrZero(pt.FirstRunAt), DeadlineAt: unixOrZero(pt.DeadlineAt),
 		Store: store, Guard: guard.NewWithInterceptor(ic), notify: make(chan struct{}, 1),
 	}
 }
@@ -1201,15 +1217,54 @@ func (m *Manager) ApplyTaskAdmission(id, expectedStatus, status string, queued b
 		return fmt.Errorf("invalid queue mode %q", mode)
 	}
 
+	tx, err := m.pg.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	var (
+		expID           int64
+		wasPausedInDB   bool
+		wasPendingInDB  bool
+	)
+	err = tx.QueryRow(`SELECT exploration_id, paused, COALESCE(pending_pause, false)
+		FROM tasks WHERE id=$1 AND deleted_at IS NULL AND status=$2 FOR UPDATE`,
+		n, expectedStatus).Scan(&expID, &wasPausedInDB, &wasPendingInDB)
+	if errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("task %s lifecycle changed before admission (expected status %q)", id, expectedStatus)
+	}
+	if err != nil {
+		return err
+	}
+
+	resetStall := wasPausedInDB || wasPendingInDB || pgdb.IsTerminal(expectedStatus)
+	var freshFPArg any
+	if resetStall {
+		fp, ferr := m.pg.SnapshotPlannerBaselineTx(context.Background(), tx, n, expID)
+		if ferr != nil {
+			return ferr
+		}
+		rawFP, merr := json.Marshal(fp)
+		if merr != nil {
+			return merr
+		}
+		freshFPArg = string(rawFP)
+	}
+
 	var queuedAt, completedAt, firstRunAt, deadlineAt sql.NullTime
 	var committedMode, committedStatus string
-	err = m.pg.QueryRow(`UPDATE tasks
+	var committedNoProgress int
+	err = tx.QueryRow(`UPDATE tasks
 	SET status=CASE WHEN $2='paused' AND ($4='bootstrap' OR queue_mode='bootstrap') THEN 'running' ELSE $2 END,
 	    completed_at=CASE
 	        WHEN $2 IN ('done','failed','timeout') THEN COALESCE(completed_at, now())
 	        ELSE NULL
 	    END,
 	    paused=false,
+	    pending_pause=false,
+	    no_progress_rounds=CASE WHEN $7::boolean THEN 0 ELSE COALESCE(no_progress_rounds, 0) END,
+	    planner_progress_fp=CASE WHEN $7::boolean THEN $8::jsonb ELSE planner_progress_fp END,
 	    queued=$3,
 	    queued_at=CASE
 	        WHEN NOT $3 THEN NULL
@@ -1230,12 +1285,16 @@ func (m *Manager) ApplyTaskAdmission(id, expectedStatus, status string, queued b
 	        ELSE deadline_at
 	    END
 	WHERE id=$1 AND deleted_at IS NULL AND status=$6
-	RETURNING queued_at, queue_mode, completed_at, first_run_at, deadline_at, status`, n, status, queued, mode, preservePosition, expectedStatus).
-		Scan(&queuedAt, &committedMode, &completedAt, &firstRunAt, &deadlineAt, &committedStatus)
+	RETURNING queued_at, queue_mode, completed_at, first_run_at, deadline_at, status, COALESCE(no_progress_rounds, 0)`,
+		n, status, queued, mode, preservePosition, expectedStatus, resetStall, freshFPArg).
+		Scan(&queuedAt, &committedMode, &completedAt, &firstRunAt, &deadlineAt, &committedStatus, &committedNoProgress)
 	if errors.Is(err, sql.ErrNoRows) {
 		return fmt.Errorf("task %s lifecycle changed before admission (expected status %q)", id, expectedStatus)
 	}
 	if err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
 		return err
 	}
 
@@ -1244,6 +1303,8 @@ func (m *Manager) ApplyTaskAdmission(id, expectedStatus, status string, queued b
 		t.updateLifecycle(func(state *taskLifecycleState) {
 			state.Status = committedStatus
 			state.Paused = false
+			state.PendingPause = false
+			state.NoProgressRounds = committedNoProgress
 			state.Queued = queued
 			state.QueueMode = committedMode
 			state.QueuedAt = 0
@@ -1290,13 +1351,18 @@ func (m *Manager) finishTaskBootstrap(ctx context.Context, t *Task, taskID int64
 func (m *Manager) ApplyTaskPause(id string) error {
 	m.taskStateMu.Lock()
 	defer m.taskStateMu.Unlock()
+	if m.applyTaskPauseHook != nil {
+		if err := m.applyTaskPauseHook(id); err != nil {
+			return err
+		}
+	}
 	n, err := strconv.ParseInt(id, 10, 64)
 	if err != nil {
 		return err
 	}
 	var mode string
 	err = m.pg.QueryRow(`UPDATE tasks
-		SET paused=true, queued=false, queued_at=NULL
+		SET paused=true, pending_pause=false, queued=false, queued_at=NULL
 		WHERE id=$1 AND deleted_at IS NULL AND paused=false
 		  AND status NOT IN ('done','failed','timeout')
 		RETURNING COALESCE(queue_mode,'')`, n).Scan(&mode)
@@ -1310,6 +1376,7 @@ func (m *Manager) ApplyTaskPause(id string) error {
 	if t := m.tasks[id]; t != nil {
 		t.updateLifecycle(func(state *taskLifecycleState) {
 			state.Paused = true
+			state.PendingPause = false
 			state.Queued = false
 			state.QueuedAt = 0
 			state.QueueMode = mode
@@ -1317,6 +1384,55 @@ func (m *Manager) ApplyTaskPause(id string) error {
 	}
 	m.mu.Unlock()
 	return nil
+}
+
+// IsTaskPendingPause reports whether task id currently has pending_pause set in
+// memory or persisted in PostgreSQL.
+func (m *Manager) IsTaskPendingPause(id string) bool {
+	if m == nil {
+		return false
+	}
+	m.mu.RLock()
+	t := m.tasks[id]
+	m.mu.RUnlock()
+	if t != nil && t.lifecycleSnapshot().PendingPause {
+		return true
+	}
+	if m.pg == nil {
+		return false
+	}
+	n, err := strconv.ParseInt(id, 10, 64)
+	if err != nil || n <= 0 {
+		return false
+	}
+	_, _, pending, err := m.pg.ReadTaskPlannerState(context.Background(), n)
+	return err == nil && pending
+}
+
+// FinishTaskPlannerRound commits one completed Planner round and mirrors the
+// updated round counter, stall count, and pending_pause flag onto the live handle.
+func (m *Manager) FinishTaskPlannerRound(ctx context.Context, t *Task, roundID int64, commit pgdb.PlannerRoundCommit) (pgdb.PlannerProgress, error) {
+	if m == nil || m.pg == nil || t == nil {
+		return pgdb.PlannerProgress{}, fmt.Errorf("task unavailable")
+	}
+	m.taskStateMu.Lock()
+	defer m.taskStateMu.Unlock()
+	n, err := strconv.ParseInt(t.ID, 10, 64)
+	if err != nil {
+		return pgdb.PlannerProgress{}, err
+	}
+	prog, err := m.pg.FinishPlannerRound(ctx, n, roundID, commit)
+	if err != nil {
+		return pgdb.PlannerProgress{}, err
+	}
+	if prog.Outcome != pgdb.PlannerOutcomeSkipped {
+		t.updateLifecycle(func(state *taskLifecycleState) {
+			state.PlannerRoundSeq = prog.RoundSeq
+			state.NoProgressRounds = prog.NoProgressRounds
+			state.PendingPause = prog.PendingPause
+		})
+	}
+	return prog, nil
 }
 
 // EnqueueTask persists the concurrency hold and syncs the in-memory handle.
@@ -1444,6 +1560,12 @@ func (m *Manager) SetTaskStatusGuarded(id, status string) (won bool, err error) 
 func (m *Manager) CompleteActiveTask(ctx context.Context, id string) (bool, error) {
 	return m.setTaskStatusGuarded(id, "done", func(n int64) (bool, error) {
 		return m.pg.CompleteActiveTask(ctx, n)
+	})
+}
+
+func (m *Manager) CompleteActiveTaskWhenDrained(ctx context.Context, id string) (bool, error) {
+	return m.setTaskStatusGuarded(id, "done", func(n int64) (bool, error) {
+		return m.pg.CompleteActiveTaskWhenDrained(ctx, n)
 	})
 }
 

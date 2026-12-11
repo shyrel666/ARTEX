@@ -134,7 +134,10 @@ func (s *Server) applyTaskControlWithCause(t *Task, action string, pauseCause er
 		}
 		s.engine.Pause(t.ID, pauseCause)
 		if err := s.m.ApplyTaskPause(t.ID); err != nil {
-			if !wasEnginePaused && !wasQueued {
+			keepStallBarrier := lifecycle.PendingPause ||
+				errors.Is(pauseCause, agent.AbortPlannerStalled) ||
+				s.m.IsTaskPendingPause(t.ID)
+			if !wasEnginePaused && !wasQueued && !keepStallBarrier {
 				s.engine.Resume(t)
 			}
 			return out, err

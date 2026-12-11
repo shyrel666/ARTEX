@@ -81,6 +81,7 @@ type ToolSet struct {
 	findingNodeIDs         []int64
 	notifiedFindingNodeIDs []int64
 	newAssetIDs            []int64
+	addedIntentIDs         []int64
 	// killWork, if set, terminates a running work by intent id (engine callback,
 	// wired by the planner). nil = the kill_work tool reports unavailable.
 	killWork func(intentID int64) error
@@ -204,6 +205,9 @@ func (t *ToolSet) NotifiedFindingNodeIDs() []int64 {
 
 // NewAssetIDs returns deduplicated asset IDs newly associated with this task during this run.
 func (t *ToolSet) NewAssetIDs() []int64 { return append([]int64(nil), t.newAssetIDs...) }
+
+// AddedIntentIDs returns deduplicated intent node IDs created by add_intent during this run.
+func (t *ToolSet) AddedIntentIDs() []int64 { return append([]int64(nil), t.addedIntentIDs...) }
 
 func appendUniqueInt64(dst []int64, vals ...int64) []int64 {
 	for _, v := range vals {
@@ -426,7 +430,22 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 	for _, g := range goals {
 		var p map[string]any
 		_ = json.Unmarshal(g.Payload, &p)
-		gsum = append(gsum, map[string]any{"id": g.ID, "state": g.State, "text": p["text"]})
+		item := map[string]any{"id": g.ID, "state": g.State, "text": p["text"]}
+		if vc, ok := p["vulnclass"].(string); ok && strings.TrimSpace(vc) != "" {
+			item["vulnclass"] = strings.TrimSpace(vc)
+		}
+		if conc, ok := p["conclusion"].(map[string]any); ok && len(conc) > 0 {
+			cs := map[string]any{}
+			for _, k := range []string{"reason", "blocker_kind", "evidence_ids", "scope_basis"} {
+				if v, exists := conc[k]; exists && v != nil {
+					cs[k] = v
+				}
+			}
+			if len(cs) > 0 {
+				item["conclusion"] = cs
+			}
+		}
+		gsum = append(gsum, item)
 	}
 	out["goals"] = gsum
 	// hints: 人类/主 agent 通过 add_hint 挂上图的战略提示；folded in so the
@@ -1049,7 +1068,22 @@ func (t *ToolSet) workerLocalBriefData(intent *db.Node) map[string]any {
 	for _, g := range goals {
 		var p map[string]any
 		_ = json.Unmarshal(g.Payload, &p)
-		gsum = append(gsum, map[string]any{"id": g.ID, "state": g.State, "text": p["text"]})
+		item := map[string]any{"id": g.ID, "state": g.State, "text": p["text"]}
+		if vc, ok := p["vulnclass"].(string); ok && strings.TrimSpace(vc) != "" {
+			item["vulnclass"] = strings.TrimSpace(vc)
+		}
+		if conc, ok := p["conclusion"].(map[string]any); ok && len(conc) > 0 {
+			cs := map[string]any{}
+			for _, k := range []string{"reason", "blocker_kind", "evidence_ids", "scope_basis"} {
+				if v, exists := conc[k]; exists && v != nil {
+					cs[k] = v
+				}
+			}
+			if len(cs) > 0 {
+				item["conclusion"] = cs
+			}
+		}
+		gsum = append(gsum, item)
 	}
 	out["goals"] = gsum
 
@@ -2054,6 +2088,7 @@ func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
 			_ = t.ts.Link(origin, db.RelDerivedFrom, id)
 		}
 	}
+	t.addedIntentIDs = appendUniqueInt64(t.addedIntentIDs, id)
 	return id, nil
 }
 
@@ -2115,7 +2150,7 @@ func (t *ToolSet) addIntent() actool.CoreTool {
 }
 
 func (t *ToolSet) listGoals() actool.CoreTool {
-	return t.readExpTool("list_goals", "列出本任务的目标节点及其状态（open/met），用于判断是否达成。",
+	return t.readExpTool("list_goals", "列出本任务的目标节点及其状态（open/met/concluded_none/exhausted）与结论依据，用于核对未结案目标。",
 		obj(map[string]any{}),
 		func(context.Context, json.RawMessage) (actool.Result, error) {
 			g, _ := t.ts.ListByKind(db.KindGoal, 100)
@@ -2124,13 +2159,13 @@ func (t *ToolSet) listGoals() actool.CoreTool {
 }
 
 func (t *ToolSet) proveGoal() actool.CoreTool {
-	return t.writeExpTool("prove_goal", "当你判断某个发现/事实证明了某个目标达成时调用：把证据节点连到目标节点，并标记目标 met。",
+	return t.writeExpTool("prove_goal", "当你判断某个发现/事实正向证明了某个目标达成时调用：把证据节点连到目标节点，并标记目标 met（目标经充分测试未发现漏洞或受客观阻断无法继续时请改用 conclude_goal）。",
 		obj(map[string]any{
 			"goal_id":     idp("目标节点 id"),
 			"evidence_id": idp("证明它的发现/事实节点 id"),
 			"reason":      str("为什么这个证据满足该目标"),
 		}, "goal_id", "evidence_id"),
-		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
+		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {
 				GoalID     json.RawMessage `json:"goal_id"`
 				EvidenceID json.RawMessage `json:"evidence_id"`
@@ -2146,29 +2181,214 @@ func (t *ToolSet) proveGoal() actool.CoreTool {
 				return actool.Errorf("goal_id 必须是本任务的目标节点（关联任务目标只读）"), nil
 			}
 			evidenceNode, err := t.ts.GetNodeWithSources(ev)
-			if err != nil || evidenceNode == nil || (evidenceNode.Kind != db.KindFact && evidenceNode.Kind != db.KindFinding) {
-				return actool.Errorf("evidence_id 必须是本任务或直接关联任务的事实/漏洞节点"), nil
+			if err != nil || evidenceNode == nil || (evidenceNode.Kind != db.KindFact && evidenceNode.Kind != db.KindFinding) || evidenceNode.State == "origin" || evidenceNode.State == "dismissed" {
+				return actool.Errorf("evidence_id 必须是本任务或直接关联任务的有效事实/漏洞节点"), nil
 			}
-			if err := t.ts.MarkGoalProven(goal, ev); err != nil {
-				return actool.Errorf("记录目标证据失败: " + err.Error()), nil
-			}
-			// 每标记一个目标 met，就检查本任务是否【所有目标】都已 met；若是，自动判定
-			// 任务完成（置 GoalMet），无需再依赖模型显式调 goal_met。
-			if goals, err := t.ts.ListByKind(db.KindGoal, 1000); err == nil && len(goals) > 0 {
-				allMet := true
-				for _, g := range goals {
-					if g.State != "met" {
-						allMet = false
-						break
-					}
+			if goalNode.State == db.GoalStateMet {
+				if err := t.ts.MarkGoalProven(goal, ev); err != nil {
+					return actool.Errorf("记录目标证据失败: " + err.Error()), nil
 				}
-				if allMet {
+			} else {
+				expectedVer := goalNode.ContentVersion
+				trans, err := t.ts.ConcludeGoal(ctx, goal, db.GoalConclusion{
+					State:           db.GoalStateMet,
+					ExpectedVersion: &expectedVer,
+					EvidenceIDs:     []int64{ev},
+					Reason:          strings.TrimSpace(a.Reason),
+					Actor:           t.worker,
+				})
+				if err != nil {
+					return actool.Errorf("记录目标证据失败: " + err.Error()), nil
+				}
+				// 仅当本任务【全部目标均为 met】时才置 GoalMet（触发 AbortGoalMet 立即收敛）；
+				// 含 concluded_none / exhausted 的混合终态须等待在途意图自然收束后再落 done。
+				if trans.Completion.AllMet {
 					t.GoalMet = true
-					t.Reason = fmt.Sprintf("所有 %d 个目标均已 met（最后由 goal %d 触发）", len(goals), goal)
+					t.Reason = fmt.Sprintf("所有 %d 个目标均已 met（最后由 goal %d 触发）", trans.Completion.Total, goal)
 					return actool.Text(fmt.Sprintf("goal %d marked met；本任务所有目标均已达成，任务自动判定完成", goal)), nil
 				}
+				if trans.Completion.AllConcluded {
+					return actool.Text(fmt.Sprintf("goal %d marked met；本任务全部目标均已结案（含非达成终态），待无在途意图后任务收束", goal)), nil
+				}
+				return actool.Text(fmt.Sprintf("goal %d marked met", goal)), nil
+			}
+			if comp, err := t.ts.GoalCompletion(ctx); err == nil && comp.AllMet {
+				t.GoalMet = true
+				t.Reason = fmt.Sprintf("所有 %d 个目标均已 met（最后由 goal %d 触发）", comp.Total, goal)
+				return actool.Text(fmt.Sprintf("goal %d marked met；本任务所有目标均已达成，任务自动判定完成", goal)), nil
 			}
 			return actool.Text(fmt.Sprintf("goal %d marked met", goal)), nil
+		})
+}
+
+func (t *ToolSet) concludeGoal() actool.CoreTool {
+	return t.writeExpTool("conclude_goal",
+		"当某未完成目标已穷尽可见测试面仍确认不存在漏洞（concluded_none），或受范围/认证/WAF环境/预算等客观边界阻断无法继续（exhausted）时调用，持久化目标非达成终态。调用前须确认当前无 open/running 在途意图，且必须至少引用 1 条 confidence=\"observed\" 的实测事实节点（仅凭 inferred 推断禁止结案；目标已达成请用 prove_goal）。",
+		obj(map[string]any{
+			"goal_id": idp("本任务目标节点 id"),
+			"state": map[string]any{
+				"type":        "string",
+				"enum":        []string{"concluded_none", "exhausted"},
+				"description": "非达成终态：concluded_none（已穷尽测试面且实测无该目标漏洞）| exhausted（受客观边界阻断无法继续）",
+			},
+			"evidence_ids": map[string]any{
+				"type":        "array",
+				"items":       map[string]any{"type": "integer"},
+				"description": "支撑本结论的实测事实节点 id 列表（至少 1 条 confidence=observed 的非根事实）",
+			},
+			"reason": str("已执行的验证路径与结论依据（exhausted 须说明已尝试手段与具体阻断现象）"),
+			"blocker_kind": map[string]any{
+				"type":        "string",
+				"enum":        []string{"scope_constraint", "auth_required", "waf_or_env_blocked", "budget_exhausted"},
+				"description": "state=exhausted 时必填的阻断类别：scope_constraint | auth_required | waf_or_env_blocked | budget_exhausted",
+			},
+			"scope_asset_ids": map[string]any{
+				"type":        "array",
+				"items":       map[string]any{"type": "integer"},
+				"description": "可选：当任务仍有其他未覆盖资产、但本目标文本明确仅针对特定已覆盖资产时，传入该目标限定的可见资产 id 列表",
+			},
+			"scope_basis": str("可选：限定范围结案时的范围依据说明"),
+		}, "goal_id", "state", "evidence_ids", "reason"),
+		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
+			var a struct {
+				GoalID        json.RawMessage   `json:"goal_id"`
+				State         string            `json:"state"`
+				EvidenceIDs   []json.RawMessage `json:"evidence_ids"`
+				Reason        string            `json:"reason"`
+				BlockerKind   string            `json:"blocker_kind"`
+				ScopeAssetIDs []json.RawMessage `json:"scope_asset_ids"`
+				ScopeBasis    string            `json:"scope_basis"`
+			}
+			if err := json.Unmarshal(in, &a); err != nil {
+				return actool.Errorf("参数 JSON 解析失败: " + err.Error()), nil
+			}
+			goalID := pid(a.GoalID)
+			targetState := strings.TrimSpace(a.State)
+			reason := strings.TrimSpace(a.Reason)
+			blockerKind := strings.TrimSpace(a.BlockerKind)
+			evIDs := pidList(a.EvidenceIDs)
+			scopeAssetIDs := pidList(a.ScopeAssetIDs)
+
+			if goalID <= 0 {
+				return actool.Errorf("goal_id 必填"), nil
+			}
+			switch targetState {
+			case db.GoalStateConcludedNone, db.GoalStateExhausted:
+			case db.GoalStateMet:
+				return actool.Errorf("目标已达成请调用 prove_goal，conclude_goal 仅用于 concluded_none 或 exhausted"), nil
+			default:
+				return actool.Errorf("state 必须为 concluded_none 或 exhausted"), nil
+			}
+			if reason == "" {
+				return actool.Errorf("reason 必填：必须详细说明已验证路径或客观阻断依据"), nil
+			}
+
+			goalNode, err := t.ts.GetNode(goalID)
+			if err != nil || goalNode == nil || goalNode.Kind != db.KindGoal {
+				return actool.Errorf("goal_id 必须是本任务的目标节点（关联任务目标只读）"), nil
+			}
+			if goalNode.State != db.GoalStateOpen {
+				return actool.Errorf(fmt.Sprintf("目标 #%d 当前状态为 %s，仅 open 状态目标可结案", goalID, goalNode.State)), nil
+			}
+
+			// 硬门禁 1（在途工作门禁）：存在任何 open 或 running 意图时硬拒绝结案。
+			active, err := t.ts.HasActiveIntent()
+			if err != nil {
+				return actool.Errorf("检查在途意图失败: " + err.Error()), nil
+			}
+			if active {
+				return actool.Errorf("拒绝结案（硬门禁 1）：当前任务仍存在 open 或 running 意图在队列/运行中，必须等待在途意图执行完毕并核验其产出后才能调用 conclude_goal"), nil
+			}
+
+			// 硬门禁 3（exhausted 结构化阻断门禁）：必填合法 blocker_kind。
+			if targetState == db.GoalStateExhausted && !db.ValidGoalBlockerKind(blockerKind) {
+				return actool.Errorf("拒绝结案（硬门禁 3）：state=exhausted 必须提供合法的 blocker_kind（scope_constraint | auth_required | waf_or_env_blocked | budget_exhausted）"), nil
+			}
+			if targetState == db.GoalStateConcludedNone && blockerKind != "" {
+				return actool.Errorf("state=concluded_none 不应传 blocker_kind（若受边界阻断请用 state=exhausted）"), nil
+			}
+
+			// 硬门禁 2a（实测 observed 证据门禁）：必须引用至少 1 条本任务或直接源任务 confidence="observed" 的非根 fact。
+			if len(evIDs) == 0 {
+				return actool.Errorf("拒绝结案（硬门禁 2）：evidence_ids 不能为空，必须至少引用 1 条 confidence=\"observed\" 的实测事实节点"), nil
+			}
+			observedFacts := 0
+			for _, evID := range evIDs {
+				evNode, nerr := t.ts.GetNodeWithSources(evID)
+				if nerr != nil || evNode == nil {
+					return actool.Errorf(fmt.Sprintf("拒绝结案（硬门禁 2）：evidence_id #%d 不存在于本任务或直接关联任务", evID)), nil
+				}
+				if evNode.State == "origin" || evNode.State == "dismissed" || evNode.State == db.StateIntentDeleted {
+					return actool.Errorf(fmt.Sprintf("拒绝结案（硬门禁 2）：evidence_id #%d 状态为 %s（不能引用任务起点 origin 或已废弃节点）", evID, evNode.State)), nil
+				}
+				if evNode.Kind != db.KindFact {
+					return actool.Errorf(fmt.Sprintf("拒绝结案（硬门禁 2）：evidence_id #%d 类型为 %s，conclude_goal 必须引用实测 fact 事实节点", evID, evNode.Kind)), nil
+				}
+				var ep map[string]any
+				_ = json.Unmarshal(evNode.Payload, &ep)
+				conf, _ := ep["confidence"].(string)
+				if strings.TrimSpace(conf) == "observed" {
+					observedFacts++
+				}
+			}
+			if observedFacts == 0 {
+				return actool.Errorf("拒绝结案（硬门禁 2）：所引用的事实均为 inferred 推断或缺少 confidence=\"observed\" 实测标记；仅凭推断不得结案，请先派复核意图获取实测证据"), nil
+			}
+
+			// 硬门禁 2b（可见资产未覆盖门禁）：开启覆盖统计且仍存在非 origin 的 uncovered 可见资产时，
+			// 拒绝无范围限定的全局 concluded_none。
+			if targetState == db.GoalStateConcludedNone && !t.coverageDisabled && t.as != nil && t.taskID > 0 {
+				covSnap, cerr := t.as.InspectVisibleAssetCoverage(ctx, t.taskID, scopeAssetIDs)
+				if cerr != nil {
+					return actool.Errorf("检查可见资产覆盖状态失败: " + cerr.Error()), nil
+				}
+				if covSnap.CoverageEnabled && covSnap.UncoveredVisible > 0 {
+					if len(scopeAssetIDs) == 0 {
+						return actool.Errorf(fmt.Sprintf(
+							"拒绝结案（硬门禁 2）：本任务可见资产中仍有 %d/%d 条处于 uncovered（未实测覆盖），未穷尽测试面前禁止对无范围限定目标登记 concluded_none；请继续派意图覆盖未测资产（若该目标文本本身明确限定在特定已覆盖资产上，请传入 scope_asset_ids）",
+							covSnap.UncoveredVisible, covSnap.TotalVisible)), nil
+					}
+					if !covSnap.AllScopedVisible || !covSnap.AllScopedCovered {
+						return actool.Errorf("拒绝结案（硬门禁 2）：scope_asset_ids 中包含非本任务可见资产或尚未实测覆盖（uncovered）的资产"), nil
+					}
+					var gp map[string]any
+					_ = json.Unmarshal(goalNode.Payload, &gp)
+					goalTextLower := strings.ToLower(strings.TrimSpace(fmt.Sprint(gp["text"])))
+					for _, sa := range covSnap.ScopedAssets {
+						matched := false
+						for _, tok := range sa.MatchTokens {
+							if strings.Contains(goalTextLower, tok) {
+								matched = true
+								break
+							}
+						}
+						if !matched {
+							return actool.Errorf(fmt.Sprintf(
+								"拒绝结案（硬门禁 2）：任务仍有 %d 条未覆盖可见资产，且目标 #%d 文本未限定在资产 #%d（%s）上，不能借局部资产规避全局覆盖门禁",
+								covSnap.UncoveredVisible, goalID, sa.ID, sa.Label)), nil
+						}
+					}
+				}
+			}
+
+			expectedVer := goalNode.ContentVersion
+			trans, err := t.ts.ConcludeGoal(ctx, goalID, db.GoalConclusion{
+				State:           targetState,
+				ExpectedVersion: &expectedVer,
+				EvidenceIDs:     evIDs,
+				Reason:          reason,
+				BlockerKind:     blockerKind,
+				ScopeBasis:      strings.TrimSpace(a.ScopeBasis),
+				ScopeAssetIDs:   scopeAssetIDs,
+				Actor:           t.worker,
+			})
+			if err != nil {
+				return actool.Errorf("记录目标终态失败: " + err.Error()), nil
+			}
+			if trans.Completion.AllConcluded {
+				return actool.Text(fmt.Sprintf("goal %d marked %s；本任务全部 %d 个目标均已结案，无在途意图后任务自动结束", goalID, targetState, trans.Completion.Total)), nil
+			}
+			return actool.Text(fmt.Sprintf("goal %d marked %s（剩余 open 目标 %d 个）", goalID, targetState, trans.Completion.Open)), nil
 		})
 }
 
@@ -3008,7 +3228,7 @@ func (t *ToolSet) PlannerTools() []actool.CoreTool {
 		t.graphOverview(), t.listFindings(), t.listFacts(), t.nodeDetail(),
 		// cold-digest §6.1: restore folded cold nodes (digest body → members → detail).
 		t.expandDigest(),
-		t.getWorkerOutput(), t.getWorkerTrace(), t.searchAllWorkerTraces(), t.listGoals(), t.addIntent(), t.proveGoal(), t.goalMet(),
+		t.getWorkerOutput(), t.getWorkerTrace(), t.searchAllWorkerTraces(), t.listGoals(), t.addIntent(), t.proveGoal(), t.concludeGoal(), t.goalMet(),
 		t.killWorkTool(), t.steerWorkTool(),
 		// report_finding：规划态势研判时若自身已确证漏洞，可直接登记（与 worker 同工具）。
 		t.addFinding(),
