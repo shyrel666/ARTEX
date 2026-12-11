@@ -94,17 +94,47 @@ func (t *cacheTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		return resp, nil
 	}
 
-	// Drain and explicitly close the 400 body BEFORE deciding whether to retry,
-	// preventing underlying HTTP keep-alive connection pool leaks.
-	var errBody []byte
+	// Drain (bounded) and explicitly close the 400 body BEFORE retrying,
+	// preventing unbounded memory growth and HTTP keep-alive connection leaks.
+	const maxCacheErrBodyBytes = 1 << 20
+	var (
+		errBody     []byte
+		overCapBody bool
+	)
 	if resp.Body != nil {
-		errBody, _ = io.ReadAll(resp.Body)
-		_ = resp.Body.Close()
+		errBody, _ = io.ReadAll(io.LimitReader(resp.Body, maxCacheErrBodyBytes+1))
+		if len(errBody) > maxCacheErrBodyBytes {
+			overCapBody = true
+		}
 	}
-	if !isCacheFieldRejection(errBody) {
-		resp.Body = io.NopCloser(bytes.NewReader(errBody))
-		resp.ContentLength = int64(len(errBody))
+	inspectBody := errBody
+	if overCapBody {
+		inspectBody = errBody[:maxCacheErrBodyBytes]
+	}
+	if !isCacheFieldRejection(inspectBody) {
+		if resp.Body != nil {
+			if overCapBody {
+				origBody := resp.Body
+				resp.Body = struct {
+					io.Reader
+					io.Closer
+				}{
+					Reader: io.MultiReader(bytes.NewReader(errBody), origBody),
+					Closer: origBody,
+				}
+			} else {
+				_ = resp.Body.Close()
+				resp.Body = io.NopCloser(bytes.NewReader(errBody))
+				resp.ContentLength = int64(len(errBody))
+			}
+		}
 		return resp, nil
+	}
+	if resp.Body != nil {
+		if overCapBody {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+		}
+		_ = resp.Body.Close()
 	}
 
 	// Memorize unsupported endpoint and transparently resend once with untouched rawBytes.

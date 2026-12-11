@@ -879,11 +879,7 @@ covered AS (
   JOIN exploration_nodes en ON en.id = ea.node_id
   WHERE ea.asset_id IN (SELECT id FROM target)
     AND en.exploration_id = $2
-    AND (
-      (en.kind = 'fact' AND en.state <> 'origin' AND en.state <> 'dismissed'
-       AND COALESCE(en.payload->>'confidence', 'observed') = 'observed')
-      OR (en.kind = 'finding' AND en.state = 'confirmed')
-    )
+    AND `+coveredExplorationNodePredicate+`
 )
 SELECT (SELECT COUNT(*) FROM target), (SELECT COUNT(*) FROM covered)`, taskID, expID).
 		Scan(&fp.VisibleAssetsCount, &fp.NonOriginCoveredAssetsCount); err != nil {
@@ -1055,7 +1051,8 @@ SELECT exploration_id, status, paused,
 	if !hasBaseline {
 		macroAdvanced = curMacro.FindingsCount > 0 ||
 			curMacro.ConcludedGoalsCount > 0 ||
-			curMacro.NonOriginCoveredAssetsCount > 0
+			curMacro.NonOriginCoveredAssetsCount > 0 ||
+			len(cleanAdded) > 0
 	} else {
 		macroAdvanced = curMacro.FindingsCount > prevFP.FindingsCount ||
 			curMacro.VisibleAssetsCount > prevFP.VisibleAssetsCount ||

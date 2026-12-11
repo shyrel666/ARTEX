@@ -604,4 +604,68 @@ func TestTrafficGetPaginationAndGrep(t *testing.T) {
 			t.Fatalf("300KB @blob streaming grep missing %q:\n%s", want, grepBig)
 		}
 	}
+
+	// Assert (4) [P1-1]: Using @offset reported by grep on a 300KB @blob response
+	// directly in traffic_get(id=bigID, section="resp", offset=...) reads the exact
+	// window inside head+"\n"+fullBlob without out-of-bounds errors!
+	grepOffRe := regexp.MustCompile(`>\s+L\d+\s+@offset=(\d+):`)
+	offMatch := grepOffRe.FindStringSubmatch(grepBig)
+	if len(offMatch) != 2 {
+		t.Fatalf("failed to extract match @offset from grepBig:\n%s", grepBig)
+	}
+	hitOffset, err := strconv.Atoi(offMatch[1])
+	if err != nil || hitOffset < 250*1024 {
+		t.Fatalf("unexpected 300KB @blob hitOffset=%d (raw=%q, err=%v)", hitOffset, offMatch[1], err)
+	}
+	blobRespWindow := callTrafficTool(t, tget, map[string]any{
+		"id":        bigID,
+		"section":   "resp",
+		"offset":    hitOffset,
+		"max_chars": 4096,
+	})
+	if strings.Contains(blobRespWindow, "已超出") {
+		t.Fatalf("traffic_get section=resp rejected @blob grep @offset=%d:\n%s", hitOffset, blobRespWindow)
+	}
+	if !utf8.ValidString(blobRespWindow) {
+		t.Fatalf("300KB @blob section=resp window broke UTF-8 at offset=%d", hitOffset)
+	}
+	for _, want := range []string{
+		"ARTEX_300KB_BLOB_SECRET_7742",
+		"blob-ctx-down: commit_tx=ok",
+	} {
+		if !strings.Contains(blobRespWindow, want) {
+			t.Fatalf("300KB @blob section=resp at @offset=%d missing %q:\n%s", hitOffset, want, blobRespWindow)
+		}
+	}
+
+	// Assert (5): Large (>256KB @blob) REQUEST body grep truncation recommends section="req"
+	// (never hardcoded section="resp"), and its @offset reads back accurately via section="req"!
+	var bigReqBuf strings.Builder
+	for i := 1; i <= 4200; i++ {
+		fmt.Fprintf(&bigReqBuf, "req_upload_chunk_%04d: payload=%s\n", i, strings.Repeat("Q", 60))
+	}
+	tr.record(newFlow("bigreq.example.com", "POST", "/api/import", []byte(bigReqBuf.String()), []byte(`{"ok":true}`), withRespType("application/json")))
+	bigReqID := idByHost("bigreq.example.com")
+	grepReqTrunc := callTrafficTool(t, tget, map[string]any{
+		"id":        bigReqID,
+		"grep":      "req_upload_chunk_",
+		"max_chars": 1200,
+	})
+	if !strings.Contains(grepReqTrunc, `section="req"`) || strings.Contains(grepReqTrunc, `section="resp"`) {
+		t.Fatalf("request-side grep truncation gave wrong section hint:\n%s", grepReqTrunc)
+	}
+	reqMatches := grepOffRe.FindAllStringSubmatch(grepReqTrunc, -1)
+	if len(reqMatches) == 0 {
+		t.Fatalf("failed to extract request @offset from:\n%s", grepReqTrunc)
+	}
+	lastReqOff, _ := strconv.Atoi(reqMatches[len(reqMatches)-1][1])
+	reqWindow := callTrafficTool(t, tget, map[string]any{
+		"id":        bigReqID,
+		"section":   "req",
+		"offset":    lastReqOff,
+		"max_chars": 1024,
+	})
+	if strings.Contains(reqWindow, "已超出") || !strings.Contains(reqWindow, "req_upload_chunk_") {
+		t.Fatalf("request @blob section=req readback failed at @offset=%d:\n%s", lastReqOff, reqWindow)
+	}
 }

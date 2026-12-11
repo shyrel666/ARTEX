@@ -122,6 +122,7 @@ AND NOT EXISTS (
  name='',category_id=NULL,description='',goal='',paused=true,queued=false,queued_at=NULL,queue_mode='',
  llm_profile_id=NULL,active_llm_profile_id=NULL,llm_chain_revision=llm_chain_revision+1,
  company_id=NULL,parent_ref=NULL,timeout_seconds=0,coverage_enabled=true,strict_scope=false,pinned_at=NULL,
+ planner_round_seq=0,planner_progress_fp=NULL,no_progress_rounds=0,pending_pause=false,
  first_run_at=NULL,deadline_at=NULL,archived_at=now(),deleted_at=now()
 WHERE id=$1`, taskID); err != nil {
 		return err
@@ -228,7 +229,14 @@ WHERE archive.id=$1 FOR UPDATE OF archive,task`, archiveID).Scan(&taskID, &expID
 	if err := restoreExplorationStub(tx, snapshot.Tables["explorations"], expID); err != nil {
 		return nil, err
 	}
-	if err := restoreTaskStub(tx, taskRow, taskID, remainingTimeoutSeconds); err != nil {
+	assetIDRemapped := false
+	for oldID, newID := range assetMap {
+		if oldID != newID {
+			assetIDRemapped = true
+			break
+		}
+	}
+	if err := restoreTaskStub(tx, taskRow, taskID, remainingTimeoutSeconds, assetIDRemapped); err != nil {
 		return nil, err
 	}
 
@@ -310,7 +318,7 @@ WHERE current.id=$1 AND archived.id=$1`, expID, string(firstArchiveRow(raw)))
 	return err
 }
 
-func restoreTaskStub(tx *sql.Tx, row map[string]any, taskID, remaining int64) error {
+func restoreTaskStub(tx *sql.Tx, row map[string]any, taskID, remaining int64, resetProgressFP bool) error {
 	raw, err := json.Marshal(row)
 	if err != nil {
 		return err
@@ -322,12 +330,16 @@ func restoreTaskStub(tx *sql.Tx, row map[string]any, taskID, remaining int64) er
  llm_chain_revision=archived.llm_chain_revision,company_id=archived.company_id,parent_ref=archived.parent_ref,
  timeout_seconds=archived.timeout_seconds,plan_heartbeat_seconds=archived.plan_heartbeat_seconds,
  coverage_enabled=archived.coverage_enabled,strict_scope=COALESCE(archived.strict_scope,false),pinned_at=archived.pinned_at,first_run_at=archived.first_run_at,
+ planner_round_seq=COALESCE(archived.planner_round_seq,0),
+ planner_progress_fp=CASE WHEN $4 THEN NULL ELSE archived.planner_progress_fp END,
+ no_progress_rounds=COALESCE(archived.no_progress_rounds,0),
+ pending_pause=COALESCE(archived.pending_pause,false),
  deadline_at=CASE WHEN archived.paused AND $3>0 THEN now()+make_interval(secs=>$3::double precision)
                   ELSE archived.deadline_at END,
  deleted_at=NULL,archived_at=NULL,completed_at=archived.completed_at,
  created_at=archived.created_at,updated_at=archived.updated_at
 FROM json_populate_record(NULL::tasks,$2::json) archived
-WHERE current.id=$1 AND archived.id=$1`, taskID, string(raw), remaining)
+WHERE current.id=$1 AND archived.id=$1`, taskID, string(raw), remaining, resetProgressFP)
 	return err
 }
 

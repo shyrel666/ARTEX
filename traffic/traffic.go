@@ -2497,6 +2497,68 @@ func formatTrafficBlobTailHint(id, blobHash string, rawBodyTotal int) string {
 		blobHash, rawBodyTotal, blobHash, id)
 }
 
+func (t *Traffic) renderTrafficSideSection(id, sideName, head string, body []byte, blobHash string, rawBodyLen, offset, maxChars int) (string, bool) {
+	if blobHash != "" {
+		if f, blobSize, err := t.Blob(blobHash); err == nil {
+			defer f.Close()
+			headPrefix := head + "\n"
+			prefixLen := int64(len(headPrefix))
+			totalLen := prefixLen + blobSize
+			if int64(offset) >= totalLen {
+				msg := fmt.Sprintf("偏移 %d 已超出 %s 内容长度（总长 %d 字节）。", offset, sideName, totalLen)
+				return msg + formatTrafficBlobTailHint(id, blobHash, int(blobSize)), false
+			}
+			back := min(int64(offset), 3)
+			readStart := int64(offset) - back
+			wantBytes := back + int64(maxChars) + 4
+			if readStart+wantBytes > totalLen {
+				wantBytes = totalLen - readStart
+			}
+			buf := make([]byte, 0, int(wantBytes))
+			cur := readStart
+			rem := wantBytes
+			if cur < prefixLen {
+				take := min(prefixLen-cur, rem)
+				buf = append(buf, headPrefix[cur:cur+take]...)
+				cur += take
+				rem -= take
+			}
+			if rem > 0 {
+				tmp := make([]byte, int(rem))
+				n, rerr := f.ReadAt(tmp, cur-prefixLen)
+				if n > 0 {
+					buf = append(buf, tmp[:n]...)
+				}
+				if rerr != nil && !errors.Is(rerr, io.EOF) && len(buf) == 0 {
+					return rerr.Error(), true
+				}
+			}
+			chunk, localStart, localEnd := sliceUTF8Range(string(buf), int(back), maxChars)
+			actualStart := readStart + int64(localStart)
+			actualEnd := readStart + int64(localEnd)
+			if actualEnd < totalLen {
+				chunk += formatTrafficTruncationNotice(id, sideName, int(actualStart), int(actualEnd), int(totalLen), blobHash, int(blobSize))
+			} else {
+				chunk += formatTrafficBlobTailHint(id, blobHash, int(blobSize))
+			}
+			return chunk, false
+		}
+	}
+
+	raw := assembleRaw(head, body, sql.NullString{String: blobHash, Valid: blobHash != ""}, rawBodyLen)
+	if offset >= len(raw) {
+		msg := fmt.Sprintf("偏移 %d 已超出 %s 内容长度（总长 %d 字节）。", offset, sideName, len(raw))
+		return msg + formatTrafficBlobTailHint(id, blobHash, rawBodyLen), false
+	}
+	chunk, start, end := sliceUTF8Range(raw, offset, maxChars)
+	if end < len(raw) {
+		chunk += formatTrafficTruncationNotice(id, sideName, start, end, len(raw), blobHash, rawBodyLen)
+	} else {
+		chunk += formatTrafficBlobTailHint(id, blobHash, rawBodyLen)
+	}
+	return chunk, false
+}
+
 func (t *Traffic) runTrafficGet(id, rawSection string, offset, rawMaxChars int, grepExpr string) (string, bool) {
 	section := strings.ToLower(strings.TrimSpace(rawSection))
 	if section == "" {
@@ -2539,32 +2601,10 @@ func (t *Traffic) runTrafficGet(id, rawSection string, offset, rawMaxChars int, 
 		return chunk, false
 
 	case "req":
-		raw := assembleRaw(parts.reqHead, parts.reqBody, sql.NullString{String: parts.reqBlob, Valid: parts.reqBlob != ""}, parts.reqLen)
-		if offset >= len(raw) {
-			msg := fmt.Sprintf("偏移 %d 已超出 req 内容长度（总长 %d 字节）。", offset, len(raw))
-			return msg + formatTrafficBlobTailHint(id, parts.reqBlob, parts.reqLen), false
-		}
-		chunk, start, end := sliceUTF8Range(raw, offset, maxChars)
-		if end < len(raw) {
-			chunk += formatTrafficTruncationNotice(id, "req", start, end, len(raw), parts.reqBlob, parts.reqLen)
-		} else {
-			chunk += formatTrafficBlobTailHint(id, parts.reqBlob, parts.reqLen)
-		}
-		return chunk, false
+		return t.renderTrafficSideSection(id, "req", parts.reqHead, parts.reqBody, parts.reqBlob, parts.reqLen, offset, maxChars)
 
 	case "resp":
-		raw := assembleRaw(parts.respHead, parts.respBody, sql.NullString{String: parts.respBlob, Valid: parts.respBlob != ""}, parts.respLen)
-		if offset >= len(raw) {
-			msg := fmt.Sprintf("偏移 %d 已超出 resp 内容长度（总长 %d 字节）。", offset, len(raw))
-			return msg + formatTrafficBlobTailHint(id, parts.respBlob, parts.respLen), false
-		}
-		chunk, start, end := sliceUTF8Range(raw, offset, maxChars)
-		if end < len(raw) {
-			chunk += formatTrafficTruncationNotice(id, "resp", start, end, len(raw), parts.respBlob, parts.respLen)
-		} else {
-			chunk += formatTrafficBlobTailHint(id, parts.respBlob, parts.respLen)
-		}
-		return chunk, false
+		return t.renderTrafficSideSection(id, "resp", parts.respHead, parts.respBody, parts.respBlob, parts.respLen, offset, maxChars)
 
 	default: // "all"
 		reqRaw := assembleRaw(parts.reqHead, parts.reqBody, sql.NullString{String: parts.reqBlob, Valid: parts.reqBlob != ""}, parts.reqLen)
@@ -2784,39 +2824,54 @@ func (t *Traffic) grepExchangeParts(id, section string, parts *exchangeParts, pa
 	totalMatches := 0
 	wasTruncated := false
 	headersOnly := section == "headers"
+	reqMatches := 0
+	respMatches := 0
+	truncatedSide := ""
 
-	scanSide := func(label, head string, body []byte, blobHash string) error {
+	scanSide := func(label, sideKey, head string, body []byte, blobHash string) (int, error) {
 		if wasTruncated {
-			return nil
+			return 0, nil
 		}
 		r, closeFn, err := t.openSideReader(head, body, blobHash, headersOnly)
 		if err != nil {
-			return err
+			return 0, err
 		}
 		defer closeFn()
 		m, trunc, err := scanReaderForGrep(label, r, matchFn, &out, maxChars)
 		totalMatches += m
 		if trunc {
 			wasTruncated = true
+			truncatedSide = sideKey
 		}
-		return err
+		return m, err
 	}
 
 	if section == "all" || section == "headers" || section == "req" {
-		if err := scanSide("REQUEST", parts.reqHead, parts.reqBody, parts.reqBlob); err != nil {
+		m, err := scanSide("REQUEST", "req", parts.reqHead, parts.reqBody, parts.reqBlob)
+		if err != nil {
 			return "", err
 		}
+		reqMatches += m
 	}
 	if section == "all" || section == "headers" || section == "resp" {
-		if err := scanSide("RESPONSE", parts.respHead, parts.respBody, parts.respBlob); err != nil {
+		m, err := scanSide("RESPONSE", "resp", parts.respHead, parts.respBody, parts.respBlob)
+		if err != nil {
 			return "", err
 		}
+		respMatches += m
 	}
 	if totalMatches == 0 {
 		return fmt.Sprintf("traffic_get(id=%q, grep=%q): 未命中任何行。", id, pattern), nil
 	}
 	if wasTruncated {
-		out.WriteString(fmt.Sprintf("\n... [grep 输出已达 max_chars=%d 上限；请收窄 grep 正则或按上报的 @offset 调用 traffic_get(id=%q, section=\"resp\", offset=...)] ...", maxChars, id))
+		switch {
+		case reqMatches > 0 && respMatches > 0:
+			out.WriteString(fmt.Sprintf("\n... [grep 输出已达 max_chars=%d 上限；请收窄 grep 正则，或按对应区块（REQUEST 用 section=\"req\"，RESPONSE 用 section=\"resp\"）与上报的 @offset 调用 traffic_get(id=%q, section=..., offset=...)] ...", maxChars, id))
+		case truncatedSide == "req" || (reqMatches > 0 && respMatches == 0):
+			out.WriteString(fmt.Sprintf("\n... [grep 输出已达 max_chars=%d 上限；请收窄 grep 正则或按上报的 @offset 调用 traffic_get(id=%q, section=\"req\", offset=...)] ...", maxChars, id))
+		default:
+			out.WriteString(fmt.Sprintf("\n... [grep 输出已达 max_chars=%d 上限；请收窄 grep 正则或按上报的 @offset 调用 traffic_get(id=%q, section=\"resp\", offset=...)] ...", maxChars, id))
+		}
 	}
 	return strings.TrimRight(out.String(), "\n"), nil
 }

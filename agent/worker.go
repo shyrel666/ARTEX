@@ -549,7 +549,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	dynBody.WriteString(renderIntentTask(intent))
 	if as != nil {
 		if ids := intentAssetIDs(intent); len(ids) > 0 {
-			if assets, err := as.GetByIDs(ids); err == nil && len(assets) > 0 {
+			if assets, err := getAssetsInTaskScope(as, taskID, ids); err == nil && len(assets) > 0 {
 				if compactJSON := marshalCompactAssetsForWorker(assets); compactJSON != "" {
 					dynBody.WriteString("\n\n本意图 asset_ids 对应的目标资产：\n" + compactJSON)
 				}

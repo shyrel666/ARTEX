@@ -55,7 +55,7 @@ func CaptureFrom(ctx context.Context) *Capture {
 }
 
 // SetRequest stores the outgoing request body. Retries re-send identical bytes,
-// so only the first attempt's body is kept.
+// so only the first attempt's body is kept unless explicitly overwritten.
 func (c *Capture) SetRequest(body string) {
 	if c == nil || body == "" {
 		return
@@ -65,6 +65,17 @@ func (c *Capture) SetRequest(body string) {
 	if c.request == "" {
 		c.request = body
 	}
+}
+
+// OverwriteRequest updates the captured outgoing request body when a transport
+// fallback (such as prompt-cache 400 degradation) resends a different payload.
+func (c *Capture) OverwriteRequest(body string) {
+	if c == nil || body == "" {
+		return
+	}
+	c.mu.Lock()
+	c.request = body
+	c.mu.Unlock()
 }
 
 // TeeResponse opens a new attempt and wraps rc so everything read from it is

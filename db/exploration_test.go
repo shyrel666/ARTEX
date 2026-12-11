@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"testing"
 	"time"
+
+	"github.com/Autumn-27/artex/internal/pgtest"
 )
 
 func TestExplorationFlow(t *testing.T) {
@@ -498,7 +500,8 @@ func TestFinishPlannerRoundDeadlockFreeFingerprintsAndExemptions(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Round 1: initial intent dispatched, 0 non-origin covered assets -> NoProgressRounds=1.
+	// Round 1: initial intent dispatched without baseline (!hasBaseline && len(cleanAdded) > 0) ->
+	// establishes baseline with NoProgressRounds=0 while still excluding state='origin' from covered assets!
 	i1, err := es.AddIntent(map[string]any{"summary": "探测 /graphql 内省"}, 10, []int64{epID}, "planner")
 	if err != nil {
 		t.Fatal(err)
@@ -510,16 +513,16 @@ func TestFinishPlannerRoundDeadlockFreeFingerprintsAndExemptions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if p1.Fingerprint.NonOriginCoveredAssetsCount != 0 || p1.NoProgressRounds != 1 {
-		t.Fatalf("round 1 unexpected progress (origin fact must be excluded): %+v", p1)
+	if p1.Outcome != PlannerOutcomeAdvanced || p1.Fingerprint.NonOriginCoveredAssetsCount != 0 || p1.NoProgressRounds != 0 {
+		t.Fatalf("round 1 kickoff baseline mismatch (want NoProgressRounds=0 and NonOriginCovered=0): %+v", p1)
 	}
 
-	// Round 2 (Exemption A — waiting_inflight): 0 new intents while i1 is still 'running' -> NoProgressRounds stays 1!
+	// Round 2 (Exemption A — waiting_inflight): 0 new intents while i1 is still 'running' -> NoProgressRounds stays 0!
 	p2, err := d.FinishPlannerRound(context.Background(), task.ID, 2, PlannerRoundCommit{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if p2.Outcome != PlannerOutcomeWaitingInflight || p2.NoProgressRounds != 1 {
+	if p2.Outcome != PlannerOutcomeWaitingInflight || p2.NoProgressRounds != 0 {
 		t.Fatalf("round 2 Exemption A failed: %+v", p2)
 	}
 
@@ -614,4 +617,64 @@ func TestFinishPlannerRoundDeadlockFreeFingerprintsAndExemptions(t *testing.T) {
 		}
 	}
 	_ = goalID
+}
+
+func TestFinishPlannerRoundInitialBaselineKickoffVsEmptyStall(t *testing.T) {
+	scopedDSN, _ := pgtest.IsolatedSchema(t, testDSN(t))
+	d, err := Open(scopedDSN)
+	if err != nil {
+		t.Skipf("postgres unavailable (%v) — skipping", err)
+	}
+	defer d.Close()
+
+	// 1. Brand-new task kicking off Round 1 with >=1 intent gets full 3/6 post-kickoff rounds (Round 1 NoProgressRounds=0).
+	tKick, err := d.CreateTask("kickoff-baseline", "goal", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	esKick := d.Exploration(tKick.ExplorationID)
+	iKick, err := esKick.AddIntent(map[string]any{"summary": "initial recon"}, 10, nil, "planner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pKick1, err := d.FinishPlannerRound(t.Context(), tKick.ID, 1, PlannerRoundCommit{AddedIntentIDs: []int64{iKick}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pKick1.Outcome != PlannerOutcomeAdvanced || pKick1.NoProgressRounds != 0 {
+		t.Fatalf("kickoff round 1 should set NoProgressRounds=0, got %+v", pKick1)
+	}
+	// Subsequent no-progress round increments 0 -> 1, and waiting_inflight preserves non-zero 1!
+	_ = esKick.SetIntentState(iKick, "done")
+	iStall, _ := esKick.AddIntent(map[string]any{"summary": "repeat recon"}, 5, nil, "planner")
+	if ok, err := esKick.ClaimIntent(iStall, "work#1"); err != nil || !ok {
+		t.Fatalf("ClaimIntent(iStall): %v %v", ok, err)
+	}
+	pKick2, err := d.FinishPlannerRound(t.Context(), tKick.ID, 2, PlannerRoundCommit{AddedIntentIDs: []int64{iStall}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pKick2.Outcome != PlannerOutcomeNoProgress || pKick2.NoProgressRounds != 1 {
+		t.Fatalf("post-baseline stall round expected NoProgressRounds=1, got %+v", pKick2)
+	}
+	pKick3, err := d.FinishPlannerRound(t.Context(), tKick.ID, 3, PlannerRoundCommit{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pKick3.Outcome != PlannerOutcomeWaitingInflight || pKick3.NoProgressRounds != 1 {
+		t.Fatalf("waiting_inflight must preserve non-zero NoProgressRounds=1, got %+v", pKick3)
+	}
+
+	// 2. Brand-new task emitting 0 intents with 0 running workers on Round 1 counts as NoProgressRounds=1.
+	tEmpty, err := d.CreateTask("empty-round1", "goal", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pEmpty1, err := d.FinishPlannerRound(t.Context(), tEmpty.ID, 1, PlannerRoundCommit{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pEmpty1.Outcome != PlannerOutcomeNoProgress || pEmpty1.NoProgressRounds != 1 {
+		t.Fatalf("empty round 1 without running workers should set NoProgressRounds=1, got %+v", pEmpty1)
+	}
 }

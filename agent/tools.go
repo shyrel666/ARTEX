@@ -1247,18 +1247,22 @@ func (t *ToolSet) workerLocalBriefData(intent *db.Node) map[string]any {
 			seedIDs = append(seedIDs, aid)
 		}
 		sort.Slice(seedIDs, func(i, j int) bool { return seedIDs[i] < seedIDs[j] })
-		if assets, err := t.as.GetByIDs(seedIDs); err == nil {
+		if assets, err := getAssetsInTaskScope(t.as, t.taskID, seedIDs); err == nil {
+			if t.taskID > 0 {
+				clear(targetAssets)
+			}
 			for _, a := range assets {
 				if a == nil {
 					continue
 				}
+				targetAssets[a.ID] = true
 				addNormalizedHost(targetHosts, a.Domain)
 				addNormalizedHost(targetHosts, a.IP)
 				addNormalizedHost(targetHosts, a.URL)
 			}
 		}
 		if t.taskID > 0 && len(targetHosts) > 0 {
-			if taskAssets, err := t.as.QueryByTask(t.taskID, "", 500, 0); err == nil {
+			if taskAssets, err := t.as.QueryDSLInScope("", "", t.taskID, 500, 0); err == nil {
 				for _, a := range taskAssets {
 					if a == nil {
 						continue
@@ -2022,6 +2026,29 @@ type intentItem struct {
 // addOneIntent 创建一条意图节点并连上游血缘，返回 id。
 // 约束：意图只能锚在已确认知识上——每个 parent_id 必须是已存在的 fact/finding
 // 节点（不能挂在别的意图/目标/提示上）。顶层全新方向留空 parent_ids，兜底连 origin fact。
+func getAssetsInTaskScope(as *db.AssetStore, taskID int64, ids []int64) ([]*db.Asset, error) {
+	if as == nil || len(ids) == 0 {
+		return nil, nil
+	}
+	clean := appendUniqueInt64(nil, ids...)
+	if len(clean) == 0 {
+		return nil, nil
+	}
+	if taskID <= 0 {
+		return as.GetByIDs(clean)
+	}
+	var out []*db.Asset
+	for start := 0; start < len(clean); start += db.MaxAssetLookupIDs {
+		end := min(start+db.MaxAssetLookupIDs, len(clean))
+		chunk, err := as.GetByIDsInScope(taskID, clean[start:end])
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, chunk...)
+	}
+	return out, nil
+}
+
 // 这样"每个意图都连到 fact 节点、且是发现驱动而非凭空规划"从创建路径上被强制。
 func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
 	if strings.TrimSpace(it.Summary) == "" {
@@ -2056,6 +2083,23 @@ func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
 				fmt.Fprintf(&b, "\n - %s", h.Describe())
 			}
 			return 0, fmt.Errorf("%s", b.String())
+		}
+		if t.taskID > 0 {
+			scopedAssets, err := getAssetsInTaskScope(t.as, t.taskID, anchors)
+			if err != nil {
+				return 0, fmt.Errorf("资产可见范围校验失败：%w", err)
+			}
+			visible := make(map[int64]bool, len(scopedAssets))
+			for _, a := range scopedAssets {
+				if a != nil {
+					visible[a.ID] = true
+				}
+			}
+			for _, aid := range anchors {
+				if !visible[aid] {
+					return 0, fmt.Errorf("意图「%s」绑定的资产 #%d 不存在或不在当前任务可见范围内", it.Summary, aid)
+				}
+			}
 		}
 	}
 	if t.strictScope && t.taskID > 0 && t.hooks != nil && t.hooks.ScopePolicyForTask != nil {
@@ -2327,7 +2371,8 @@ func (t *ToolSet) concludeGoal() actool.CoreTool {
 				var ep map[string]any
 				_ = json.Unmarshal(evNode.Payload, &ep)
 				conf, _ := ep["confidence"].(string)
-				if strings.TrimSpace(conf) == "observed" {
+				trimmedConf := strings.TrimSpace(conf)
+				if trimmedConf == "" || trimmedConf == "observed" {
 					observedFacts++
 				}
 			}
@@ -2525,9 +2570,11 @@ func (t *ToolSet) recordOneFact(it factItem, defaultIntent int64) (int64, error)
 	if e := strings.TrimSpace(it.Evidence); e != "" {
 		payload["evidence"] = e
 	}
-	if c := strings.TrimSpace(it.Confidence); c != "" {
-		payload["confidence"] = c
+	c := strings.TrimSpace(it.Confidence)
+	if c == "" {
+		c = "observed"
 	}
+	payload["confidence"] = c
 	intent := pid(it.IntentID)
 	if intent <= 0 {
 		intent = defaultIntent

@@ -1012,3 +1012,60 @@ func TestBatchCompactorCoexistsWithEnableNoa(t *testing.T) {
 		t.Fatalf("noa enabled produced unexpected warnings: %v", warnsOn)
 	}
 }
+
+func TestBatchCompactorPreferredToolArgKeysMatchRealSchemas(t *testing.T) {
+	bc := newArtexBatchCompactorWithSummarizer(compaction.Config{ContextWindow: 200000}, func(context.Context, []llm.Message) (string, error) {
+		return "<summary>unused</summary>", nil
+	})
+	var msgs []llm.Message
+	msgs = append(msgs, llm.UserText("verify archived key args"))
+	msgs = append(msgs, makeBatchToolExchange(
+		"trace_one", "get_worker_trace",
+		`{"intent_id":42,"q":"eyJhbGci","step_ids":[3,7]}`,
+		strings.Repeat("W", 36000),
+	)...)
+	msgs = append(msgs, makeBatchToolExchange(
+		"trace_all", "search_all_worker_traces",
+		`{"q":"rememberMe="}`,
+		strings.Repeat("S", 36000),
+	)...)
+	msgs = append(msgs, makeBatchToolExchange(
+		"assets_dsl", "list_assets",
+		`{"dsl":"technology=shiro","id":9,"ids":[9,10],"type":"endpoint"}`,
+		strings.Repeat("A", 36000),
+	)...)
+	for i := 1; i <= batchKeepRecent; i++ {
+		msgs = append(msgs, makeBatchToolExchange(
+			fmt.Sprintf("tail_%d", i), "node_detail", fmt.Sprintf(`{"id":%d}`, i), "recent",
+		)...)
+	}
+
+	out := bc.Pre(t.Context(), msgs, 120000)
+	byID := map[string]string{}
+	for _, m := range out {
+		for _, b := range m.Content {
+			if b.Type == llm.BlockToolResult {
+				byID[b.ToolUseID] = blocksText(b.Content)
+			}
+		}
+	}
+
+	for _, tc := range []struct {
+		id    string
+		wants []string
+	}{
+		{"trace_one", []string{`intent_id=42`, `q="eyJhbGci"`, `step_ids=[3,7]`}},
+		{"trace_all", []string{`q="rememberMe="`}},
+		{"assets_dsl", []string{`dsl="technology=shiro"`, `id=9`, `ids=[9,10]`, `type="endpoint"`}},
+	} {
+		got := byID[tc.id]
+		if !strings.HasPrefix(got, batchArchivedPrefix) {
+			t.Fatalf("%s was not archived: %q", tc.id, got)
+		}
+		for _, w := range tc.wants {
+			if !strings.Contains(got, w) {
+				t.Fatalf("%s archived handle missing %q: %s", tc.id, w, got)
+			}
+		}
+	}
+}

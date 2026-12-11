@@ -454,3 +454,131 @@ func TestCacheTransportSessionIDAvailableWithoutTranscriptStore(t *testing.T) {
 		}
 	}
 }
+
+type countingCloseBody struct {
+	data      []byte
+	pos       int
+	bytesRead atomic.Int64
+	closed    atomic.Bool
+}
+
+func (b *countingCloseBody) Read(p []byte) (int, error) {
+	if b.pos >= len(b.data) {
+		return 0, io.EOF
+	}
+	n := copy(p, b.data[b.pos:])
+	b.pos += n
+	b.bytesRead.Add(int64(n))
+	return n, nil
+}
+
+func (b *countingCloseBody) Close() error {
+	b.closed.Store(true)
+	return nil
+}
+
+func TestCacheTransport400OversizedBodyCapAndCaptureOverwriteOnFallback(t *testing.T) {
+	// 1. Oversized (> 1 MiB) 400 error body is bounded via io.LimitReader and closed cleanly.
+	hugeErr := `{"error":{"message":"unknown field cache_control"}}` + strings.Repeat("X", (1<<20)+(512<<10))
+	hugeBody := &countingCloseBody{data: []byte(hugeErr)}
+	var attempts atomic.Int32
+	rt := newCacheTransport(roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+		n := attempts.Add(1)
+		_, _ = io.ReadAll(r.Body)
+		if n == 1 {
+			return &http.Response{
+				StatusCode: http.StatusBadRequest,
+				Status:     "400 Bad Request",
+				Header:     make(http.Header),
+				Body:       hugeBody,
+			}, nil
+		}
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Status:     "200 OK",
+			Header:     make(http.Header),
+			Body:       io.NopCloser(strings.NewReader(`{"id":"ok"}`)),
+		}, nil
+	}), llm.FormatAnthropic, "https://oversized-400.invalid", "claude-oversized-400")
+
+	req, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, "https://oversized-400.invalid/v1/messages",
+		strings.NewReader(`{"model":"claude-oversized-400","messages":[{"role":"user","content":[{"type":"text","text":"hi"}]}]}`))
+	resp, err := rt.RoundTrip(req)
+	if err != nil {
+		t.Fatalf("RoundTrip oversized 400: %v", err)
+	}
+	_ = resp.Body.Close()
+	if attempts.Load() != 2 || !hugeBody.closed.Load() {
+		t.Fatalf("attempts=%d closed=%v, want 2 and true", attempts.Load(), hugeBody.closed.Load())
+	}
+	const maxAllowedRead = (1 << 20) + (64 << 10) + 16
+	if gotRead := hugeBody.bytesRead.Load(); gotRead > maxAllowedRead {
+		t.Fatalf("oversized 400 body read %d bytes, expected bounded <= %d", gotRead, maxAllowedRead)
+	}
+
+	// 1b. Oversized (> 1 MiB) NON-cache 400 error body MUST be forwarded upstream
+	// 100% byte-for-byte without dropping the (1<<20)+1 sentinel byte!
+	nonCachePrefix := `{"error":{"message":"invalid tool input schema"}}`
+	padTo1MiB := strings.Repeat("A", (1<<20)-len(nonCachePrefix)-4) + "MARK_BOUNDARY_" + strings.Repeat("Z", 128<<10)
+	wantNonCache400 := nonCachePrefix + padTo1MiB
+	nonCacheSrc := &countingCloseBody{data: []byte(wantNonCache400)}
+	rtNonCache := newCacheTransport(roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+		_, _ = io.ReadAll(r.Body)
+		return &http.Response{
+			StatusCode: http.StatusBadRequest,
+			Status:     "400 Bad Request",
+			Header:     make(http.Header),
+			Body:       nonCacheSrc,
+		}, nil
+	}), llm.FormatAnthropic, "https://noncache-oversized-400.invalid", "claude-noncache-400")
+	reqNC, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, "https://noncache-oversized-400.invalid/v1/messages",
+		strings.NewReader(`{"model":"claude-noncache-400","messages":[{"role":"user","content":[{"type":"text","text":"hi"}]}]}`))
+	respNC, err := rtNonCache.RoundTrip(reqNC)
+	if err != nil {
+		t.Fatalf("RoundTrip non-cache oversized 400: %v", err)
+	}
+	gotNC, err := io.ReadAll(respNC.Body)
+	if err != nil {
+		t.Fatalf("read non-cache oversized 400 body: %v", err)
+	}
+	_ = respNC.Body.Close()
+	if len(gotNC) != len(wantNonCache400) || string(gotNC) != wantNonCache400 {
+		t.Fatalf("non-cache >1MiB 400 lost bytes: got len=%d, want len=%d", len(gotNC), len(wantNonCache400))
+	}
+	if !nonCacheSrc.closed.Load() {
+		t.Fatal("non-cache >1MiB 400 underlying body was not closed")
+	}
+
+	// 2. End-to-end llmrec.Capture RawRequest reflects the clean accepted retry request body.
+	var acceptedWireBody string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		if bytes.Contains(b, []byte(`"cache_control"`)) {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = io.WriteString(w, `{"error":{"message":"unknown field cache_control"}}`)
+			return
+		}
+		acceptedWireBody = string(b)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"id":"msg_cap","type":"message","role":"assistant","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":8,"output_tokens":2}}`)
+	}))
+	defer srv.Close()
+
+	prov, err := ConfigFrom("anthropic", "claude-capture-overwrite", srv.URL, "sk-cap", "").NewProvider()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctxCap, capt := llmrec.NewCapture(t.Context())
+	if _, _, _, err := prov.Complete(ctxCap, llm.CompletionRequest{
+		System:   []string{"sys"},
+		Messages: []llm.Message{llm.UserText("verify capture overwrite")},
+	}); err != nil {
+		t.Fatalf("prov.Complete fallback: %v", err)
+	}
+	if acceptedWireBody == "" || strings.Contains(acceptedWireBody, `"cache_control"`) {
+		t.Fatalf("unexpected acceptedWireBody: %s", acceptedWireBody)
+	}
+	if capt.RawRequest() != acceptedWireBody {
+		t.Fatalf("capt.RawRequest() kept rejected 400 body instead of accepted retry body:\ngot:  %s\nwant: %s", capt.RawRequest(), acceptedWireBody)
+	}
+}

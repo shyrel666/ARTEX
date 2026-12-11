@@ -12,6 +12,17 @@ import (
 	"unicode/utf8"
 )
 
+// coveredExplorationNodePredicate defines when an anchored exploration node
+// counts an asset as empirically covered across TaskAssetOverview,
+// InspectVisibleAssetCoverage, and FinishPlannerRound macro snapshots:
+// either a non-origin, non-dismissed observed fact (defaulting omitted
+// confidence to 'observed') or a confirmed finding.
+const coveredExplorationNodePredicate = `(
+  (en.kind = 'fact' AND en.state <> 'origin' AND en.state <> 'dismissed'
+   AND COALESCE(NULLIF(BTRIM(en.payload->>'confidence'), ''), 'observed') = 'observed')
+  OR (en.kind = 'finding' AND en.state = 'confirmed')
+)`
+
 // directTaskContextCTE is the current task plus exactly its explicitly related
 // source tasks. It is deliberately non-recursive.
 const directTaskContextCTE = `
@@ -45,7 +56,7 @@ target AS (
 tested AS (
   SELECT DISTINCT ea.asset_id
   FROM exploration_anchors ea
-  JOIN exploration_nodes en ON en.id=ea.node_id AND en.kind='fact' AND en.state<>'origin'
+  JOIN exploration_nodes en ON en.id=ea.node_id AND ` + coveredExplorationNodePredicate + `
   JOIN context_tasks ctx ON ctx.exploration_id=en.exploration_id
 )`
 
@@ -54,9 +65,11 @@ tested AS (
 //     UNION assets matched by declared task_scope of the live task or its live direct
 //     source tasks (preventing AddAutoScope 0->1 flips from dropping seeded/app assets
 //     while preserving add_task_scope expansion and source-task inheritance).
-//   - Strict mode: strictly assets matched by the live task's own effective task_scope
-//     rules (falling back to $1 = ANY(task_ids) initial seeds only when 0 effective
-//     scope rows exist).
+//   - Strict mode: when >= 1 manual effective task_scope row exists, strictly
+//     assets matched by the live task's own manual effective task_scope rules
+//     (ignoring legacy auto/agent scope rows); when 0 manual effective rows
+//     exist, preserves fallback to existing effective task_scope rows or
+//     $1 = ANY(task_ids) initial seeds when 0 effective scope rows exist.
 const taskAssetTargetCTE = `
 live_task AS (
   SELECT t.id AS task_id, t.exploration_id,
@@ -74,11 +87,17 @@ context_tasks AS (
   JOIN task_relations relation ON relation.task_id=lt.task_id
   JOIN tasks source ON source.id=relation.source_task_id AND source.deleted_at IS NULL
 ),
-effective_strict_scope AS (
+raw_strict_scope AS (
   SELECT ts.*
   FROM task_scope ts
   JOIN live_task lt ON lt.task_id=ts.task_id AND lt.strict_scope
   WHERE ts.kind IN ('company', 'root_domain', 'subdomain', 'ip', 'cidr', 'icp')
+),
+effective_strict_scope AS (
+  SELECT rs.*
+  FROM raw_strict_scope rs
+  WHERE rs.source = 'manual'
+     OR NOT EXISTS (SELECT 1 FROM raw_strict_scope m WHERE m.source = 'manual')
 ),
 target AS (
   SELECT a.id
@@ -374,7 +393,7 @@ ORDER BY a.id ASC`, taskID)
 		covRows, covErr := tx.QueryContext(ctx, "WITH "+directTaskContextCTE+`
 SELECT DISTINCT ea.asset_id
 FROM exploration_anchors ea
-JOIN exploration_nodes en ON en.id=ea.node_id AND en.kind='fact' AND en.state<>'origin'
+JOIN exploration_nodes en ON en.id=ea.node_id AND `+coveredExplorationNodePredicate+`
 JOIN context_tasks ctx ON ctx.exploration_id=en.exploration_id
 WHERE ea.asset_id=ANY($2::bigint[])`, taskID, ids)
 		if covErr == nil {
@@ -529,7 +548,7 @@ covered AS (
   SELECT DISTINCT ea.asset_id
   FROM exploration_anchors ea
   JOIN exploration_nodes en ON en.id = ea.node_id
-       AND en.kind = 'fact' AND en.state <> 'origin' AND en.state <> 'dismissed'
+       AND `+coveredExplorationNodePredicate+`
   JOIN context_tasks ctx ON ctx.exploration_id = en.exploration_id
   WHERE ea.asset_id IN (SELECT id FROM target)
 )
@@ -558,7 +577,7 @@ covered AS (
   SELECT DISTINCT ea.asset_id
   FROM exploration_anchors ea
   JOIN exploration_nodes en ON en.id = ea.node_id
-       AND en.kind = 'fact' AND en.state <> 'origin' AND en.state <> 'dismissed'
+       AND `+coveredExplorationNodePredicate+`
   JOIN context_tasks ctx ON ctx.exploration_id = en.exploration_id
   WHERE ea.asset_id = ANY($2::bigint[])
 )

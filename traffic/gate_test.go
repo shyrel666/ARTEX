@@ -500,6 +500,23 @@ func TestGate_302CrossOriginRedirect_Blocked(t *testing.T) {
 	}
 }
 
+type syncLogBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncLogBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncLogBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
 func TestGate_DNSResolvedBlockedOrInternalIP(t *testing.T) {
 	blockedSrv, blockedLn := newCountingHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(200)
@@ -525,7 +542,7 @@ func TestGate_DNSResolvedBlockedOrInternalIP(t *testing.T) {
 		},
 	}
 
-	var logBuf bytes.Buffer
+	var logBuf syncLogBuffer
 	origOut := log.Writer()
 	log.SetOutput(&logBuf)
 	t.Cleanup(func() { log.SetOutput(origOut) })
@@ -590,6 +607,9 @@ func TestGate_DNSResolvedBlockedOrInternalIP(t *testing.T) {
 		t.Fatalf("blockedSrv accepts = %d, want 0", blockedLn.accepts.Load())
 	}
 
+	if err := gate.Close(); err != nil {
+		t.Fatalf("gate.Close(): %v", err)
+	}
 	logs := logBuf.String()
 	if !strings.Contains(logs, "10.20.30.40") || !strings.Contains(logs, "如确属授权内网目标请将该 IP/CIDR 加入人工白名单") {
 		t.Fatalf("logs missing resolved IP or whitelist hint:\n%s", logs)

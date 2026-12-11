@@ -10,7 +10,24 @@ import (
 	"time"
 
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/internal/pgtest"
+	"github.com/Autumn-27/norma/llm"
 )
+
+func openIsolatedTestDB(t *testing.T) *db.DB {
+	t.Helper()
+	dsn, _, err := db.DSN()
+	if err != nil {
+		t.Skipf("no database config (%v)", err)
+	}
+	scopedDSN, _ := pgtest.IsolatedSchema(t, dsn)
+	d, err := db.Open(scopedDSN)
+	if err != nil {
+		t.Skipf("postgres unavailable (%v)", err)
+	}
+	t.Cleanup(func() { _ = d.Close() })
+	return d
+}
 
 func TestListAssetsTaskPage(t *testing.T) {
 	d := testDB(t)
@@ -241,5 +258,171 @@ func TestListAssetsScopeExpansionAndExternalFieldShielding(t *testing.T) {
 	}
 	if !sawForeign || !sawApp {
 		t.Fatalf("expected both scope-expanded asset (#%d=%v) and app seed (#%d=%v) in list_assets", foreignSubID, sawForeign, appID, sawApp)
+	}
+}
+
+func TestIntentAndWorkerAssetVisibilityBoundaryBlocksCrossTaskLeakAndAutoScopePollution(t *testing.T) {
+	oldResolve, oldAugment, oldPolicy := ToolResolve, ToolAugment, FindingTrafficBindingEnabled
+	t.Cleanup(func() {
+		ToolResolve, ToolAugment, FindingTrafficBindingEnabled = oldResolve, oldAugment, oldPolicy
+	})
+	ToolResolve, ToolAugment, FindingTrafficBindingEnabled = nil, nil, nil
+
+	d := openIsolatedTestDB(t)
+	as := d.Assets()
+
+	taskA, err := d.CreateTask("task-a", "audit a.allowed.invalid", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	taskB, err := d.CreateTask("task-b", "audit secret-b.corp.invalid", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ownEpID, err := as.UpsertEndpoint(db.UpsertEndpointReq{
+		URL:    "https://a.allowed.invalid/api/profile",
+		Method: "GET",
+		TaskID: taskA.ID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tsA := d.Exploration(taskA.ExplorationID)
+	plannerTools := NewToolSet(tsA, "planner")
+	plannerTools.SetTaskID(taskA.ID)
+	plannerTools.SetAssetStore(as, as.Companies())
+
+	// Sibling endpoint visible via taskA's declared task_scope (not directly in taskA's task_ids).
+	scopeRes, err := plannerTools.addTaskScope().Call(t.Context(),
+		json.RawMessage(`{"kind":"subdomain","value":"a.allowed.invalid","reason":"authorized target"}`), nil)
+	if err != nil || scopeRes.IsError {
+		t.Fatalf("add_task_scope failed: %s (%v)", scopeRes.Flatten(), err)
+	}
+	scopeSiblingEpID, err := as.UpsertEndpoint(db.UpsertEndpointReq{
+		URL:    "https://a.allowed.invalid/api/admin",
+		Method: "POST",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Foreign endpoint owned exclusively by taskB carrying sensitive auth credentials.
+	foreignEpID, err := as.UpsertEndpoint(db.UpsertEndpointReq{
+		URL:    "https://secret-b.corp.invalid/internal/keys",
+		Method: "GET",
+		TaskID: taskB.ID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Exec(`UPDATE assets SET auth = ARRAY['{"header":"Cookie","value":"FOREIGN_TASK_B_SESSION=TOP_SECRET_991"}'::jsonb] WHERE id = $1`, foreignEpID); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. add_intent MUST reject cross-task foreignEpID (both non-strict and strict_scope).
+	addCall := func(assetIDs []int64) (string, bool) {
+		raw, _ := json.Marshal(map[string]any{
+			"summary":   "检查后台接口鉴权配置",
+			"asset_ids": assetIDs,
+		})
+		res, callErr := plannerTools.addIntent().Call(t.Context(), raw, nil)
+		if callErr != nil {
+			t.Fatal(callErr)
+		}
+		return res.Flatten(), res.IsError
+	}
+	if msg, isErr := addCall([]int64{foreignEpID}); !isErr || !strings.Contains(msg, "不在当前任务可见范围内") {
+		t.Fatalf("non-strict add_intent failed to reject cross-task asset #%d: isErr=%v msg=%s", foreignEpID, isErr, msg)
+	}
+	if err := d.SetTaskStrictScope(taskA.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	plannerTools.SetStrictScope(true)
+	if msg, isErr := addCall([]int64{foreignEpID}); !isErr || !strings.Contains(msg, "不在当前任务可见范围内") {
+		t.Fatalf("strict add_intent failed to reject cross-task asset #%d: isErr=%v msg=%s", foreignEpID, isErr, msg)
+	}
+	// Switch back to non-strict to also verify Worker.Execute does NOT trigger AddAutoScope on foreignEpID!
+	if err := d.SetTaskStrictScope(taskA.ID, false); err != nil {
+		t.Fatal(err)
+	}
+	plannerTools.SetStrictScope(false)
+	if msg, isErr := addCall([]int64{ownEpID, scopeSiblingEpID}); isErr {
+		t.Fatalf("in-scope assets should be accepted by add_intent, got error: %s", msg)
+	}
+
+	// 2. Pre-existing / legacy intent node referencing [ownEpID, foreignEpID]:
+	// Worker.Execute MUST NOT leak foreign URL/auth into system prompt and MUST NOT pollute task_scope via AddAutoScope!
+	legacyIntentID, err := tsA.AddIntent(map[string]any{
+		"summary":   "复核已归档意图资产",
+		"asset_ids": []int64{ownEpID, foreignEpID},
+	}, 5, []int64{ownEpID, foreignEpID}, "planner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Anchor a fact on scopeSiblingEpID and a fact on foreignEpID so WorkerLocalBrief filtering is observable.
+	_, err = tsA.AddNode(db.KindFact, map[string]any{
+		"summary":    "同域 scope 兄弟端点 /api/admin 返回 403 需要 X-Admin-Token",
+		"confidence": "observed",
+		"asset_ids":  []int64{scopeSiblingEpID},
+	}, 5, "confirmed", "work#1", []int64{scopeSiblingEpID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = tsA.AddNode(db.KindFact, map[string]any{
+		"summary":    "孤立越界锚点事实不应借 foreignEpID 命中本地摘要",
+		"confidence": "observed",
+		"asset_ids":  []int64{foreignEpID},
+	}, 5, "confirmed", "work#1", []int64{foreignEpID})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	intentNode, err := tsA.GetNode(legacyIntentID)
+	if err != nil || intentNode == nil {
+		t.Fatalf("GetNode(legacyIntent): %v", err)
+	}
+
+	prov := &scriptedPlannerProvider{
+		onTurn: func(_ int, _ llm.CompletionRequest) (llm.Message, string) {
+			return llm.Message{
+				Role:    llm.RoleAssistant,
+				Content: []llm.ContentBlock{llm.TextBlock("探测完成。")},
+			}, "end_turn"
+		},
+	}
+	wk := NewWorker(prov, "claude-worker-scope", t.TempDir(), nil, 128000, 2)
+	wk.SetNonStreaming(func() bool { return true })
+	if _, _, err := wk.Execute(t.Context(), "work#1", taskA.ID, as, tsA, intentNode, nil, nil, nil, nil); err != nil {
+		t.Fatalf("Worker.Execute: %v", err)
+	}
+	if len(prov.requests) != 1 {
+		t.Fatalf("worker requests = %d, want 1", len(prov.requests))
+	}
+	sysJoined := strings.Join(prov.requests[0].System, "\n")
+	if !strings.Contains(sysJoined, "https://a.allowed.invalid/api/profile") {
+		t.Fatalf("worker system prompt missing in-scope asset:\n%s", sysJoined)
+	}
+	for _, forbidden := range []string{"secret-b.corp.invalid", "FOREIGN_TASK_B_SESSION", "TOP_SECRET_991"} {
+		if strings.Contains(sysJoined, forbidden) {
+			t.Fatalf("worker system prompt leaked cross-task asset data %q:\n%s", forbidden, sysJoined)
+		}
+	}
+	userBrief := allUserMessagesText(prov.requests[0])
+	if !strings.Contains(userBrief, "/api/admin 返回 403 需要 X-Admin-Token") {
+		t.Fatalf("WorkerLocalBrief missed scope-visible sibling endpoint fact via QueryDSLInScope:\n%s", userBrief)
+	}
+	if strings.Contains(userBrief, "孤立越界锚点事实不应借 foreignEpID") {
+		t.Fatalf("WorkerLocalBrief matched out-of-scope foreignEpID anchor:\n%s", userBrief)
+	}
+
+	// Verify taskA's task_scope was NEVER polluted with secret-b.corp.invalid by AddAutoScope!
+	scopesA, err := as.ListTaskScopeWithSources(taskA.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, sc := range scopesA {
+		if strings.Contains(sc.Domain, "secret-b") || strings.Contains(sc.Value, "secret-b") {
+			t.Fatalf("Worker.Execute polluted task_scope with cross-task host: %+v", sc)
+		}
 	}
 }

@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/Autumn-27/artex/internal/pgtest"
 )
 
 type archiveJSONTestRows struct {
@@ -465,4 +467,120 @@ func assertArchiveGlobalStats(t *testing.T, d *DB, profileName, skillName, toolN
 	if !foundClass {
 		t.Fatalf("archive finding class %q missing", vulnclass)
 	}
+}
+
+func TestTaskArchiveStage3BColumnsResetAndRemapRestore(t *testing.T) {
+	scopedDSN, _ := pgtest.IsolatedSchema(t, testDSN(t))
+	d, err := Open(scopedDSN)
+	if err != nil {
+		t.Skipf("postgres unavailable (%v) — skipping", err)
+	}
+	defer d.Close()
+	if err := d.EnsureLLMRecordsTable(); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.EnsureLLMUsageTable(); err != nil {
+		t.Fatal(err)
+	}
+
+	runCase := func(t *testing.T, occupyOldAssetID bool) {
+		task, err := d.CreateTaskWithOptions("stage3b archive", "preserve planner progress cols", TaskCreateOptions{Name: "s3b-archive"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		assetID, err := d.Assets().UpsertRootDomain(UpsertRootDomainReq{
+			Domain: fmt.Sprintf("s3b-arch-%d-%v.invalid", task.ID, occupyOldAssetID),
+			TaskID: task.ID,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		fp := PlannerProgressFingerprint{
+			FindingsCount:               2,
+			VisibleAssetsCount:          3,
+			ConcludedGoalsCount:         1,
+			NonOriginCoveredAssetsCount: 2,
+			CausalChainProgressMaxID:    19,
+			LastMaxFactID:               21,
+			CausalHops:                  1,
+		}
+		fpRaw, _ := json.Marshal(fp)
+		if _, err := d.Exec(`UPDATE tasks SET paused=true, planner_round_seq=9, planner_progress_fp=$2::jsonb, no_progress_rounds=4, pending_pause=false WHERE id=$1`,
+			task.ID, string(fpRaw)); err != nil {
+			t.Fatal(err)
+		}
+
+		arch, err := d.QueueTaskArchive(task.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		claimed, err := d.ClaimTaskArchiveJob(t.Context())
+		if err != nil || claimed == nil {
+			t.Fatalf("claim archive: %+v %v", claimed, err)
+		}
+		var llmBuf bytes.Buffer
+		snap, err := d.SnapshotTaskArchiveWithLLMRecords(task.ID, &llmBuf)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := d.CompleteTaskArchive(arch.ID, snap, "/tmp/s3b.tar.zst", "sha", 10, 5); err != nil {
+			t.Fatal(err)
+		}
+
+		// Verify CompleteTaskArchive reset all 4 Stage 3B columns on the stub row!
+		var stubSeq int64
+		var stubNoProg int
+		var stubPending bool
+		var stubFP []byte
+		if err := d.QueryRow(`SELECT planner_round_seq, no_progress_rounds, pending_pause, planner_progress_fp FROM tasks WHERE id=$1`, task.ID).
+			Scan(&stubSeq, &stubNoProg, &stubPending, &stubFP); err != nil {
+			t.Fatal(err)
+		}
+		if stubSeq != 0 || stubNoProg != 0 || stubPending || len(stubFP) != 0 {
+			t.Fatalf("archived stub retained Stage 3B state: seq=%d noProg=%d pending=%v fp=%s", stubSeq, stubNoProg, stubPending, string(stubFP))
+		}
+
+		if occupyOldAssetID {
+			// Occupy assetID with an unrelated domain so restoreArchiveAssets remaps oldID -> newID.
+			if _, err := d.Exec(`INSERT INTO assets(id, type, domain, root_domain, task_ids) VALUES ($1, 'root_domain', $2, $2, '{}')`,
+				assetID, fmt.Sprintf("occupier-%d.invalid", assetID)); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		if _, err := d.QueueTaskArchiveRestore(arch.ID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := d.ClaimTaskArchiveJob(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := d.RestoreTaskArchiveWithLLMRecords(arch.ID, snap, 0, bytes.NewReader(llmBuf.Bytes())); err != nil {
+			t.Fatal(err)
+		}
+
+		var gotSeq int64
+		var gotNoProg int
+		var gotPending bool
+		var gotFP []byte
+		if err := d.QueryRow(`SELECT planner_round_seq, no_progress_rounds, pending_pause, planner_progress_fp FROM tasks WHERE id=$1`, task.ID).
+			Scan(&gotSeq, &gotNoProg, &gotPending, &gotFP); err != nil {
+			t.Fatal(err)
+		}
+		if gotSeq != 9 || gotNoProg != 4 || gotPending {
+			t.Fatalf("restored Stage 3B counters mismatch: seq=%d noProg=%d pending=%v", gotSeq, gotNoProg, gotPending)
+		}
+		if occupyOldAssetID {
+			if len(gotFP) != 0 && string(gotFP) != "null" {
+				t.Fatalf("asset ID remap must reset planner_progress_fp to NULL, got %s", string(gotFP))
+			}
+		} else {
+			var decodedFP PlannerProgressFingerprint
+			if err := json.Unmarshal(gotFP, &decodedFP); err != nil || decodedFP != fp {
+				t.Fatalf("restored planner_progress_fp = %+v (err=%v), want %+v", decodedFP, err, fp)
+			}
+		}
+	}
+
+	t.Run("exact_restore_preserves_progress_fp", func(t *testing.T) { runCase(t, false) })
+	t.Run("asset_id_remap_resets_progress_fp_to_null", func(t *testing.T) { runCase(t, true) })
 }

@@ -9,6 +9,8 @@ import (
 	"testing"
 	"time"
 	"unicode/utf8"
+
+	"github.com/Autumn-27/artex/internal/pgtest"
 )
 
 // testSetup opens a DB and returns both stores. Skips if no PG.
@@ -1416,5 +1418,133 @@ func TestTaskAssetOverviewSnapshotsAndOriginFilter(t *testing.T) {
 	}
 	if ov31.Total != 31 || ov31.Inline || len(ov31.Items) != 0 || ov31.ByType["endpoint"] != 31 {
 		t.Fatalf("31-asset boundary failed: total=%d inline=%v len=%d byType=%v", ov31.Total, ov31.Inline, len(ov31.Items), ov31.ByType)
+	}
+}
+
+func TestStrictScopeManualPriorityDropsLegacyAutoWhilePreservingZeroManualFallback(t *testing.T) {
+	scopedDSN, _ := pgtest.IsolatedSchema(t, testDSN(t))
+	d, err := Open(scopedDSN)
+	if err != nil {
+		t.Skipf("postgres unavailable (%v)", err)
+	}
+	t.Cleanup(func() { _ = d.Close() })
+	assets := d.Assets()
+
+	task, err := d.CreateTask("strict manual priority", "goal", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	seedOnlyEp, err := assets.UpsertEndpoint(UpsertEndpointReq{
+		URL:    "https://seed-only.example.invalid/init",
+		Method: "GET",
+		TaskID: task.ID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	autoEp, err := assets.UpsertEndpoint(UpsertEndpointReq{
+		URL:    "https://auto-legacy.example.invalid/api",
+		Method: "GET",
+		TaskID: task.ID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	agentEp, err := assets.UpsertEndpoint(UpsertEndpointReq{
+		URL:    "https://agent-legacy.example.invalid/api",
+		Method: "GET",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	manualEp, err := assets.UpsertEndpoint(UpsertEndpointReq{
+		URL:    "https://manual-allowed.example.invalid/v1",
+		Method: "POST",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	allProbeIDs := []int64{seedOnlyEp, autoEp, agentEp, manualEp}
+
+	// Case 1: Strict mode with 0 effective scope rows (even if a manual keyword row exists) ->
+	// preserves seed fallback (task_ids: seedOnlyEp + autoEp + their derived host rows).
+	if _, err := assets.AddAgentScope(task.ID, "keyword", "portal", "manual keyword", "manual"); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.SetTaskStrictScope(task.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	byIDSeedFallback, err := assets.GetByIDsInScope(task.ID, allProbeIDs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotSeedIDs := make([]int64, 0, len(byIDSeedFallback))
+	for _, a := range byIDSeedFallback {
+		gotSeedIDs = append(gotSeedIDs, a.ID)
+	}
+	slices.Sort(gotSeedIDs)
+	wantSeedIDs := []int64{seedOnlyEp, autoEp}
+	slices.Sort(wantSeedIDs)
+	if !slices.Equal(gotSeedIDs, wantSeedIDs) {
+		t.Fatalf("0-manual-effective seed fallback got %v, want %v", gotSeedIDs, wantSeedIDs)
+	}
+
+	// Case 2: Switch back to non-strict, accumulate auto + agent scope rows, then toggle strict_scope=true
+	// BEFORE any manual effective row exists -> 0 manual effective rows preserves existing auto/agent fallback.
+	if err := d.SetTaskStrictScope(task.ID, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := assets.AddAutoScope(task.ID, "endpoint", "", "https://auto-legacy.example.invalid/api", ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := assets.AddAgentScope(task.ID, "subdomain", "agent-legacy.example.invalid", "planner expanded", "agent"); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.SetTaskStrictScope(task.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	byIDAutoFallback, err := assets.GetByIDsInScope(task.ID, allProbeIDs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotAutoIDs := make([]int64, 0, len(byIDAutoFallback))
+	for _, a := range byIDAutoFallback {
+		gotAutoIDs = append(gotAutoIDs, a.ID)
+	}
+	slices.Sort(gotAutoIDs)
+	wantAutoIDs := []int64{autoEp, agentEp}
+	slices.Sort(wantAutoIDs)
+	if !slices.Equal(gotAutoIDs, wantAutoIDs) {
+		t.Fatalf("0-manual with legacy auto/agent fallback got %v, want %v", gotAutoIDs, wantAutoIDs)
+	}
+
+	// Case 3: Configure >= 1 manual effective scope row while strict_scope=true ->
+	// effective_strict_scope MUST trust ONLY manual rows, immediately hiding legacy auto, agent, and out-of-scope seed assets!
+	if _, err := assets.AddAgentScope(task.ID, "subdomain", "manual-allowed.example.invalid", "operator whitelist", "manual"); err != nil {
+		t.Fatal(err)
+	}
+	byIDManualOnly, err := assets.GetByIDsInScope(task.ID, allProbeIDs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(byIDManualOnly) != 1 || byIDManualOnly[0].ID != manualEp {
+		t.Fatalf("strict mode with manual whitelist leaked legacy auto/agent/seed assets: got %+v, want only #%d", byIDManualOnly, manualEp)
+	}
+	dslList, err := assets.QueryDSLInScope("", "endpoint", task.ID, 50, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(dslList) != 1 || dslList[0].ID != manualEp {
+		t.Fatalf("QueryDSLInScope under strict+manual leaked endpoints: got %+v, want only #%d", dslList, manualEp)
+	}
+	ov, err := assets.TaskAssetOverview(t.Context(), task.ID, 30)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, it := range ov.Items {
+		if it.ID == seedOnlyEp || it.ID == autoEp || it.ID == agentEp {
+			t.Fatalf("TaskAssetOverview leaked non-manual asset #%d (%s): %+v", it.ID, it.Label, ov.Items)
+		}
 	}
 }

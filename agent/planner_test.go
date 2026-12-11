@@ -634,3 +634,217 @@ INSERT INTO tasks(id, exploration_id, description, goal, status) VALUES (10, 1, 
 		t.Fatalf("stall warning missing at StallRounds=3:\n%s", allUserMessagesText(req3))
 	}
 }
+
+func TestRecordFactDefaultConfidenceAndUnifiedCoverageGate(t *testing.T) {
+	d := openIsolatedTestDB(t)
+	as := d.Assets()
+	task, err := d.CreateTask("p1-2-unified-coverage", "验证全资产覆盖与默认 confidence", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	es := d.Exploration(task.ExplorationID)
+
+	// Use IP + endpoint (or two endpoints under a declared subdomain scope) to control exact visible asset set.
+	ip1, err := as.UpsertIP(db.UpsertIPReq{IP: "198.51.100.41", TaskID: task.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ip2, err := as.UpsertIP(db.UpsertIPReq{IP: "198.51.100.42", TaskID: task.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	goal1, err := es.AddGoal(map[string]any{"text": "排查双节点命令注入"}, "human")
+	if err != nil {
+		t.Fatal(err)
+	}
+	goal2, err := es.AddGoal(map[string]any{"text": "排查双节点反序列化"}, "human")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	workerTools := NewToolSet(es, "work#1")
+	workerTools.SetTaskID(task.ID)
+	workerTools.SetAssetStore(as, as.Companies())
+
+	// 1. record_fact WITHOUT confidence parameter must default persisted payload["confidence"] to "observed".
+	rfRaw, _ := json.Marshal(map[string]any{
+		"summary":   "198.51.100.41 全部开放端口实测无命令注入",
+		"evidence":  "nmap/curl 实测回显正常静态 JSON",
+		"asset_ids": []int64{ip1},
+	})
+	rfRes, err := workerTools.recordFact().Call(t.Context(), rfRaw, nil)
+	if err != nil || rfRes.IsError {
+		t.Fatalf("record_fact failed: %s (%v)", rfRes.Flatten(), err)
+	}
+	facts, err := es.ListByKind(db.KindFact, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var defaultObsFactID int64
+	for _, fn := range facts {
+		if fn.State == "origin" {
+			continue
+		}
+		var p map[string]any
+		_ = json.Unmarshal(fn.Payload, &p)
+		if p["confidence"] != "observed" {
+			t.Fatalf("record_fact omitted confidence persisted %v, want 'observed'", p["confidence"])
+		}
+		defaultObsFactID = fn.ID
+	}
+	if defaultObsFactID == 0 {
+		t.Fatal("failed to locate newly recorded fact")
+	}
+
+	// Also insert a legacy fact node whose JSON payload omitted "confidence" completely.
+	legacyFactID, err := es.AddNode(db.KindFact, map[string]any{
+		"summary": "历史旧节点未写 confidence 字段",
+	}, 5, "confirmed", "work#1", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Anchor ONLY an inferred fact on ip2:
+	// TaskAssetOverview and InspectVisibleAssetCoverage MUST still report ip2 as uncovered,
+	// blocking global conclude_goal(state="concluded_none")!
+	if _, err := es.AddNode(db.KindFact, map[string]any{
+		"summary":    "推测 198.51.100.42 可能与 41 同构",
+		"confidence": "inferred",
+	}, 5, "confirmed", "work#1", []int64{ip2}); err != nil {
+		t.Fatal(err)
+	}
+
+	plannerTools := NewToolSet(es, "planner")
+	plannerTools.SetTaskID(task.ID)
+	plannerTools.SetAssetStore(as, as.Companies())
+	if _, err := plannerTools.addTaskScope().Call(t.Context(),
+		json.RawMessage(`{"kind":"cidr","value":"198.51.100.40/29","reason":"cover ip1 and ip2"}`), nil); err != nil {
+		t.Fatal(err)
+	}
+
+	ovInferred, err := as.TaskAssetOverview(t.Context(), task.ID, 30)
+	if err != nil {
+		t.Fatal(err)
+	}
+	covByID := map[int64]db.AssetOverviewCoverage{}
+	for _, it := range ovInferred.Items {
+		covByID[it.ID] = it.Coverage
+	}
+	if covByID[ip1] != db.AssetCoverageCovered || covByID[ip2] != db.AssetCoverageUncovered {
+		t.Fatalf("TaskAssetOverview coverage mismatch (inferred fact must NOT mark ip2 covered): %+v", ovInferred.Items)
+	}
+	snapInferred, err := as.InspectVisibleAssetCoverage(t.Context(), task.ID, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snapInferred.TotalVisible != 2 || snapInferred.CoveredVisible != 1 || snapInferred.UncoveredVisible != 1 {
+		t.Fatalf("InspectVisibleAssetCoverage counted inferred fact as covered: %+v", snapInferred)
+	}
+	if covUI, err := as.TaskCoverageWithSources(task.ID); err != nil || covUI.Denominator != 2 || covUI.Tested != 1 {
+		t.Fatalf("TaskCoverageWithSources diverged from gate on inferred fact: cov=%+v err=%v", covUI, err)
+	}
+	if covSingle, err := as.TaskCoverage(task.ID, task.ExplorationID); err != nil || covSingle.Denominator != 2 || covSingle.Tested != 1 {
+		t.Fatalf("TaskCoverage diverged from gate on inferred fact: cov=%+v err=%v", covSingle, err)
+	}
+	if untested, totalUntested, err := as.ListUntestedAssetsWithSources(task.ID, "", 10, 0); err != nil || totalUntested != 1 || len(untested) != 1 || untested[0].ID != ip2 {
+		t.Fatalf("ListUntestedAssetsWithSources failed to keep inferred-only ip2 in backlog: total=%d items=%+v err=%v", totalUntested, untested, err)
+	}
+
+	callConclude := func(args map[string]any) (string, bool) {
+		raw, _ := json.Marshal(args)
+		res, callErr := plannerTools.concludeGoal().Call(t.Context(), raw, nil)
+		if callErr != nil {
+			t.Fatal(callErr)
+		}
+		return res.Flatten(), res.IsError
+	}
+
+	// Global concluded_none MUST be blocked by Hard Gate 2b because ip2 only has an inferred fact!
+	if msg, isErr := callConclude(map[string]any{
+		"goal_id":      goal1,
+		"state":        "concluded_none",
+		"evidence_ids": []int64{defaultObsFactID},
+		"reason":       "ip2 只有 inferred 事实就试图全局结案",
+	}); !isErr || !strings.Contains(msg, "uncovered") {
+		t.Fatalf("conclude_goal allowed inferred-only asset coverage to pass Gate 2b: isErr=%v msg=%s", isErr, msg)
+	}
+
+	// Gate 2a compatibility: legacy empty-confidence fact MUST pass Gate 2a on state="exhausted"!
+	if msg, isErr := callConclude(map[string]any{
+		"goal_id":      goal2,
+		"state":        "exhausted",
+		"blocker_kind": "waf_or_env_blocked",
+		"evidence_ids": []int64{legacyFactID},
+		"reason":       "WAF 阻断反序列化探测载荷",
+	}); isErr {
+		t.Fatalf("legacy omitted-confidence fact rejected by conclude_goal Gate 2a: %s", msg)
+	}
+
+	// 3. Anchor a confirmed finding node to ip2 (without adding an observed fact on ip2):
+	// TaskAssetOverview, InspectVisibleAssetCoverage, and FinishPlannerRound MUST all count ip2 as covered!
+	if _, err := es.RecordFinding(t.Context(), db.RecordFindingInput{
+		TaskID:        task.ID,
+		ExplorationID: task.ExplorationID,
+		VulnClass:     "rce",
+		Name:          "ip2 debug console",
+		Severity:      "high",
+		Summary:       "198.51.100.42 暴露未授权调试端点",
+		Evidence:      "GET /debug -> 200",
+		Worker:        "work#1",
+		AssetIDs:      []int64{ip2},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	ovFinding, err := as.TaskAssetOverview(t.Context(), task.ID, 30)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, it := range ovFinding.Items {
+		if it.Coverage != db.AssetCoverageCovered {
+			t.Fatalf("confirmed finding did not mark asset #%d covered in TaskAssetOverview: %+v", it.ID, it)
+		}
+	}
+	snapFinding, err := as.InspectVisibleAssetCoverage(t.Context(), task.ID, []int64{ip2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snapFinding.UncoveredVisible != 0 || !snapFinding.AllScopedCovered {
+		t.Fatalf("confirmed finding did not mark ip2 covered in InspectVisibleAssetCoverage: %+v", snapFinding)
+	}
+	if covUI, err := as.TaskCoverageWithSources(task.ID); err != nil || covUI.Denominator != 2 || covUI.Tested != 2 {
+		t.Fatalf("TaskCoverageWithSources failed to count confirmed finding as tested: cov=%+v err=%v", covUI, err)
+	}
+	if covSingle, err := as.TaskCoverage(task.ID, task.ExplorationID); err != nil || covSingle.Denominator != 2 || covSingle.Tested != 2 {
+		t.Fatalf("TaskCoverage failed to count confirmed finding as tested: cov=%+v err=%v", covSingle, err)
+	}
+	if _, totalUntested, err := as.ListUntestedAssetsWithSources(task.ID, "", 10, 0); err != nil || totalUntested != 0 {
+		t.Fatalf("ListUntestedAssetsWithSources still listed confirmed-finding asset as untested: total=%d err=%v", totalUntested, err)
+	}
+	if graph, err := as.BuildCoverageGraph(task.ID, task.ExplorationID); err != nil {
+		t.Fatal(err)
+	} else {
+		for _, gn := range graph.Nodes {
+			if (gn.AssetID == ip1 || gn.AssetID == ip2) && !gn.Tested {
+				t.Fatalf("BuildCoverageGraph node #%d Tested=false, want true", gn.AssetID)
+			}
+		}
+	}
+	prog, err := d.FinishPlannerRound(t.Context(), task.ID, 1, db.PlannerRoundCommit{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if prog.Fingerprint.NonOriginCoveredAssetsCount != 2 {
+		t.Fatalf("FinishPlannerRound NonOriginCoveredAssetsCount=%d, want 2", prog.Fingerprint.NonOriginCoveredAssetsCount)
+	}
+
+	// Now goal1 concluded_none using defaultObsFactID (omitted confidence -> "observed") SUCCEEDS!
+	if msg, isErr := callConclude(map[string]any{
+		"goal_id":      goal1,
+		"state":        "concluded_none",
+		"evidence_ids": []int64{defaultObsFactID},
+		"reason":       "双节点均已实测覆盖，确认不存在命令注入",
+	}); isErr {
+		t.Fatalf("conclude_goal failed after all visible assets covered by observed fact + confirmed finding: %s", msg)
+	}
+}

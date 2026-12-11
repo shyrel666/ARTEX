@@ -34,6 +34,11 @@ const (
 	maxStreamScanBytes   = 32 * 1024 * 1024 // 32 MiB
 	maxReportedSniffHits = 25
 
+	// Outer norma agentcore.Options.MaxToolOutputChars default ceiling (30,000 bytes).
+	normaDefaultOuterMaxBytes = 30000
+	noSpillMaxExcerptBytes    = 7500
+	noSpillMaxSingleLineBytes = 400
+
 	smartCaptureMarker = "omitted middle lines L"
 )
 
@@ -140,10 +145,18 @@ func smartCaptureText(tc *actool.ToolContext, raw string) string {
 
 	// Iron Rule (Red Line #8): When raw output exceeds threshold and OutputDir is
 	// configured, spill 100% untouched original bytes to disk FIRST before any
-	// denoising or head/tail slicing.
-	var spilledPath string
-	if len(raw) > smartCaptureMaxBytes && tc != nil && tc.OutputDir != "" {
-		spilledPath, _ = spillRawToolOutput(tc.OutputDir, raw)
+	// denoising or head/tail slicing. If OutputDir fails, fall back to WorkingDir.
+	var (
+		spilledPath string
+		spillErr    error
+	)
+	if len(raw) > smartCaptureMaxBytes && tc != nil {
+		if tc.OutputDir != "" {
+			spilledPath, spillErr = spillRawToolOutput(tc.OutputDir, raw)
+		}
+		if spilledPath == "" && tc.WorkingDir != "" && filepath.Clean(tc.WorkingDir) != filepath.Clean(tc.OutputDir) {
+			spilledPath, spillErr = spillRawToolOutput(filepath.Join(tc.WorkingDir, "cmd-output"), raw)
+		}
 	}
 
 	// Safe line-preserving denoising on the in-context copy ONLY.
@@ -157,27 +170,37 @@ func smartCaptureText(tc *actool.ToolContext, raw string) string {
 		return denoised
 	}
 
-	headEnd := utf8SafeHeadEnd(denoised, smartCaptureHeadBytes)
-	tailStart := utf8SafeTailStart(denoised, smartCaptureTailBytes)
-	if tailStart < headEnd {
-		tailStart = headEnd
-	}
-	head := denoised[:headEnd]
-	tail := denoised[tailStart:]
-
-	totalLines := strings.Count(raw, "\n") + 1
-	midStartLine := strings.Count(denoised[:headEnd], "\n") + 1
-	midEndLine := strings.Count(denoised[:tailStart], "\n") + 1
-	sniffSummary := sniffMiddleLinesInMemory(denoised, headEnd, tailStart, midStartLine)
-
 	if spilledPath != "" {
+		headEnd := utf8SafeHeadEnd(denoised, smartCaptureHeadBytes)
+		tailStart := utf8SafeTailStart(denoised, smartCaptureTailBytes)
+		if tailStart < headEnd {
+			tailStart = headEnd
+		}
+		head := denoised[:headEnd]
+		tail := denoised[tailStart:]
+		totalLines := strings.Count(raw, "\n") + 1
+		midStartLine := strings.Count(denoised[:headEnd], "\n") + 1
+		midEndLine := strings.Count(denoised[:tailStart], "\n") + 1
+		sniffSummary := sniffMiddleLinesInMemory(denoised, headEnd, tailStart, midStartLine)
 		return head + formatPersistedOutputBanner(len(raw), totalLines, midStartLine, midEndLine, sniffSummary, spilledPath) + tail
 	}
-	omittedBytes := len(denoised) - len(head) - len(tail)
-	return head + fmt.Sprintf(
-		"\n\n... [%d characters truncated; omitted middle lines L%d..L%d; %s] ...\n\n",
-		omittedBytes, midStartLine, midEndLine, sniffSummary,
-	) + tail
+
+	// Degraded no-spill path (OutputDir unset or disk write failed):
+	// 1. If denoised fits inside outer norma CaptureOnce ceiling (default 30,000 bytes),
+	//    return 100% of denoised verbatim rather than cutting prematurely at 18,000.
+	outerMax := normaDefaultOuterMaxBytes
+	if tc != nil && tc.MaxOutputChars > 0 && tc.MaxOutputChars < outerMax {
+		outerMax = tc.MaxOutputChars
+	}
+	if len(denoised) <= outerMax {
+		return denoised
+	}
+
+	// 2. Output exceeds outerMax and cannot be persisted to disk: expand head+tail to
+	//    utilize the full outerMax budget AND inline verbatim excerpts of high-sensitivity
+	//    middle lines so critical evidence (flags/JWTs/keys/errors) is not lost, while
+	//    emitting "[N characters truncated]" so outer CaptureOnce stays idempotent.
+	return buildNoSpillDegradedCapture(denoised, outerMax, spillErr)
 }
 
 func formatPersistedOutputBanner(rawBytes int, totalLines, midStartLine, midEndLine int, sniffSummary, spilledPath string) string {
@@ -408,6 +431,106 @@ func formatSniffHitsSummary(hits []string, totalHits int) string {
 		summary += fmt.Sprintf(" (+%d more lines)", totalHits-len(hits))
 	}
 	return summary
+}
+
+func buildNoSpillDegradedCapture(denoised string, outerMax int, spillErr error) string {
+	// First probe middle hits against standard 18K head/tail boundaries to size inline excerpts.
+	baseHeadEnd := utf8SafeHeadEnd(denoised, smartCaptureHeadBytes)
+	baseTailStart := utf8SafeTailStart(denoised, smartCaptureTailBytes)
+	if baseTailStart < baseHeadEnd {
+		baseTailStart = baseHeadEnd
+	}
+	baseMidStartLine := strings.Count(denoised[:baseHeadEnd], "\n") + 1
+	excerpts := collectMiddleSensitiveExcerpts(denoised, baseHeadEnd, baseTailStart, baseMidStartLine, noSpillMaxExcerptBytes)
+
+	const bannerOverhead = 560
+	availForHeadTail := outerMax - len(excerpts) - bannerOverhead - 64
+	if availForHeadTail < 4096 {
+		availForHeadTail = 4096
+	}
+	headBudget := availForHeadTail * 40 / 100
+	tailBudget := availForHeadTail - headBudget
+
+	headEnd := utf8SafeHeadEnd(denoised, headBudget)
+	tailStart := utf8SafeTailStart(denoised, tailBudget)
+	if tailStart < headEnd {
+		tailStart = headEnd
+	}
+	head := denoised[:headEnd]
+	tail := denoised[tailStart:]
+	midStartLine := strings.Count(denoised[:headEnd], "\n") + 1
+	midEndLine := strings.Count(denoised[:tailStart], "\n") + 1
+	sniffSummary := sniffMiddleLinesInMemory(denoised, headEnd, tailStart, midStartLine)
+	// Re-collect excerpts strictly for the final [headEnd:tailStart] window so lines already covered by expanded head/tail are not duplicated.
+	excerptCap := min(noSpillMaxExcerptBytes, max(outerMax-len(head)-len(tail)-bannerOverhead, 0))
+	excerpts = collectMiddleSensitiveExcerpts(denoised, headEnd, tailStart, midStartLine, excerptCap)
+
+	spillNote := "disk spill unavailable"
+	if spillErr != nil {
+		spillNote = "disk spill failed"
+	}
+	omittedBytes := len(denoised) - len(head) - len(tail)
+	// Include exact "[%d characters truncated]" token recognized by norma tool.CaptureOnce's alreadyCaptured().
+	banner := fmt.Sprintf(
+		"\n\n... [%d characters truncated] (%s; %s%d..L%d; %s)",
+		omittedBytes, spillNote, smartCaptureMarker, midStartLine, midEndLine, sniffSummary,
+	)
+	if excerpts != "" {
+		banner += "\n[Preserved high-sensitivity middle lines]:\n" + excerpts
+	}
+	banner += " ...\n\n"
+	return head + banner + tail
+}
+
+func collectMiddleSensitiveExcerpts(denoised string, headEnd, tailStart, midStartLine, maxBytes int) string {
+	if maxBytes <= 0 || tailStart <= headEnd {
+		return ""
+	}
+	lineStartIdx := 0
+	if prevNL := strings.LastIndexByte(denoised[:headEnd], '\n'); prevNL >= 0 {
+		lineStartIdx = prevNL + 1
+	}
+	lineEndIdx := len(denoised)
+	if nextNL := strings.IndexByte(denoised[tailStart:], '\n'); nextNL >= 0 {
+		lineEndIdx = tailStart + nextNL
+	}
+	if lineEndIdx <= lineStartIdx {
+		return ""
+	}
+	rem := denoised[lineStartIdx:lineEndIdx]
+	lineNo := midStartLine
+	var buf strings.Builder
+	for {
+		var line string
+		nl := strings.IndexByte(rem, '\n')
+		if nl >= 0 {
+			line = rem[:nl]
+			rem = rem[nl+1:]
+		} else {
+			line = rem
+		}
+		if label := detectLineSensitivity(line); label != "" {
+			trimmed := strings.TrimRight(line, "\r")
+			cut := utf8SafeHeadEnd(trimmed, noSpillMaxSingleLineBytes)
+			snippet := trimmed[:cut]
+			if cut < len(trimmed) {
+				snippet += "…"
+			}
+			entry := fmt.Sprintf("  L%d[%s]: %s", lineNo, label, snippet)
+			if buf.Len() > 0 {
+				entry = "\n" + entry
+			}
+			if buf.Len()+len(entry) > maxBytes {
+				break
+			}
+			buf.WriteString(entry)
+		}
+		if nl < 0 {
+			break
+		}
+		lineNo++
+	}
+	return buf.String()
 }
 
 // smartCaptureFromSpilledFile streams an already-spilled (> 4 MiB) file on disk

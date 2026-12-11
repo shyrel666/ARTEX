@@ -394,6 +394,83 @@ func TestSmartCapture4MBInnerCeilingUTF8ChineseBoundariesAndWebFetchTakeover(t *
 	}
 }
 
+func TestSmartCaptureSpillFailurePreserves25KBFullAnd50KBMiddleEvidenceWithoutOuterDoubleTruncate(t *testing.T) {
+	tmp := t.TempDir()
+	// Point OutputDir at an existing regular file so os.MkdirAll fails deterministically.
+	blockerFile := filepath.Join(tmp, "not-a-directory")
+	if err := os.WriteFile(blockerFile, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	brokenTC := &actool.ToolContext{
+		OutputDir: filepath.Join(blockerFile, "spills"),
+	}
+
+	// 1. 25 KB output (> 18 KB, <= 30 KB outer ceiling) when spill fails -> 100% lossless!
+	raw25K := strings.Repeat("LINE_25K_PAYLOAD_0123456789\n", 900) // ~25.2 KB
+	got25K := smartCaptureText(brokenTC, raw25K)
+	if got25K != raw25K {
+		t.Fatalf("25KB unspillable output was needlessly truncated: got len=%d, want exact %d", len(got25K), len(raw25K))
+	}
+	if actool.CaptureOnce(brokenTC, got25K) != got25K {
+		t.Fatal("outer CaptureOnce truncated 25KB output")
+	}
+
+	// 2. 55 KB output (> 30 KB outer ceiling) when spill fails -> preserves head, tail,
+	// AND verbatim inline high-sensitivity middle lines within <= 30,000 bytes, with
+	// "[... characters truncated]" so outer CaptureOnce performs ZERO secondary cut!
+	var sb55 strings.Builder
+	for i := 1; i <= 750; i++ {
+		switch i {
+		case 370:
+			fmt.Fprintf(&sb55, "MID_370: leaked flag{unspillable_mid_line_secret_404}\n")
+		case 390:
+			fmt.Fprintf(&sb55, "MID_390: Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.UNSPILLABLE_PAYLOAD.sig\n")
+		default:
+			fmt.Fprintf(&sb55, "ROW_%04d: %s\n", i, strings.Repeat("p", 62))
+		}
+	}
+	raw55K := sb55.String()
+	if len(raw55K) < 52000 {
+		t.Fatalf("expected >52KB fixture, got %d", len(raw55K))
+	}
+	got55K := smartCaptureText(brokenTC, raw55K)
+	if len(got55K) > 30000 {
+		t.Fatalf("degraded 55KB capture exceeded 30K outer ceiling: len=%d", len(got55K))
+	}
+	if !strings.Contains(got55K, "characters truncated]") {
+		t.Fatalf("degraded 55KB capture missing norma alreadyCaptured marker:\n%s", got55K)
+	}
+	if actool.CaptureOnce(brokenTC, got55K) != got55K {
+		t.Fatal("outer CaptureOnce double-truncated degraded 55KB capture!")
+	}
+	for _, must := range []string{
+		"ROW_0001:",
+		"ROW_0750:",
+		"flag{unspillable_mid_line_secret_404}",
+		"eyJhbGciOiJIUzI1NiJ9.UNSPILLABLE_PAYLOAD.sig",
+	} {
+		if !strings.Contains(got55K, must) {
+			t.Fatalf("degraded 55KB capture lost %q:\n%s", must, got55K)
+		}
+	}
+
+	// 3. When OutputDir fails but WorkingDir is writable, rescues full raw spill to <WorkingDir>/cmd-output!
+	rescueDir := filepath.Join(tmp, "workdir-rescue")
+	rescueTC := &actool.ToolContext{
+		OutputDir:  filepath.Join(blockerFile, "spills"),
+		WorkingDir: rescueDir,
+	}
+	rescued := smartCaptureText(rescueTC, raw55K)
+	rescuedPath := extractPersistedOutputPath(rescued)
+	if rescuedPath == "" {
+		t.Fatalf("WorkingDir fallback spill did not persist file:\n%s", rescued)
+	}
+	diskBytes, err := os.ReadFile(rescuedPath)
+	if err != nil || string(diskBytes) != raw55K {
+		t.Fatalf("WorkingDir fallback file mismatch: err=%v len=%d want=%d", err, len(diskBytes), len(raw55K))
+	}
+}
+
 type funcProvider struct {
 	complete func(context.Context, llm.CompletionRequest) (llm.Message, string, llm.Usage, error)
 }

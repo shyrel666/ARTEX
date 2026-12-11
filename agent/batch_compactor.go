@@ -338,10 +338,10 @@ var preferredToolArgKeys = map[string][]string{
 	"web_search":               {"query"},
 	"traffic_get":              {"id", "section", "offset", "grep"},
 	"traffic_blob":             {"hash", "offset"},
-	"get_worker_trace":         {"intent_id", "query", "step_ids"},
-	"search_all_worker_traces": {"query"},
+	"get_worker_trace":         {"intent_id", "q", "step_ids"},
+	"search_all_worker_traces": {"q"},
 	"node_detail":              {"id"},
-	"list_assets":              {"ids", "type", "domain", "query"},
+	"list_assets":              {"dsl", "id", "ids", "type"},
 	"list_findings":            {"finding_id", "severity"},
 	"ExecuteExtraTool":         {"tool_name"},
 }
