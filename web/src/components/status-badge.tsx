@@ -11,14 +11,17 @@ export function StatusBadge({
   domain,
   value,
   dot = false,
+  showIcon = false,
   className,
 }: {
   domain: StatusDomain;
   value: string;
   dot?: boolean;
+  showIcon?: boolean;
   className?: string;
 }) {
   const meta = statusMeta(domain, value);
+  const Icon = showIcon ? meta.icon : undefined;
   return (
     <span
       className={cn(
@@ -27,8 +30,10 @@ export function StatusBadge({
         className,
       )}
     >
-      {dot && (
-        <span className={cn("size-1.5 rounded-full", toneDot[meta.tone])} />
+      {Icon ? (
+        <Icon className="size-3.5 shrink-0" />
+      ) : (
+        dot && <span className={cn("size-1.5 rounded-full", toneDot[meta.tone])} />
       )}
       {meta.label}
     </span>

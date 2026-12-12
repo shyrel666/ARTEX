@@ -833,7 +833,6 @@ func TestPlannerStallAutoPauseFailedDBCompensationResumeAndReload(t *testing.T) 
 	useIsolatedServerSchema(t)
 	m := openRouteTestManager(t)
 	s := newRouteTestServer(t, m)
-	defer s.Close()
 
 	task, err := m.CreateTask("stall breaker lifecycle", "goal", nil, 0, 0)
 	if err != nil {
@@ -913,7 +912,6 @@ func TestPlannerStallAutoPauseFailedDBCompensationResumeAndReload(t *testing.T) 
 	}
 	t.Cleanup(func() { checkCleanup(t, "close restarted manager", restartedM.Close()) })
 	s2 := newRouteTestServer(t, restartedM)
-	defer s2.Close()
 	s2.restoreTaskRuntimes()
 
 	reloadedTask, ok := restartedM.Task(task.ID)
@@ -963,7 +961,6 @@ func TestEnginePlannerLoopThreeRoundWarnAndSixRoundAutoPause(t *testing.T) {
 	useIsolatedServerSchema(t)
 	m := openRouteTestManager(t)
 	s := newRouteTestServer(t, m)
-	defer s.Close()
 
 	oldResolve, oldAugment := agent.ToolResolve, agent.ToolAugment
 	t.Cleanup(func() {

@@ -112,6 +112,10 @@ type TaskAssetOverview struct {
 	ByType map[string]int          `json:"by_type,omitempty"`
 	Inline bool                    `json:"inline"`
 	Items  []TaskAssetOverviewItem `json:"items,omitempty"`
+
+	CoverageEnabled  bool `json:"-"`
+	CoveredVisible   int  `json:"-"`
+	UncoveredVisible int  `json:"-"`
 }
 
 // AssetStore operates on the assets table.

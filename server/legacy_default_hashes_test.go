@@ -352,7 +352,6 @@ func TestConcludeGoalBindingBackfillOnExistingPostgresDB(t *testing.T) {
 	useIsolatedServerSchema(t)
 	m := openRouteTestManager(t)
 	s := newRouteTestServer(t, m)
-	defer s.Close()
 
 	// Simulate an existing DB where conclude_goal row initially had empty agents and migration flag unset.
 	if _, err := m.pg.Exec(`UPDATE tools SET agents='[]'::jsonb WHERE key='conclude_goal'`); err != nil {

@@ -231,6 +231,7 @@ export function stats(
       in_flight: t.in_flight,
       goals_total: t.goals_total,
       goals_met: t.goals_met,
+      goals_concluded: t.goals_concluded ?? t.goals_met,
       engine_mode: t.engine_mode,
       paused: t.paused,
     },

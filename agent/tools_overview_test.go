@@ -11,6 +11,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/internal/pgtest"
 	"github.com/Autumn-27/norma/llm"
 	_ "modernc.org/sqlite"
 )
@@ -110,14 +111,12 @@ func TestFormatGraphOverviewForPromptPreservesAllFieldsWithoutMutatingInput(t *t
 }
 
 func TestGraphOverviewDataIncludesTaskAssetOverviewAndHonorsCoverageDisabled(t *testing.T) {
-	d := testDB(t)
-	t.Cleanup(func() { _ = d.Close() })
+	d := openIsolatedTestDB(t)
 
 	tk, err := d.CreateTask("graph overview assets", "goal", nil, 0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = d.DeleteTask(tk.ID) })
 
 	as := d.Assets()
 	epURL := fmt.Sprintf("https://gov%d.invalid/api/check", tk.ID)
@@ -129,9 +128,6 @@ func TestGraphOverviewDataIncludesTaskAssetOverviewAndHonorsCoverageDisabled(t *
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() {
-		_, _ = d.Exec("DELETE FROM assets WHERE domain=$1 OR id=$2", fmt.Sprintf("gov%d.invalid", tk.ID), epID)
-	})
 
 	exp := d.Exploration(tk.ExplorationID)
 	// Anchor OriginFactID() -> must remain uncovered (not false covered).
@@ -165,13 +161,206 @@ func TestGraphOverviewDataIncludesTaskAssetOverviewAndHonorsCoverageDisabled(t *
 		t.Fatalf("endpoint #%d missing from assets overview items: %+v", epID, items)
 	}
 
-	// ToolSet.SetCoverageEnabled(false) must override item coverage to "unknown".
+	// ToolSet.SetCoverageEnabled(false) must override item coverage to "unknown"
+	// and omit visible coverage summary labels from assets.
 	tsx.SetCoverageEnabled(false)
 	ovDisabled := tsx.graphOverviewData()
-	disabledItems := ovDisabled["assets"].(map[string]any)["items"].([]map[string]any)
+	disabledAssets := ovDisabled["assets"].(map[string]any)
+	if _, exists := disabledAssets["coverage_label"]; exists {
+		t.Fatalf("SetCoverageEnabled(false) unexpectedly exposed assets.coverage_label: %+v", disabledAssets)
+	}
+	disabledItems := disabledAssets["items"].([]map[string]any)
 	for _, it := range disabledItems {
 		if it["coverage"] != "unknown" {
 			t.Fatalf("SetCoverageEnabled(false) left coverage=%v on item %+v", it["coverage"], it)
+		}
+	}
+}
+
+const overviewFixtureIP = "198.51.100.11"
+
+func TestGraphOverviewIsolationPreservesCollidingAssets(t *testing.T) {
+	// Simulate a shared database in an outer schema, including the exact fixture keys.
+	dsn, _, err := db.DSN()
+	if err != nil {
+		t.Skipf("no database config (%v)", err)
+	}
+	outer, _ := pgtest.IsolatedSchema(t, dsn)
+	t.Setenv("ARTEX_PG_DSN", outer)
+	d, err := db.Open(outer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = d.Close() })
+	tk, err := d.CreateTask("existing assets", "goal", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	as := d.Assets()
+	if _, err := as.UpsertIP(db.UpsertIPReq{IP: overviewFixtureIP, TaskID: tk.ID}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := as.UpsertEndpoint(db.UpsertEndpointReq{
+		URL: "http://" + overviewFixtureIP + ":18081/api/a", Method: "GET", TaskID: tk.ID,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	snapshot := func() string {
+		t.Helper()
+		var rows string
+		if err := d.QueryRow(`SELECT jsonb_agg(a ORDER BY a.id)::text FROM assets a`).Scan(&rows); err != nil {
+			t.Fatal(err)
+		}
+		return rows
+	}
+	before := snapshot()
+	t.Run("overview", TestGraphOverviewDataDisambiguatesAnchoredVsVisibleAssetCoverage)
+	if snapshot() != before {
+		t.Fatal("overview fixture changed pre-existing assets or their task associations")
+	}
+}
+
+func TestGraphOverviewDataDisambiguatesAnchoredVsVisibleAssetCoverage(t *testing.T) {
+	d := openIsolatedTestDB(t)
+
+	strict := true
+	tk, err := d.CreateTaskWithOptions("strict 5/5 vs 5/6 disambiguation", "goal", db.TaskCreateOptions{
+		StrictScope: &strict,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	as := d.Assets()
+	ipStr := overviewFixtureIP
+	ipID, err := as.UpsertIP(db.UpsertIPReq{IP: ipStr, TaskID: tk.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	svcID, err := as.UpsertHTTPService(db.UpsertHTTPServiceReq{
+		URL:    fmt.Sprintf("http://%s:18081", ipStr),
+		IP:     ipStr,
+		TaskID: tk.ID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ep1, err := as.UpsertEndpoint(db.UpsertEndpointReq{URL: fmt.Sprintf("http://%s:18081/api/a", ipStr), Method: "GET", TaskID: tk.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ep2, err := as.UpsertEndpoint(db.UpsertEndpointReq{URL: fmt.Sprintf("http://%s:18081/api/b", ipStr), Method: "GET", TaskID: tk.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ep3, err := as.UpsertEndpoint(db.UpsertEndpointReq{URL: fmt.Sprintf("http://%s:18081/static/app.js", ipStr), Method: "GET", TaskID: tk.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	exp := d.Exploration(tk.ExplorationID)
+	// Anchor the 5 real assets to an observed fact while leaving linkHostAssets' derived root_domain unanchored and task_scope empty.
+	if _, err := exp.AddNode(db.KindFact, map[string]any{"summary": "实测覆盖 5 项核心资产", "confidence": "observed"}, 0, "confirmed", "work#1", []int64{ipID, svcID, ep1, ep2, ep3}); err != nil {
+		t.Fatal(err)
+	}
+
+	tsx := NewToolSet(exp, "planner")
+	tsx.SetTaskID(tk.ID)
+	tsx.SetAssetStore(as, as.Companies())
+
+	ovData := tsx.graphOverviewData()
+	covView, ok := ovData["coverage"].(map[string]any)
+	if !ok {
+		t.Fatalf("missing coverage map: %+v", ovData)
+	}
+	assetsView, ok := ovData["assets"].(map[string]any)
+	if !ok {
+		t.Fatalf("missing assets map: %+v", ovData)
+	}
+	if covView["scoped_or_anchored_ratio"] != "5/5" || covView["coverage_basis"] != "scope_or_anchored_assets" {
+		t.Fatalf("unexpected coverage block (want 5/5 scope_or_anchored_assets): %+v", covView)
+	}
+	if assetsView["visible_coverage_ratio"] != "5/6" || assetsView["coverage_basis"] != "all_visible_assets" || assetsView["visible_uncovered"] != 1 {
+		t.Fatalf("unexpected assets block (want 5/6 all_visible_assets with 1 uncovered): %+v", assetsView)
+	}
+
+	rendered := renderGraphOverview(ovData)
+	for _, want := range []string{
+		"声明范围及图谱锚定资产覆盖 5/5",
+		"全量可见资产覆盖 5/6",
+		"1 条未覆盖",
+	} {
+		if !strings.Contains(rendered, want) {
+			t.Fatalf("rendered graph overview missing %q:\n%s", want, rendered)
+		}
+	}
+}
+
+func TestGraphOverviewLargeAssetCoverageConcurrentSnapshot(t *testing.T) {
+	d := openIsolatedTestDB(t)
+	tk, err := d.CreateTask("concurrent asset inventory", "goal", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	as := d.Assets()
+	exp := d.Exploration(tk.ExplorationID)
+	ts := NewToolSet(exp, "planner")
+	ts.SetTaskID(tk.ID)
+	ts.SetAssetStore(as, as.Companies())
+
+	// One covered asset stays visible. Toggle the last, uncovered asset between reads.
+	var toggleID int64
+	for i := 0; i < 32; i++ {
+		id, err := as.UpsertRootDomain(db.UpsertRootDomainReq{Domain: fmt.Sprintf("overview%d.invalid", i), TaskID: tk.ID})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if i == 0 {
+			if _, err := exp.AddNode(db.KindFact, map[string]any{"summary": "observed"}, 0, "confirmed", "work#1", []int64{id}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		toggleID = id
+	}
+
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	ready := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; ; i++ {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			if _, err := d.Exec(`UPDATE assets SET task_ids = CASE WHEN $1 = ANY(task_ids)
+				THEN '{}'::bigint[] ELSE ARRAY[$1]::bigint[] END WHERE id = $2`, tk.ID, toggleID); err != nil {
+				t.Error(err)
+				return
+			}
+			if i == 0 {
+				close(ready)
+			}
+		}
+	}()
+	defer func() { close(stop); <-done }()
+	select {
+	case <-ready:
+	case <-done:
+		t.Fatal("asset writer stopped before the first update")
+	}
+	for i := 0; i < 40; i++ {
+		assets, ok := ts.graphOverviewData()["assets"].(map[string]any)
+		if !ok {
+			t.Fatal("missing asset overview")
+		}
+		total, _ := assets["total"].(int)
+		covered, _ := assets["visible_covered"].(int)
+		uncovered, _ := assets["visible_uncovered"].(int)
+		if (total != 31 && total != 32) || covered != 1 || covered+uncovered != total ||
+			assets["visible_coverage_ratio"] != fmt.Sprintf("%d/%d", covered, total) {
+			t.Fatalf("inconsistent snapshot at read %d: %+v", i, assets)
 		}
 	}
 }

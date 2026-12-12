@@ -36,6 +36,7 @@ import { Progress } from "@/components/ui/progress";
 import { Switch } from "@/components/ui/switch";
 import { api } from "@/lib/api";
 import { setVisibleInterval } from "@/lib/polling";
+import { goalBlockerLabel, isGoalConcludedState } from "@/lib/status";
 import type {
   AssetInterceptKind,
   AssetInterceptRule,
@@ -384,6 +385,7 @@ export function OverviewTab({ taskId, onTaskUpdated }: { taskId: string; onTaskU
                 in_flight: activeTask.in_flight,
                 goals_total: activeTask.goals_total,
                 goals_met: activeTask.goals_met,
+                goals_concluded: activeTask.goals_concluded,
                 engine_mode: statsResp.engine_mode ?? activeTask.engine_mode,
                 paused: activeTask.paused,
               }
@@ -428,7 +430,17 @@ export function OverviewTab({ taskId, onTaskUpdated }: { taskId: string; onTaskU
   const open = intents.filter((i) => i.state === "open");
   const blocked = intents.filter((i) => i.state === "blocked");
   const taskFindings = findings.filter((f) => f.task_id === taskId);
-  const goalsPct = task?.goals_total ? Math.round(((task.goals_met ?? 0) / task.goals_total) * 100) : 0;
+  const goalsTotalCount = goals.length > 0 ? goals.length : (task?.goals_total ?? 0);
+  const goalsMetCount =
+    goals.length > 0 ? goals.filter((g) => g.state === "met").length : (task?.goals_met ?? 0);
+  const goalsNoneCount = goals.filter((g) => g.state === "concluded_none").length;
+  const goalsExhaustedCount = goals.filter((g) => g.state === "exhausted").length;
+  const goalsAbandonedCount = goals.filter((g) => g.state === "abandoned").length;
+  const goalsConcludedCount =
+    goals.length > 0
+      ? goals.filter((g) => isGoalConcludedState(g.state)).length
+      : (task?.goals_concluded ?? task?.goals_met ?? 0);
+  const goalsPct = goalsTotalCount ? Math.round((goalsConcludedCount / goalsTotalCount) * 100) : 0;
   // token 合计（跨全部模型），用于卡片头部总览。
   const tokenTotals = modelTokens.reduce(
     (acc, m) => {
@@ -469,7 +481,12 @@ export function OverviewTab({ taskId, onTaskUpdated }: { taskId: string; onTaskU
           <CardTitle className="flex items-center gap-2 text-base">
             <ListChecksIcon className="size-4 text-primary" /> 目标管理
             <span className="text-muted-foreground text-xs font-normal">
-              （最终可核验的目标，共 {goals.length} 条；新增/修改会通知规划者并复活任务）
+              （最终可核验的目标，共 {goals.length} 条
+              {goals.length > 0 && goalsConcludedCount > 0
+                ? `：已达成 ${goalsMetCount} · 未发现问题 ${goalsNoneCount} · 受阻结案 ${goalsExhaustedCount}`
+                : ""}
+              {goalsAbandonedCount > 0 ? ` · 已放弃 ${goalsAbandonedCount}` : ""}
+              ；新增/修改会通知规划者并复活任务）
             </span>
           </CardTitle>
         </CardHeader>
@@ -549,33 +566,70 @@ export function OverviewTab({ taskId, onTaskUpdated }: { taskId: string; onTaskU
                     </Button>
                   </div>
                 ) : (
-                  <div key={g.id} className="flex items-center gap-2 rounded-md border px-2.5 py-1.5 text-sm">
-                    <StatusBadge domain="goal" value={g.state} />
-                    <span className="min-w-0 flex-1 break-words">{g.text}</span>
-                    {g.vulnclass && (
-                      <span className="bg-muted text-muted-foreground shrink-0 rounded px-1.5 py-0.5 text-xs">
-                        {g.vulnclass}
-                      </span>
-                    )}
-                    <Button
-                      size="sm"
-                      variant="ghost"
-                      className="h-6 shrink-0 px-1.5"
-                      disabled={goalBusy}
-                      onClick={() => startEditGoal(g)}
-                    >
-                      <PencilIcon className="size-3.5" />
-                    </Button>
-                    <Button
-                      size="sm"
-                      variant="ghost"
-                      className="h-6 shrink-0 px-1.5"
-                      disabled={goalBusy}
-                      onClick={() => void removeGoal(g)}
-                    >
-                      <Trash2Icon className="size-3.5 text-red-500" />
-                    </Button>
-                  </div>
+                  (() => {
+                    const concObj =
+                      typeof g.conclusion === "object" && g.conclusion !== null ? g.conclusion : undefined;
+                    const reasonText = (
+                      g.reason ??
+                      (typeof g.conclusion === "string" ? g.conclusion : concObj?.reason) ??
+                      ""
+                    ).trim();
+                    const blockerKind = (g.blocker_kind ?? concObj?.blocker_kind ?? "").trim();
+                    const evidenceIds = g.evidence_ids ?? concObj?.evidence_ids ?? [];
+                    const hasConclusion = Boolean(reasonText || blockerKind || evidenceIds.length > 0);
+                    return (
+                      <div key={g.id} className="flex flex-col gap-1.5 rounded-md border px-2.5 py-1.5 text-sm">
+                        <div className="flex items-center gap-2">
+                          <StatusBadge domain="goal" value={g.state} showIcon />
+                          <span className="min-w-0 flex-1 break-words">{g.text}</span>
+                          {g.vulnclass && (
+                            <span className="bg-muted text-muted-foreground shrink-0 rounded px-1.5 py-0.5 text-xs">
+                              {g.vulnclass}
+                            </span>
+                          )}
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            className="h-6 shrink-0 px-1.5"
+                            disabled={goalBusy}
+                            onClick={() => startEditGoal(g)}
+                          >
+                            <PencilIcon className="size-3.5" />
+                          </Button>
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            className="h-6 shrink-0 px-1.5"
+                            disabled={goalBusy}
+                            onClick={() => void removeGoal(g)}
+                          >
+                            <Trash2Icon className="size-3.5 text-red-500" />
+                          </Button>
+                        </div>
+                        {hasConclusion && (
+                          <div className="bg-muted/40 flex flex-col gap-1 rounded px-2 py-1 text-xs">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              {blockerKind && (
+                                <span className="rounded border border-amber-500/20 bg-amber-500/10 px-1.5 py-0.5 font-medium text-amber-700 dark:text-amber-400">
+                                  阻断类型：{goalBlockerLabel(blockerKind)}
+                                </span>
+                              )}
+                              {evidenceIds.length > 0 && (
+                                <span className="text-muted-foreground font-mono">
+                                  证据：{evidenceIds.map((id) => `#${id}`).join(", ")}
+                                </span>
+                              )}
+                            </div>
+                            {reasonText && (
+                              <p className="text-muted-foreground leading-relaxed break-words">
+                                结案说明：{reasonText}
+                              </p>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })()
                 ),
               )}
             </div>
@@ -933,9 +987,17 @@ export function OverviewTab({ taskId, onTaskUpdated }: { taskId: string; onTaskU
           </div>
           <div>
             <div className="text-xs text-muted-foreground">
-              目标 {task?.goals_met ?? 0}/{task?.goals_total ?? 0}
+              目标进度 {goalsConcludedCount}/{goalsTotalCount}
             </div>
             <Progress value={goalsPct} className="mt-2" />
+            {goalsConcludedCount > goalsMetCount && (
+              <div className="mt-1 text-[11px] text-muted-foreground">
+                达成 {goalsMetCount}
+                {goalsNoneCount > 0 ? ` · 未发现 ${goalsNoneCount}` : ""}
+                {goalsExhaustedCount > 0 ? ` · 受阻 ${goalsExhaustedCount}` : ""}
+                {goalsAbandonedCount > 0 ? ` · 已放弃 ${goalsAbandonedCount}` : ""}
+              </div>
+            )}
           </div>
           {task?.completed_unix && task.completed_unix > 0 ? (
             <div>

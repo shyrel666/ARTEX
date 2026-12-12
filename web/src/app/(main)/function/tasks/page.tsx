@@ -1217,7 +1217,15 @@ const TaskRow = React.memo(function TaskRow({
       </TableCell>
       <TableCell className="text-muted-foreground text-center text-xs tabular-nums">
         {typeof task.goals_total === "number" && task.goals_total > 0 ? (
-          `${task.goals_met}/${task.goals_total}`
+          (() => {
+            const met = task.goals_met ?? 0;
+            const concluded = task.goals_concluded ?? met;
+            const title =
+              concluded > met
+                ? `已结案 ${concluded}/${task.goals_total}（已达成 ${met}，其他结案 ${concluded - met}）`
+                : `已达成 ${met}/${task.goals_total}`;
+            return <span title={title}>{`${concluded}/${task.goals_total}`}</span>;
+          })()
         ) : (
           <span className="text-muted-foreground">—</span>
         )}

@@ -271,7 +271,6 @@ func TestEngineRunIntentMergesCommittedNodesAcrossModelErrorRetry(t *testing.T) 
 	useIsolatedServerSchema(t)
 	m := openRouteTestManager(t)
 	s := newRouteTestServer(t, m)
-	defer s.Close()
 
 	// Fast 10ms intent retry backoff so test finishes immediately.
 	pol := m.pg.LLMRetryPolicy()

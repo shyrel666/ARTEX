@@ -218,7 +218,6 @@ func TestRunTriggeredRunAttributesReporterUsageToTask(t *testing.T) {
 	useIsolatedServerSchema(t)
 	m := openRouteTestManager(t)
 	s := newRouteTestServer(t, m)
-	defer s.Close()
 
 	if err := m.pg.EnsureLLMUsageTable(); err != nil {
 		t.Fatal(err)

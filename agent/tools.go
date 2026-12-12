@@ -603,14 +603,21 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 			m := map[string]any{}
 			if !t.coverageDisabled {
 				if cov, err := t.as.TaskCoverageWithSources(t.taskID); err == nil {
+					m["coverage_basis"] = "scope_or_anchored_assets"
+					m["scoped_or_anchored_ratio"] = fmt.Sprintf("%d/%d", cov.Tested, cov.Denominator)
 					m["denominator"] = cov.Denominator
 					m["tested"] = cov.Tested
 					m["by_type"] = cov.ByType
 					if cov.Denominator == 0 {
 						m["pct"] = nil
 						m["status"] = "范围未锚定"
+						m["coverage_label"] = "声明范围及图谱锚定资产覆盖 0/0（范围未锚定；不含未进范围且未锚定的 task_ids 关联/派生资产）"
 					} else {
 						m["pct"] = cov.Pct
+						m["coverage_label"] = fmt.Sprintf(
+							"声明范围及图谱锚定资产覆盖 %d/%d（task_scope∪图谱已锚定资产；不含未进范围且未锚定的 task_ids 关联/派生资产）",
+							cov.Tested, cov.Denominator,
+						)
 					}
 				}
 			}
@@ -642,6 +649,20 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 						})
 					}
 					assetsView["items"] = items
+				}
+				if !t.coverageDisabled && ov.CoverageEnabled {
+					assetsView["coverage_basis"] = "all_visible_assets"
+					assetsView["visible_covered"] = ov.CoveredVisible
+					assetsView["visible_uncovered"] = ov.UncoveredVisible
+					assetsView["visible_coverage_ratio"] = fmt.Sprintf("%d/%d", ov.CoveredVisible, ov.Total)
+					if ov.Total == 0 {
+						assetsView["coverage_label"] = "全量可见资产覆盖 0/0（含 task_ids 关联及有效范围可见资产）"
+					} else {
+						assetsView["coverage_label"] = fmt.Sprintf(
+							"全量可见资产覆盖 %d/%d（含 task_ids 关联及自动派生父级资产，%d 条未覆盖；conclude_goal 全局未发现门禁以此为准）",
+							ov.CoveredVisible, ov.Total, ov.UncoveredVisible,
+						)
+					}
 				}
 				out["assets"] = assetsView
 			}

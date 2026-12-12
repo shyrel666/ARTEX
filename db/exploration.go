@@ -1862,7 +1862,7 @@ func (d *DB) LastActivityAll() (map[int64]int64, error) {
 }
 
 // GoalCounts is the goal summary for one exploration.
-type GoalCounts struct{ Total, Met int }
+type GoalCounts struct{ Total, Met, Concluded int }
 
 // FindingSeverityCounts breaks a task's findings down by severity for the task
 // list (severity 白名单外/为空的记录不计入任一档)。
@@ -1890,6 +1890,7 @@ func (d *DB) TaskListMetricsAll() (map[int64]TaskListMetrics, error) {
 		       COALESCE(latest_activity.created_at,0),
 		       COALESCE(goal_metrics.total,0),
 		       COALESCE(goal_metrics.met,0),
+		       COALESCE(goal_metrics.concluded,0),
 		       COALESCE(intent_metrics.running,0),
 		       COALESCE(finding_metrics.critical,0),
 		       COALESCE(finding_metrics.high,0),
@@ -1913,7 +1914,8 @@ func (d *DB) TaskListMetricsAll() (map[int64]TaskListMetrics, error) {
 		) latest_activity ON true
 		LEFT JOIN LATERAL (
 			SELECT COUNT(*) AS total,
-			       COUNT(*) FILTER (WHERE state='met') AS met
+			       COUNT(*) FILTER (WHERE state='met') AS met,
+			       COUNT(*) FILTER (WHERE state IN ('met','concluded_none','exhausted','abandoned')) AS concluded
 			FROM exploration_nodes
 			WHERE exploration_id=task.exploration_id AND kind='goal'
 		) goal_metrics ON true
@@ -1948,6 +1950,7 @@ func (d *DB) TaskListMetricsAll() (map[int64]TaskListMetrics, error) {
 			&metrics.LastActivity,
 			&metrics.Goals.Total,
 			&metrics.Goals.Met,
+			&metrics.Goals.Concluded,
 			&metrics.RunningIntents,
 			&metrics.Findings.Critical,
 			&metrics.Findings.High,
@@ -1967,7 +1970,8 @@ func (d *DB) GoalCountsAll() (map[int64]GoalCounts, error) {
 	rows, err := d.Query(`
 		SELECT exploration_id,
 		       COUNT(*) AS total,
-		       COUNT(*) FILTER (WHERE state = 'met') AS met
+		       COUNT(*) FILTER (WHERE state = 'met') AS met,
+		       COUNT(*) FILTER (WHERE state IN ('met', 'concluded_none', 'exhausted', 'abandoned')) AS concluded
 		FROM exploration_nodes
 		WHERE kind = 'goal'
 		GROUP BY exploration_id`)
@@ -1979,7 +1983,7 @@ func (d *DB) GoalCountsAll() (map[int64]GoalCounts, error) {
 	for rows.Next() {
 		var eid int64
 		var gc GoalCounts
-		if err := rows.Scan(&eid, &gc.Total, &gc.Met); err != nil {
+		if err := rows.Scan(&eid, &gc.Total, &gc.Met, &gc.Concluded); err != nil {
 			return nil, err
 		}
 		out[eid] = gc

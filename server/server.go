@@ -1102,9 +1102,13 @@ func (s *Server) stats(w http.ResponseWriter, r *http.Request) {
 	}
 	goals, _ := t.Store.ListByKind(db.KindGoal, 10000)
 	goalsMet := 0
+	goalsConcluded := 0
 	for _, g := range goals {
-		if g.State == "met" {
+		if g.State == db.GoalStateMet {
 			goalsMet++
+		}
+		if db.IsGoalConcludedState(g.State) {
+			goalsConcluded++
 		}
 	}
 	last := s.engine.LastActivity(t.ID)
@@ -1136,8 +1140,9 @@ func (s *Server) stats(w http.ResponseWriter, r *http.Request) {
 		"llm_in_flight": activeCalls,
 		"last_activity": last,
 		"stalled":       stalled,
-		"goals_total":   len(goals),
-		"goals_met":     goalsMet,
+		"goals_total":     len(goals),
+		"goals_met":       goalsMet,
+		"goals_concluded": goalsConcluded,
 	}
 	writeJSON(w, 200, out)
 }
@@ -1164,6 +1169,7 @@ func (s *Server) listTasks(w http.ResponseWriter, r *http.Request) {
 		}
 		dto.GoalsTotal = metric.Goals.Total
 		dto.GoalsMet = metric.Goals.Met
+		dto.GoalsConcluded = metric.Goals.Concluded
 		dto.InFlight = metric.RunningIntents
 		dto.Findings = FindingSeverityDTO{
 			Critical: metric.Findings.Critical,
@@ -1897,6 +1903,13 @@ func (s *Server) getTask(w http.ResponseWriter, r *http.Request) {
 	taskID, _ := strconv.ParseInt(t.ID, 10, 64)
 	blocker, _ := s.m.PG().TaskArchiveBlocker(taskID)
 	applyTaskArchiveBlockerID(&dto, blocker)
+	if t.Store != nil {
+		if comp, err := t.Store.GoalCompletion(r.Context()); err == nil {
+			dto.GoalsTotal = comp.Total
+			dto.GoalsMet = comp.Met
+			dto.GoalsConcluded = comp.Met + comp.ConcludedNone + comp.Exhausted + comp.Abandoned
+		}
+	}
 	if dto.StrictScope {
 		dto.ScopeGateStatus = s.m.ScopeGateStatus(taskID)
 	}

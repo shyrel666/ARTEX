@@ -265,6 +265,7 @@ function TaskDetailInner() {
           base.in_flight = at.in_flight;
           base.goals_total = at.goals_total;
           base.goals_met = at.goals_met;
+          base.goals_concluded = at.goals_concluded;
           base.engine_mode = s?.engine_mode ?? at.engine_mode;
           base.paused = at.paused;
         }

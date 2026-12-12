@@ -288,14 +288,24 @@ FROM assets a JOIN context_assets ctx ON ctx.id=a.id`, taskID)
 	return out, nil
 }
 
+const visibleAssetCoverageCTE = taskAssetTargetCTE + `,
+covered AS (
+  SELECT DISTINCT ea.asset_id
+  FROM exploration_anchors ea
+  JOIN exploration_nodes en ON en.id = ea.node_id
+       AND ` + coveredExplorationNodePredicate + `
+  JOIN context_tasks ctx ON ctx.exploration_id = en.exploration_id
+  WHERE ea.asset_id IN (SELECT id FROM target)
+)`
+
 // TaskAssetOverview computes a snapshot-consistent asset inventory summary for
 // graph_overview and Planner wake-up pre-fetch:
 //   - 0 visible assets: Total=0
 //   - 1..inlineLimit visible assets: Total, ByType, Inline=true, and Items ordered by ID ASC
 //   - >inlineLimit visible assets: Total, ByType, Inline=false (no inline items)
 //
-// Coverage uses the non-origin fact-anchor predicate across the task and its
-// direct live sources; disabled coverage or coverage lookup errors yield "unknown".
+// When coverage is enabled, CoveredVisible + UncoveredVisible == Total.
+// Disabled coverage leaves inline items at "unknown".
 func (s *AssetStore) TaskAssetOverview(ctx context.Context, taskID int64, inlineLimit int) (TaskAssetOverview, error) {
 	if taskID <= 0 {
 		return TaskAssetOverview{}, fmt.Errorf("资产摘要需要有效的任务 ID")
@@ -326,17 +336,20 @@ func (s *AssetStore) TaskAssetOverview(ctx context.Context, taskID int64, inline
 	for _, n := range counts {
 		total += n
 	}
-	if total == 0 {
-		if err := tx.Commit(); err != nil {
+	ov := TaskAssetOverview{Total: total, ByType: counts}
+	if total == 0 || total > inlineLimit {
+		// Keep the count on the inventory snapshot, without loading individual assets.
+		err := tx.QueryRowContext(ctx, `WITH `+visibleAssetCoverageCTE+`
+SELECT coverage_enabled,
+       CASE WHEN coverage_enabled AND $2::bigint > 0 THEN (SELECT COUNT(*) FROM covered) ELSE 0 END
+FROM live_task`, taskID, total).Scan(&ov.CoverageEnabled, &ov.CoveredVisible)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return TaskAssetOverview{}, err
 		}
-		return TaskAssetOverview{Total: 0}, nil
-	}
-	if total > inlineLimit {
-		if err := tx.Commit(); err != nil {
-			return TaskAssetOverview{}, err
+		if ov.CoverageEnabled {
+			ov.UncoveredVisible = total - ov.CoveredVisible
 		}
-		return TaskAssetOverview{Total: total, ByType: counts}, nil
+		return ov, tx.Commit()
 	}
 
 	itemRows, err := tx.QueryContext(ctx, "WITH "+taskAssetTargetCTE+`
@@ -359,20 +372,17 @@ ORDER BY a.id ASC`, taskID)
 	}
 	items := make([]TaskAssetOverviewItem, 0, total)
 	ids := make([]int64, 0, total)
-	coverageEnabled := true
 	for itemRows.Next() {
 		var (
 			id                              int64
 			typ, method, rawURL, domain, ip string
 			port                            int
 			serviceName, appName, rootDom   string
-			covOn                           bool
 		)
-		if err := itemRows.Scan(&id, &typ, &method, &rawURL, &domain, &ip, &port, &serviceName, &appName, &rootDom, &covOn); err != nil {
+		if err := itemRows.Scan(&id, &typ, &method, &rawURL, &domain, &ip, &port, &serviceName, &appName, &rootDom, &ov.CoverageEnabled); err != nil {
 			itemRows.Close()
 			return TaskAssetOverview{}, err
 		}
-		coverageEnabled = covOn
 		label := formatAssetOverviewLabel(typ, method, rawURL, domain, ip, port, serviceName, appName, rootDom)
 		items = append(items, TaskAssetOverviewItem{
 			ID:       id,
@@ -388,47 +398,42 @@ ORDER BY a.id ASC`, taskID)
 	}
 	itemRows.Close()
 
-	if coverageEnabled && len(ids) > 0 {
+	if ov.CoverageEnabled {
 		coveredSet := make(map[int64]bool, len(ids))
-		covRows, covErr := tx.QueryContext(ctx, "WITH "+directTaskContextCTE+`
+		covRows, err := tx.QueryContext(ctx, "WITH "+directTaskContextCTE+`
 SELECT DISTINCT ea.asset_id
 FROM exploration_anchors ea
 JOIN exploration_nodes en ON en.id=ea.node_id AND `+coveredExplorationNodePredicate+`
 JOIN context_tasks ctx ON ctx.exploration_id=en.exploration_id
 WHERE ea.asset_id=ANY($2::bigint[])`, taskID, ids)
-		if covErr == nil {
-			scanErr := func() error {
-				defer covRows.Close()
-				for covRows.Next() {
-					var aid int64
-					if err := covRows.Scan(&aid); err != nil {
-						return err
-					}
-					coveredSet[aid] = true
-				}
-				return covRows.Err()
-			}()
-			if scanErr == nil {
-				for i := range items {
-					if coveredSet[items[i].ID] {
-						items[i].Coverage = AssetCoverageCovered
-					} else {
-						items[i].Coverage = AssetCoverageUncovered
-					}
-				}
+		if err != nil {
+			return TaskAssetOverview{}, err
+		}
+		defer covRows.Close()
+		for covRows.Next() {
+			var aid int64
+			if err := covRows.Scan(&aid); err != nil {
+				return TaskAssetOverview{}, err
+			}
+			coveredSet[aid] = true
+		}
+		if err := covRows.Err(); err != nil {
+			return TaskAssetOverview{}, err
+		}
+		for i := range items {
+			if coveredSet[items[i].ID] {
+				items[i].Coverage = AssetCoverageCovered
+				ov.CoveredVisible++
+			} else {
+				items[i].Coverage = AssetCoverageUncovered
+				ov.UncoveredVisible++
 			}
 		}
 	}
 
-	if err := tx.Commit(); err != nil {
-		return TaskAssetOverview{}, err
-	}
-	return TaskAssetOverview{
-		Total:  len(items),
-		ByType: counts,
-		Inline: len(items) > 0,
-		Items:  items,
-	}, nil
+	ov.Inline = true
+	ov.Items = items
+	return ov, tx.Commit()
 }
 
 func formatAssetOverviewLabel(typ, method, rawURL, domain, ip string, port int, serviceName, appName, rootDom string) string {
@@ -543,15 +548,7 @@ func (s *AssetStore) InspectVisibleAssetCoverage(ctx context.Context, taskID int
 	}
 
 	var totalVis, coveredVis int
-	if err := tx.QueryRowContext(ctx, `WITH `+taskAssetTargetCTE+`,
-covered AS (
-  SELECT DISTINCT ea.asset_id
-  FROM exploration_anchors ea
-  JOIN exploration_nodes en ON en.id = ea.node_id
-       AND `+coveredExplorationNodePredicate+`
-  JOIN context_tasks ctx ON ctx.exploration_id = en.exploration_id
-  WHERE ea.asset_id IN (SELECT id FROM target)
-)
+	if err := tx.QueryRowContext(ctx, `WITH `+visibleAssetCoverageCTE+`
 SELECT (SELECT COUNT(*) FROM target), (SELECT COUNT(*) FROM covered)`, taskID).Scan(&totalVis, &coveredVis); err != nil {
 		return VisibleAssetCoverageSnapshot{}, err
 	}

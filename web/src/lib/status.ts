@@ -1,6 +1,15 @@
 // Centralised status → color/label semantics, reused across the whole app.
 // Spec §8.3: 意图 / 覆盖 / 任务 / 严重度 each have a consistent color set.
 
+import {
+  AlertTriangleIcon,
+  BanIcon,
+  CheckCircle2Icon,
+  CircleDashedIcon,
+  type LucideIcon,
+  ShieldCheckIcon,
+} from "lucide-react";
+
 export type Tone = "neutral" | "blue" | "green" | "amber" | "red" | "rose" | "violet" | "slate";
 
 export const toneClasses: Record<Tone, string> = {
@@ -26,9 +35,10 @@ export const toneDot: Record<Tone, string> = {
   slate: "bg-slate-500",
 };
 
-interface StatusMeta {
+export interface StatusMeta {
   label: string;
   tone: Tone;
+  icon?: LucideIcon;
 }
 
 const intent: Record<string, StatusMeta> = {
@@ -83,10 +93,34 @@ const engine: Record<string, StatusMeta> = {
 };
 
 const goal: Record<string, StatusMeta> = {
-  open: { label: "进行中", tone: "blue" },
-  met: { label: "已达成", tone: "green" },
-  abandoned: { label: "已放弃", tone: "slate" },
+  open: { label: "进行中", tone: "blue", icon: CircleDashedIcon },
+  met: { label: "已达成", tone: "green", icon: CheckCircle2Icon },
+  concluded_none: { label: "未发现问题", tone: "slate", icon: ShieldCheckIcon },
+  exhausted: { label: "受阻结案", tone: "amber", icon: AlertTriangleIcon },
+  abandoned: { label: "已放弃", tone: "neutral", icon: BanIcon },
 };
+
+export const GOAL_BLOCKER_LABELS: Record<string, string> = {
+  scope_constraint: "范围受限",
+  auth_required: "缺少凭据/权限",
+  waf_or_env_blocked: "WAF/环境拦截",
+  budget_exhausted: "预算/超时耗尽",
+};
+
+export function goalBlockerLabel(kind?: string): string {
+  const k = kind?.trim();
+  if (!k) return "";
+  return GOAL_BLOCKER_LABELS[k] ? `${GOAL_BLOCKER_LABELS[k]} (${k})` : k;
+}
+
+export function isGoalConcludedState(state?: string): boolean {
+  return (
+    state === "met" ||
+    state === "concluded_none" ||
+    state === "exhausted" ||
+    state === "abandoned"
+  );
+}
 
 const audit: Record<string, StatusMeta> = {
   allow: { label: "放行", tone: "green" },

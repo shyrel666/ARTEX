@@ -993,7 +993,13 @@ export default function DashboardPage() {
               </tr>
             ) : (
               sortedTasks.map((t) => {
-                const goalsPct = t.goals_total ? Math.round(((t.goals_met ?? 0) / t.goals_total) * 100) : null;
+                const goalsMet = t.goals_met ?? 0;
+                const goalsDone = t.goals_concluded ?? goalsMet;
+                const goalsPct = t.goals_total ? Math.round((goalsDone / t.goals_total) * 100) : null;
+                const goalsTitle =
+                  t.goals_total && goalsDone > goalsMet
+                    ? `已结案 ${goalsDone}/${t.goals_total}（已达成 ${goalsMet}，其他结案 ${goalsDone - goalsMet}）`
+                    : undefined;
                 return (
                   <tr key={t.id} className="border-b last:border-0 transition-colors hover:bg-muted/30">
                     <td className="max-w-xs px-4 py-3">
@@ -1014,10 +1020,10 @@ export default function DashboardPage() {
                     </td>
                     <td className="px-4 py-3">
                       {goalsPct !== null ? (
-                        <div className="flex items-center gap-2">
+                        <div className="flex items-center gap-2" title={goalsTitle}>
                           <Progress value={goalsPct} className="h-1 w-14" />
                           <span className="tabular-nums text-muted-foreground">
-                            {t.goals_met ?? 0}/{t.goals_total}
+                            {goalsDone}/{t.goals_total}
                           </span>
                         </div>
                       ) : (

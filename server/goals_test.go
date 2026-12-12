@@ -249,7 +249,6 @@ func TestEditGoalReopensConcludedGoalAndPreventsImmediateDoneLoop(t *testing.T) 
 	useIsolatedServerSchema(t)
 	m := openRouteTestManager(t)
 	s := newRouteTestServer(t, m)
-	defer s.Close()
 
 	task, err := m.CreateTask("editGoal reopen", "检测支付接口漏洞", nil, 0, 0)
 	if err != nil {
@@ -276,6 +275,39 @@ func TestEditGoalReopensConcludedGoalAndPreventsImmediateDoneLoop(t *testing.T) 
 	}
 	if won, err := m.CompleteActiveTaskWhenDrained(t.Context(), task.ID); err != nil || !won {
 		t.Fatalf("CompleteActiveTaskWhenDrained: won=%v err=%v", won, err)
+	}
+
+	// Verify listGoals and getTask DTOs expose concluded_none conclusion metadata and goals_concluded=1.
+	{
+		listReq := httptest.NewRequest(http.MethodGet, "/api/tasks/"+task.ID+"/goals", nil)
+		listReq.SetPathValue("id", task.ID)
+		listRec := httptest.NewRecorder()
+		s.listGoals(listRec, listReq)
+		if listRec.Code != http.StatusOK {
+			t.Fatalf("listGoals code=%d body=%s", listRec.Code, listRec.Body.String())
+		}
+		var listResp struct {
+			Goals []GoalDTO `json:"goals"`
+		}
+		if err := json.Unmarshal(listRec.Body.Bytes(), &listResp); err != nil || len(listResp.Goals) != 1 {
+			t.Fatalf("listGoals decode: err=%v goals=%+v", err, listResp.Goals)
+		}
+		g0 := listResp.Goals[0]
+		if g0.State != db.GoalStateConcludedNone || g0.Reason != "全参数布尔/时间盲注均排除" || g0.Conclusion != g0.Reason || len(g0.EvidenceIDs) != 1 || g0.EvidenceIDs[0] != obsFact {
+			t.Fatalf("unexpected concluded_none GoalDTO: %+v", g0)
+		}
+
+		taskReq := httptest.NewRequest(http.MethodGet, "/api/tasks/"+task.ID, nil)
+		taskReq.SetPathValue("id", task.ID)
+		taskRec := httptest.NewRecorder()
+		s.getTask(taskRec, taskReq)
+		var td TaskDTO
+		if err := json.Unmarshal(taskRec.Body.Bytes(), &td); err != nil {
+			t.Fatal(err)
+		}
+		if td.GoalsTotal != 1 || td.GoalsMet != 0 || td.GoalsConcluded != 1 {
+			t.Fatalf("getTask goal progress DTO mismatch: total=%d met=%d concluded=%d", td.GoalsTotal, td.GoalsMet, td.GoalsConcluded)
+		}
 	}
 
 	callEdit := func(text, vc string) *httptest.ResponseRecorder {
@@ -372,7 +404,6 @@ func TestMixedGoalCompletionDrainAndTimeoutPreservesTimeoutContract(t *testing.T
 	useIsolatedServerSchema(t)
 	m := openRouteTestManager(t)
 	s := newRouteTestServer(t, m)
-	defer s.Close()
 
 	// Part 1: Mixed goals (met + concluded_none) MUST wait for running intent to finish
 	// and re-check for open goals in the same transaction.
@@ -486,6 +517,9 @@ func TestMixedGoalCompletionDrainAndTimeoutPreservesTimeoutContract(t *testing.T
 	goalAfter, err := timeoutTask.Store.GetNode(tGoal)
 	if err != nil || goalAfter == nil || goalAfter.State != db.GoalStateExhausted {
 		t.Fatalf("expected final timeout planner round to conclude goal as exhausted, got %+v (err=%v)", goalAfter, err)
+	}
+	if dto := goalDTO(goalAfter); dto.State != db.GoalStateExhausted || dto.BlockerKind != "budget_exhausted" || dto.Reason == "" || len(dto.EvidenceIDs) != 1 || dto.EvidenceIDs[0] != tFact {
+		t.Fatalf("unexpected exhausted GoalDTO: %+v", dto)
 	}
 	if got := timeoutTask.lifecycleSnapshot().Status; got != "timeout" {
 		t.Fatalf("timeout task with exhausted goal landed in status=%q, want timeout", got)

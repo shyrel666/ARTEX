@@ -92,7 +92,7 @@ INSERT INTO activity(
 	}
 	if _, err := d.Exec(`
 INSERT INTO exploration_nodes(exploration_id, kind, payload, state)
-VALUES ($1,'goal','{}','met'), ($1,'goal','{}','open')`, task.ExplorationID); err != nil {
+VALUES ($1,'goal','{}','met'), ($1,'goal','{}','concluded_none'), ($1,'goal','{}','exhausted'), ($1,'goal','{}','open')`, task.ExplorationID); err != nil {
 		t.Fatal(err)
 	}
 
@@ -111,7 +111,7 @@ VALUES ($1,'goal','{}','met'), ($1,'goal','{}','open')`, task.ExplorationID); er
 	if metrics.LastActivity != latestAt.Unix() {
 		t.Fatalf("last activity=%d, want %d", metrics.LastActivity, latestAt.Unix())
 	}
-	if metrics.Goals.Total != 2 || metrics.Goals.Met != 1 {
+	if metrics.Goals.Total != 4 || metrics.Goals.Met != 1 || metrics.Goals.Concluded != 3 {
 		t.Fatalf("unexpected goal metrics: %+v", metrics.Goals)
 	}
 }

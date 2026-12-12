@@ -35,6 +35,7 @@ export interface Task {
   stalled?: boolean;
   goals_total?: number;
   goals_met?: number;
+  goals_concluded?: number;
   engine_mode?: EngineMode;
   tokens?: TokenTotal; // whole-task token consumption
   llm_profile_id?: number; // LLM profile used; absent = default profile
@@ -415,7 +416,18 @@ export interface Company {
 
 // ---- Exploration graph (per task) ----
 export type ExploreKind = "task" | "begin" | "goal" | "intent" | "fact" | "finding" | "hint" | "digest";
-export type GoalState = "open" | "met" | "abandoned";
+export type GoalState = "open" | "met" | "concluded_none" | "exhausted" | "abandoned";
+export type GoalBlockerKind =
+  | "scope_constraint"
+  | "auth_required"
+  | "waf_or_env_blocked"
+  | "budget_exhausted";
+
+export interface GoalConclusion {
+  reason?: string;
+  blocker_kind?: GoalBlockerKind | string;
+  evidence_ids?: number[];
+}
 export type IntentState = "open" | "running" | "paused" | "done" | "blocked" | "exhausted" | "stopped";
 export type FindingState = "confirmed" | "dismissed";
 export type HintState = "active" | "consumed";
@@ -456,12 +468,16 @@ export interface ExplorationNodeQuery {
   order?: "asc" | "desc";
 }
 
-// 目标管理卡片用的目标(后端已把 payload 拆成 text/vulnclass)。
+// 目标管理卡片用的目标(后端已把 payload 拆成 text/vulnclass 及结案元数据)。
 export interface TaskGoal {
   id: string;
   text: string;
   vulnclass?: string;
-  state: string; // GoalState
+  state: GoalState | string;
+  blocker_kind?: GoalBlockerKind | string;
+  conclusion?: string | GoalConclusion;
+  reason?: string;
+  evidence_ids?: number[];
   origin?: string;
   ts: string;
 }

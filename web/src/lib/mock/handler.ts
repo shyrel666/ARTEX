@@ -1196,6 +1196,7 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
       stalled: false,
       goals_total: 0,
       goals_met: 0,
+      goals_concluded: 0,
       engine_mode: "idle",
       tokens: { input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0 },
       llm_profile_id: profileIDs[0],
